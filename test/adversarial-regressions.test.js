@@ -346,4 +346,136 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
     assert.equal(r1.committed[0].dedupedRetry, false);
     assert.equal(r2.committed[0].dedupedRetry, false);
   });
+
+  await t.test('T-24: real DSH 0.3.x host & Chromium regressions (empty-string env fallback, fetch receiver binding, /redmine-workbench redirect, default timesheet date)', async () => {
+    const { normalizePluginConfig } = await import('../src/config.js');
+    const { RedmineWorkbenchApiClient } = await import('../web/core/api-client.js');
+    const { createRedminePluginRuntime } = await import('../src/index.js');
+    const { registerRoutesWithHost } = await import('../src/routes.js');
+
+    // 1. Schemastery `.default('')` must not shadow REDMINE_API_KEY / REDMINE_BASE_URL env fallback
+    const prevKey = process.env.REDMINE_API_KEY;
+    const prevBase = process.env.REDMINE_BASE_URL;
+    try {
+      process.env.REDMINE_API_KEY = 'env-fallback-secret-key';
+      process.env.REDMINE_BASE_URL = 'https://redmine.example.test/redmine';
+      const normalized = normalizePluginConfig({ apiKey: '', baseUrl: '', krokiBaseUrl: '' });
+      assert.equal(normalized.apiKey, 'env-fallback-secret-key');
+      assert.equal(normalized.baseUrl, 'https://redmine.example.test/redmine/');
+      assert.equal(normalized.krokiBaseUrl, undefined);
+    } finally {
+      if (prevKey === undefined) delete process.env.REDMINE_API_KEY;
+      else process.env.REDMINE_API_KEY = prevKey;
+      if (prevBase === undefined) delete process.env.REDMINE_BASE_URL;
+      else process.env.REDMINE_BASE_URL = prevBase;
+    }
+
+    // 2. RedmineWorkbenchApiClient must never trigger Window Illegal invocation on globalThis.fetch
+    const origFetch = globalThis.fetch;
+    let strictFetchCalled = false;
+    globalThis.fetch = function strictBrowserFetch() {
+      if (this !== globalThis && this !== undefined) {
+        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+      }
+      strictFetchCalled = true;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true }),
+      });
+    };
+    try {
+      const defaultClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+      const resDefault = await defaultClient.getBootstrap();
+      assert.equal(resDefault.ok, true);
+      assert.equal(strictFetchCalled, true);
+
+      strictFetchCalled = false;
+      const explicitClient = new RedmineWorkbenchApiClient({
+        basePrefix: '/api/redmine',
+        fetchImpl: globalThis.fetch,
+      });
+      const resExplicit = await explicitClient.getBootstrap();
+      assert.equal(resExplicit.ok, true);
+      assert.equal(strictFetchCalled, true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 3. `/redmine-workbench` without trailing slash redirects 302 -> `/redmine-workbench/` preserving query,
+    //    and `GET /api/redmine/timesheet` without `from`/`to` defaults cleanly to today (200, not 500)
+    const mockFetch = async (url) => {
+      const p = new URL(String(url)).pathname;
+      const jsonResp = (obj) =>
+        new Response(JSON.stringify(obj), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      if (p.endsWith('/users/current.json')) {
+        return jsonResp({ user: { id: 7, login: 'dev', firstname: 'D', lastname: 'E' } });
+      }
+      if (p.endsWith('/time_entries.json')) {
+        return jsonResp({ time_entries: [], total_count: 0, offset: 0, limit: 100 });
+      }
+      if (p.endsWith('/issues.json')) {
+        return jsonResp({ issues: [], total_count: 0, offset: 0, limit: 100 });
+      }
+      return jsonResp({});
+    };
+
+    const rt = createRedminePluginRuntime(
+      { baseUrl: 'http://127.0.0.1:9999/redmine/', apiKey: 'k' },
+      { fetchImpl: mockFetch, nowFn: () => Date.parse('2026-12-21T10:00:00+08:00') }
+    );
+
+    const invoke = async (method, urlPath, headers = {}, remoteAddress = '127.0.0.1', peer = undefined) => {
+      let statusCode = 0;
+      let respHeaders = {};
+      const chunks = [];
+      const req = {
+        method,
+        url: urlPath,
+        headers: { host: '127.0.0.1:3000', ...headers },
+        socket: { remoteAddress },
+        async *[Symbol.asyncIterator]() {},
+      };
+      const res = {
+        writableEnded: false,
+        setHeader(k, v) { respHeaders[k.toLowerCase()] = v; },
+        writeHead(code, hdrs = {}) {
+          statusCode = code;
+          for (const [k, v] of Object.entries(hdrs)) respHeaders[k.toLowerCase()] = v;
+        },
+        end(buf) {
+          if (buf) chunks.push(Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf)));
+          this.writableEnded = true;
+        },
+      };
+      const registered = [];
+      registerRoutesWithHost({ webServer: { register: (r) => { registered.push(r); return () => {}; } } }, rt.httpHandler);
+      const matched = registered.find((r) => urlPath === r.path || urlPath.startsWith(`${r.path}/`) || urlPath.startsWith(`${r.path}?`));
+      assert.ok(matched, `No webServer route matched ${urlPath}`);
+      await matched.handler(req, res, peer);
+      return { statusCode, headers: respHeaders, body: Buffer.concat(chunks).toString('utf8') };
+    };
+
+    const redir = await invoke('GET', '/redmine-workbench?sessionId=s1');
+    assert.equal(redir.statusCode, 302);
+    assert.equal(redir.headers.location, '/redmine-workbench/?sessionId=s1');
+
+    const indexOk = await invoke('GET', '/redmine-workbench/?sessionId=s1');
+    assert.equal(indexOk.statusCode, 200);
+    assert.match(indexOk.headers['content-type'], /text\/html/);
+
+    const tsDefault = await invoke('GET', '/api/redmine/timesheet');
+    assert.equal(tsDefault.statusCode, 200, `Unexpected timesheet status: ${tsDefault.statusCode} ${tsDefault.body}`);
+    const tsJson = JSON.parse(tsDefault.body);
+    assert.equal(tsJson.days.length, 1);
+    assert.equal(tsJson.days[0].spentOn, '2026-12-21');
+
+    // Authenticated DSH webServer peer from non-loopback address passes GET auth, still enforces CSRF on POST
+    const peerGet = await invoke('GET', '/api/redmine/timesheet', {}, '10.20.30.40', { id: 'peer-1' });
+    assert.equal(peerGet.statusCode, 200);
+    const peerPostNoCsrf = await invoke('POST', '/api/redmine/preview', { origin: 'http://127.0.0.1:3000' }, '10.20.30.40', { id: 'peer-1' });
+    assert.equal(peerPostNoCsrf.statusCode, 403);
+
+    rt.dispose();
+  });
 });

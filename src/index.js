@@ -15,6 +15,10 @@ export const name = 'dsh-redmine';
 
 export const inject = {
   sessionProjections: { required: false },
+  tools: { required: false },
+  webServer: { required: false },
+  agents: { required: false },
+  workingDirectory: { required: false },
 };
 
 // Optional peer-dependency lookup for `@deepseek-ai/schemastery`
@@ -78,6 +82,7 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
     config,
     guardrails,
     projections,
+    resolveWorkspaceRoot: options.resolveWorkspaceRoot,
   });
   const tools = toolBridge.createToolHandlers();
 
@@ -102,42 +107,103 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
 }
 
 /**
- * Cordis plugin lifecycle entry for DeepSeek Harness (`@deepseek-ai/dsh` `0.3.0-rc.1` / `0.3.0-rc.2`).
+ * Cordis plugin lifecycle entry for DeepSeek Harness (`@deepseek-ai/dsh` `0.3.x`, verified on `0.3.0-rc.1` / `0.3.0-rc.4`).
  */
 export async function apply(ctx, rawConfig = {}) {
+  const resolveWorkspaceForAgent = (agent) => {
+    if (!agent) return null;
+    try {
+      const wd = ctx?.workingDirectory;
+      if (wd && typeof wd.get === 'function') {
+        const dir = wd.get(agent);
+        if (typeof dir === 'string' && dir) return dir;
+      }
+    } catch {
+      // ignore optional workingDirectory lookup failures
+    }
+    return agent.workspaceRoot || agent.cwd || null;
+  };
+
   const runtime = createRedminePluginRuntime(rawConfig, {
     resolveSession: (sid) => {
+      if (typeof ctx?.agents?.get === 'function') {
+        const agent = ctx.agents.get(sid);
+        if (agent) return { id: sid, workspaceRoot: resolveWorkspaceForAgent(agent) };
+      }
       if (typeof ctx?.sessions?.get === 'function') {
         const s = ctx.sessions.get(sid);
         if (s) return { id: sid, workspaceRoot: s.workspaceRoot || s.cwd || null };
       }
       return null;
     },
+    resolveWorkspaceRoot: resolveWorkspaceForAgent,
   });
 
   // Prime currentUser cache asynchronously (non-blocking if intranet VPN is temporarily offline at boot)
   runtime.client.getCurrentUser().catch(() => {});
 
-  await runtime.projections.registerWithHost(ctx);
-  const routeDisposers = registerRoutesWithHost(ctx, runtime.httpHandler);
-  const { disposers: toolDisposers } = runtime.toolBridge.registerWithHost(ctx);
+  const disposers = [];
+  const runDisposer = (d) => {
+    try {
+      if (typeof d === 'function') return d();
+      if (d && typeof d.dispose === 'function') return d.dispose();
+    } catch {
+      // ignore
+    }
+    return undefined;
+  };
+
+  if (typeof ctx?.inject === 'function') {
+    // Use Cordis reactive sub-scopes so optional host services (`sessionProjections`, `webServer`, `tools`)
+    // bind cleanly regardless of boot ordering in DSH 0.3.x profiles.
+    disposers.push(
+      ctx.inject(['sessionProjections'], async (scope) => {
+        const handle = await runtime.projections.registerWithHost(scope);
+        if (handle && typeof handle.dispose === 'function' && typeof scope.on === 'function') {
+          scope.on('dispose', () => {
+            void handle.dispose();
+          });
+        }
+      })
+    );
+    disposers.push(
+      ctx.inject(['webServer'], (scope) => {
+        const routeDisposers = registerRoutesWithHost(scope, runtime.httpHandler);
+        if (typeof scope.on === 'function') {
+          scope.on('dispose', () => {
+            for (const fn of routeDisposers) runDisposer(fn);
+          });
+        }
+      })
+    );
+    disposers.push(
+      ctx.inject(['tools'], (scope) => {
+        const { disposers: toolDisposers } = runtime.toolBridge.registerWithHost(scope);
+        if (typeof scope.on === 'function') {
+          scope.on('dispose', () => {
+            for (const fn of toolDisposers) runDisposer(fn);
+          });
+        }
+      })
+    );
+  } else {
+    const handle = await runtime.projections.registerWithHost(ctx);
+    if (handle && typeof handle.dispose === 'function') {
+      disposers.push(() => handle.dispose());
+    }
+    disposers.push(...registerRoutesWithHost(ctx, runtime.httpHandler));
+    const { disposers: toolDisposers } = runtime.toolBridge.registerWithHost(ctx);
+    disposers.push(...toolDisposers);
+  }
 
   const cleanup = () => {
-    for (const fn of [...routeDisposers, ...toolDisposers]) {
-      try {
-        fn();
-      } catch {
-        // ignore
-      }
-    }
+    for (const d of disposers) runDisposer(d);
     runtime.dispose();
   };
 
   if (typeof ctx?.on === 'function') {
     ctx.on('dispose', cleanup);
   }
-
-  return runtime;
 }
 
 export {

@@ -1454,27 +1454,27 @@ test('dsh-redmine full verification matrix (T-01 through T-16 + Cordis host & Ag
       assert.equal(/<select\b/i.test(content), false);
     }
 
-    // Verify Cordis `apply(ctx, config)` registers sessionProjections, 14 HTTP routes, and 5 Agent Tools cleanly
-    const registeredRoutes = [];
+    // Verify Cordis `apply(ctx, config)` registers real DSH 0.3.x sessionProjections, webServer prefixes, and 5 Agent Tools
+    const registeredWebRoutes = [];
     const registeredTools = [];
-    let registeredProjectionKey = null;
+    let registeredProjectionDef = null;
     const disposeCallbacks = [];
     const mockHostCtx = {
       sessionProjections: {
-        register: async (key) => {
-          registeredProjectionKey = key;
-          return { set: () => {} };
+        register: async (def) => {
+          registeredProjectionDef = def;
+          return { stateOf: () => ({}), dispose: async () => {} };
         },
       },
-      router: {
-        register: (method, routePath, _fn, opts) => {
-          registeredRoutes.push({ method, routePath, opts });
+      webServer: {
+        register: (route) => {
+          registeredWebRoutes.push(route);
           return () => {};
         },
       },
       tools: {
-        register: (toolName) => {
-          registeredTools.push(toolName);
+        register: (toolDef) => {
+          registeredTools.push(toolDef);
           return () => {};
         },
       },
@@ -1483,19 +1483,36 @@ test('dsh-redmine full verification matrix (T-01 through T-16 + Cordis host & Ag
       },
     };
 
-    await apply(mockHostCtx, {
+    const applyReturn = await apply(mockHostCtx, {
       baseUrl: upstream.redmineBaseUrlNoTrailingSlash,
       apiKey: TEST_SECRET_KEY,
     });
-    assert.equal(registeredProjectionKey, 'redmineSession');
-    assert.equal(registeredRoutes.length, 14);
-    assert.deepEqual(registeredTools.sort(), [
-      'redmine_add_comment',
-      'redmine_create_test_subissue',
-      'redmine_get_issue_context',
-      'redmine_log_time',
-      'redmine_update_issue',
-    ]);
+    assert.equal(applyReturn, undefined, 'Cordis apply() must return void/disposer, never a plain object');
+    assert.equal(registeredProjectionDef?.key, 'redmineSession');
+    assert.equal(registeredProjectionDef?.stateVersion, 1);
+    assert.equal(typeof registeredProjectionDef?.stateSchema?.parse, 'function');
+    assert.equal(typeof registeredProjectionDef?.init, 'function');
+    assert.equal(typeof registeredProjectionDef?.apply, 'function');
+    assert.deepEqual(
+      registeredWebRoutes.map((r) => `${r.kind}:${r.path}:${r.auth}`),
+      ['prefix:/api/redmine:required', 'prefix:/redmine-workbench:required']
+    );
+    assert.deepEqual(
+      registeredTools.map((t) => t.name).sort(),
+      [
+        'redmine_add_comment',
+        'redmine_create_test_subissue',
+        'redmine_get_issue_context',
+        'redmine_log_time',
+        'redmine_update_issue',
+      ]
+    );
+    for (const t of registeredTools) {
+      assert.equal(t.parameters?.type, 'object');
+      assert.equal(t.output?.schema?.type, 'object');
+      assert.equal(typeof t.output?.render, 'function');
+      assert.equal(typeof t.execute, 'function');
+    }
     for (const cb of disposeCallbacks) cb();
   });
 });

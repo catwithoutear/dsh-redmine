@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-redmine
+      name: dsh-redmine
+      config: {}

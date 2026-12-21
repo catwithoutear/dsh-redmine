@@ -22,6 +22,24 @@ export function convertAccumulatedSecToStagedHours(accumulatedSec) {
   };
 }
 
+/**
+ * Zero-dependency Zod-compatible validator for DSH `0.3.x` `@deepseek-ai/dsh-session-projection`.
+ */
+const REDMINE_PROJECTION_STATE_SCHEMA = Object.freeze({
+  parse(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new TypeError('redmineSession projection state must be a plain object');
+    }
+    return value;
+  },
+  safeParse(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return { success: false, error: new TypeError('redmineSession projection state must be a plain object') };
+    }
+    return { success: true, data: value };
+  },
+});
+
 export class RedmineProjectionService {
   /**
    * @param {{
@@ -99,14 +117,19 @@ export class RedmineProjectionService {
     if (!sp || typeof sp.register !== 'function') {
       return null;
     }
-    this._projectionHandle = await sp.register('redmineSession', {
-      initialState: (session) => {
-        const sid = String(session?.id || session?.sessionId || 'default');
-        const ws = session?.workspaceRoot || session?.cwd || null;
+    const definition = {
+      key: 'redmineSession',
+      stateVersion: 1,
+      stateSchema: REDMINE_PROJECTION_STATE_SCHEMA,
+      init: (header) => {
+        const sid = String(header?.id || header?.sessionId || 'default');
+        const ws = header?.workspaceRoot || header?.cwd || null;
         const rec = this.ensureSession(sid, { workspaceRoot: ws });
         return this._snapshotProjection(rec.projection);
       },
-    });
+      apply: (state) => state,
+    };
+    this._projectionHandle = await sp.register(definition);
     return this._projectionHandle;
   }
 

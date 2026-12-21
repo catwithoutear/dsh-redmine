@@ -3,9 +3,12 @@
  * Automatically injects `X-Dsh-Redmine-Client: 1` on all mutating calls (`INV-1`).
  */
 export class RedmineWorkbenchApiClient {
-  constructor({ basePrefix = '/api/redmine', fetchImpl = globalThis.fetch } = {}) {
+  constructor({ basePrefix = '/api/redmine', fetchImpl = null } = {}) {
     this.basePrefix = basePrefix.replace(/\/+$/, '');
-    this.fetchImpl = fetchImpl;
+    this.fetchImpl =
+      !fetchImpl || fetchImpl === globalThis.fetch
+        ? (...args) => globalThis.fetch(...args)
+        : fetchImpl;
   }
 
   async _request(pathAndQuery, { method = 'GET', jsonBody = undefined, binaryBody = undefined, headers = {} } = {}) {
@@ -25,7 +28,8 @@ export class RedmineWorkbenchApiClient {
       body = binaryBody;
     }
 
-    const res = await this.fetchImpl(`${this.basePrefix}${pathAndQuery}`, {
+    const fetchFn = this.fetchImpl;
+    const res = await fetchFn(`${this.basePrefix}${pathAndQuery}`, {
       method,
       headers: reqHeaders,
       body,

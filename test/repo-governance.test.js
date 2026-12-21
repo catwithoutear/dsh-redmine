@@ -13,6 +13,7 @@ test('T-23: AI handover governance files, .rules suite, CI workflows, and npm pa
   const requiredDocs = [
     'AGENTS.md',
     'README.md',
+    'cordis.patch.yml',
     '.gitignore',
     '.env.example',
     'docs/design-spec.md',
@@ -31,7 +32,8 @@ test('T-23: AI handover governance files, .rules suite, CI workflows, and npm pa
     const full = path.join(ROOT, rel);
     assert.equal(fs.existsSync(full), true, `Expected required repository file to exist: ${rel}`);
     const content = fs.readFileSync(full, 'utf8');
-    assert.ok(content.length > 80, `Expected non-trivial content in ${rel}`);
+    const minLen = rel === 'cordis.patch.yml' ? 20 : 80;
+    assert.ok(content.length > minLen, `Expected non-trivial content in ${rel}`);
     // Ensure zero leaked GitHub PATs or real 40-hex Redmine API keys
     assert.equal(/github_pat_[0-9A-Za-z_]+/.test(content), false, `Potential GitHub PAT leak in ${rel}`);
   }
@@ -85,7 +87,11 @@ test('T-23: AI handover governance files, .rules suite, CI workflows, and npm pa
   const packEntry = Array.isArray(packMeta) ? packMeta[0] : Object.values(packMeta)[0];
   assert.ok(packEntry && Array.isArray(packEntry.files), 'npm pack --json must return file manifest');
   const packedPaths = packEntry.files.map((f) => f.path);
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkgJson.dsh?.bundle?.patch, './cordis.patch.yml', 'package.json must declare dsh.bundle.patch');
+
   assert.ok(packedPaths.includes('package.json'));
+  assert.ok(packedPaths.includes('cordis.patch.yml'));
   assert.ok(packedPaths.includes('README.md'));
   assert.ok(packedPaths.includes('src/index.js'));
   assert.ok(packedPaths.includes('web/index.html'));
