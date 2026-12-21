@@ -1,0 +1,101 @@
+name: dsh-upstream-sync
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      include_alpha:
+        description: 'Include alpha/canary upstream @deepseek-ai/dsh pre-releases'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  probe-and-validate:
+    name: Probe @deepseek-ai/dsh & verify plugin add
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Required because @deepseek-ai/dsh-plugin-manager spawns pnpm internally during `dsh plugin add`
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Probe npm registry for @deepseek-ai/dsh
+        id: probe
+        run: |
+          EXTRA_FLAG=""
+          if [ "${{ inputs.include_alpha }}" = "true" ]; then
+            EXTRA_FLAG="--include-alpha"
+          fi
+          REPORT="$(node scripts/sync-dsh-version.mjs --probe-npm ${EXTRA_FLAG})"
+          echo "$REPORT"
+          CANDIDATE="$(node -e 'const r = JSON.parse(process.argv[1]); process.stdout.write(String(r.candidateVersion || ""));' "$REPORT")"
+          COVERED="$(node -e 'const r = JSON.parse(process.argv[1]); process.stdout.write(String(Boolean(r.alreadyCovered)));' "$REPORT")"
+          echo "candidate=${CANDIDATE}" >> "$GITHUB_OUTPUT"
+          echo "already_covered=${COVERED}" >> "$GITHUB_OUTPUT"
+
+      - name: Update engines.dsh & run local unit gates
+        if: steps.probe.outputs.already_covered == 'false' && steps.probe.outputs.candidate != ''
+        run: |
+          node scripts/sync-dsh-version.mjs --target "${{ steps.probe.outputs.candidate }}"
+          npm run check:dsh
+          npm run probe:self-test
+          npm test
+
+      - name: Smoke-test real `dsh plugin --profile web add`
+        if: steps.probe.outputs.already_covered == 'false' && steps.probe.outputs.candidate != ''
+        run: |
+          TARBALL="$(realpath "$(npm pack --ignore-scripts | tail -n 1)")"
+          DSH_PREFIX="$(mktemp -d)"
+          HOME_SANDBOX="$(mktemp -d)"
+          npm install --prefix "${DSH_PREFIX}" "@deepseek-ai/dsh@${{ steps.probe.outputs.candidate }}"
+          HOME="${HOME_SANDBOX}" "${DSH_PREFIX}/node_modules/.bin/dsh" plugin --profile web add "${TARBALL}"
+          rm -f "${TARBALL}"
+
+      - name: Open or update compatibility Pull Request
+        if: steps.probe.outputs.already_covered == 'false' && steps.probe.outputs.candidate != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE: ${{ steps.probe.outputs.candidate }}
+        run: |
+          BRANCH="chore/auto-dsh-${CANDIDATE}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${BRANCH}"
+          git add package.json
+          if git diff --cached --quiet; then
+            echo "No package.json changes to commit."
+            exit 0
+          fi
+          git commit -m "chore: verify and expand engines.dsh for @deepseek-ai/dsh ${CANDIDATE}"
+          git push --force-with-lease origin "${BRANCH}"
+          EXISTING_PR="$(gh pr list --head "${BRANCH}" --state open --json number --jq '.[0].number // empty')"
+          if [ -z "${EXISTING_PR}" ]; then
+            gh pr create \
+              --base main \
+              --head "${BRANCH}" \
+              --title "chore(dsh): support @deepseek-ai/dsh ${CANDIDATE}" \
+              --body "## New features
+          - None.
+
+          ## Fixed bugs
+          - None.
+
+          ## Other changes and upgrade steps
+          - Verified \`dsh-redmine\` installation and test suite against \`@deepseek-ai/dsh@${CANDIDATE}\` via \`dsh plugin --profile web add\`, and updated \`package.json\` \`engines.dsh\`."
+          fi

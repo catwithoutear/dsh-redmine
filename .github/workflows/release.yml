@@ -1,0 +1,64 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Pack & publish private release tarball
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify tag matches package.json version
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "::error::Git tag (${GITHUB_REF_NAME}) does not match package.json version (v${PKG_VER})"
+            exit 1
+          fi
+
+      - name: Execute pre-release verification gates
+        run: |
+          npm run check:dsh
+          npm run probe:self-test
+          npm test
+
+      - name: Build .tgz artifact, SHA256SUMS, and MEMBERS.txt
+        run: |
+          TARBALL="$(npm pack --ignore-scripts | tail -n 1)"
+          echo "TARBALL=${TARBALL}" >> "$GITHUB_ENV"
+          tar -ztvf "${TARBALL}" > MEMBERS.txt
+          sha256sum "${TARBALL}" MEMBERS.txt > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Extract annotated tag notes if present
+        run: |
+          git for-each-ref "refs/tags/${GITHUB_REF_NAME}" --format='%(contents)' > RELEASE_NOTES.md
+          if [ ! -s RELEASE_NOTES.md ]; then
+            echo "Release ${GITHUB_REF_NAME} of dsh-redmine." > RELEASE_NOTES.md
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false
+          files: |
+            ${{ env.TARBALL }}
+            SHA256SUMS
+            MEMBERS.txt

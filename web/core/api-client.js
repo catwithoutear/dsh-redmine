@@ -1,0 +1,134 @@
+/**
+ * Same-origin HTTP RPC client for `/api/redmine/*`.
+ * Automatically injects `X-Dsh-Redmine-Client: 1` on all mutating calls (`INV-1`).
+ */
+export class RedmineWorkbenchApiClient {
+  constructor({ basePrefix = '/api/redmine', fetchImpl = globalThis.fetch } = {}) {
+    this.basePrefix = basePrefix.replace(/\/+$/, '');
+    this.fetchImpl = fetchImpl;
+  }
+
+  async _request(pathAndQuery, { method = 'GET', jsonBody = undefined, binaryBody = undefined, headers = {} } = {}) {
+    const isWrite = method !== 'GET' && method !== 'HEAD';
+    const reqHeaders = {
+      Accept: 'application/json',
+      ...(isWrite ? { 'X-Dsh-Redmine-Client': '1' } : {}),
+      ...headers,
+    };
+
+    let body;
+    if (jsonBody !== undefined) {
+      reqHeaders['Content-Type'] = 'application/json';
+      body = JSON.stringify(jsonBody);
+    } else if (binaryBody !== undefined) {
+      reqHeaders['Content-Type'] = 'application/octet-stream';
+      body = binaryBody;
+    }
+
+    const res = await this.fetchImpl(`${this.basePrefix}${pathAndQuery}`, {
+      method,
+      headers: reqHeaders,
+      body,
+      credentials: 'same-origin',
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data?.message || `请求失败 (${res.status})`);
+      err.status = res.status;
+      err.payload = data;
+      throw err;
+    }
+    return data;
+  }
+
+  getBootstrap({ activeDay, includeClosedVersions = false } = {}) {
+    const sp = new URLSearchParams();
+    if (activeDay) sp.set('activeDay', activeDay);
+    if (includeClosedVersions) sp.set('includeClosedVersions', '1');
+    const qs = sp.toString();
+    return this._request(`/bootstrap${qs ? `?${qs}` : ''}`);
+  }
+
+  listIssues({ versionId = 'all', scope = 'sole', q = '', includeHierarchy = false } = {}) {
+    const sp = new URLSearchParams({
+      versionId: String(versionId),
+      scope,
+      includeHierarchy: includeHierarchy ? '1' : '0',
+    });
+    if (q) sp.set('q', q);
+    return this._request(`/issues?${sp.toString()}`);
+  }
+
+  getIssueDetail(issueId, { wikiPage, sessionId, includeSubtree = true } = {}) {
+    const sp = new URLSearchParams({ includeSubtree: includeSubtree ? '1' : '0' });
+    if (wikiPage) sp.set('wikiPage', wikiPage);
+    if (sessionId) sp.set('sessionId', sessionId);
+    return this._request(`/issues/${encodeURIComponent(issueId)}?${sp.toString()}`);
+  }
+
+  updateIssue(issueId, payload) {
+    return this._request(`/issues/${encodeURIComponent(issueId)}`, {
+      method: 'PUT',
+      jsonBody: payload,
+    });
+  }
+
+  createTestSubissue(parentIssueId, payload) {
+    return this._request(`/issues/${encodeURIComponent(parentIssueId)}/test-subissue`, {
+      method: 'POST',
+      jsonBody: payload,
+    });
+  }
+
+  getTriageNote(issueId, { sessionId } = {}) {
+    const sp = new URLSearchParams();
+    if (sessionId) sp.set('sessionId', sessionId);
+    const qs = sp.toString();
+    return this._request(`/issues/${encodeURIComponent(issueId)}/triage-note${qs ? `?${qs}` : ''}`);
+  }
+
+  saveTriageNote(issueId, payload) {
+    return this._request(`/issues/${encodeURIComponent(issueId)}/triage-note`, {
+      method: 'PUT',
+      jsonBody: payload,
+    });
+  }
+
+  uploadBinary(filename, arrayBufferOrBytes) {
+    return this._request(`/uploads?filename=${encodeURIComponent(filename)}`, {
+      method: 'POST',
+      binaryBody: arrayBufferOrBytes,
+    });
+  }
+
+  previewMarkdown(markdown, { appendAiNote = false } = {}) {
+    return this._request('/preview', {
+      method: 'POST',
+      jsonBody: { markdown, appendAiNote },
+    });
+  }
+
+  getTimesheet(from, to) {
+    const sp = new URLSearchParams({ from, to });
+    return this._request(`/timesheet?${sp.toString()}`);
+  }
+
+  commitTimesheet(payload) {
+    return this._request('/timesheet/commit', {
+      method: 'POST',
+      jsonBody: payload,
+    });
+  }
+
+  getSessionBinding(sessionId) {
+    return this._request(`/sessions/${encodeURIComponent(sessionId)}/binding`);
+  }
+
+  updateSessionBinding(sessionId, payload) {
+    return this._request(`/sessions/${encodeURIComponent(sessionId)}/binding`, {
+      method: 'PUT',
+      jsonBody: payload,
+    });
+  }
+}

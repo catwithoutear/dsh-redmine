@@ -1,0 +1,490 @@
+/*
+ * dsh-redmine WCAG 2.1 AA Semantic Design Tokens & Adaptive Layout
+ * Inherits DeepSeek Harness (--dsh-*) host theme variables when mounted inside DSH,
+ * with verified >= 4.5:1 text contrast and >= 3.0:1 control border contrast across dark & light themes.
+ */
+:root,
+[data-theme="dark"] {
+  --rm-bg-canvas: var(--dsh-bg-primary, hsl(222 24% 9%));
+  --rm-bg-surface: var(--dsh-bg-secondary, hsl(222 21% 13%));
+  --rm-bg-elevated: var(--dsh-bg-elevated, hsl(222 19% 17%));
+  --rm-bg-hover: var(--dsh-bg-hover, hsl(222 18% 21%));
+  --rm-bg-selected: hsl(214 45% 22%);
+  --rm-bg-backdrop: hsl(222 30% 5% / 0.72);
+
+  /* Text contrast >= 4.5:1 against --rm-bg-canvas / --rm-bg-surface / --rm-bg-elevated */
+  --rm-text-primary: var(--dsh-text-primary, hsl(214 32% 95%));
+  --rm-text-secondary: var(--dsh-text-secondary, hsl(215 20% 79%));
+  --rm-text-muted: var(--dsh-text-muted, hsl(215 16% 69%));
+  --rm-text-on-accent: hsl(222 30% 8%);
+
+  /* Input & control borders >= 3.0:1 against surfaces (WCAG 1.4.11 Non-text Contrast) */
+  --rm-border-subtle: var(--dsh-border-subtle, hsl(218 17% 28%));
+  --rm-border-input: var(--dsh-border-strong, hsl(216 19% 47%));
+  --rm-border-focus: hsl(210 92% 66%);
+
+  /* Semantic status & tracker accents (AA compliant text & surface pairs) */
+  --rm-accent-primary: hsl(210 92% 66%);
+  --rm-accent-primary-bg: hsl(210 70% 24%);
+  --rm-status-todo: hsl(215 24% 78%);
+  --rm-status-todo-bg: hsl(218 20% 23%);
+  --rm-status-onhold: hsl(36 92% 72%);
+  --rm-status-onhold-bg: hsl(34 55% 23%);
+  --rm-status-doing: hsl(206 94% 74%);
+  --rm-status-doing-bg: hsl(208 62% 24%);
+  --rm-status-review: hsl(268 86% 80%);
+  --rm-status-review-bg: hsl(268 46% 26%);
+  --rm-status-done: hsl(146 68% 72%);
+  --rm-status-done-bg: hsl(148 48% 21%);
+  --rm-danger-text: hsl(0 86% 77%);
+  --rm-danger-bg: hsl(0 52% 24%);
+  --rm-warning-text: hsl(40 94% 74%);
+  --rm-warning-bg: hsl(38 56% 22%);
+
+  --rm-radius-sm: 6px;
+  --rm-radius-md: 8px;
+  --rm-radius-lg: 12px;
+  --rm-shadow-overlay: 0 16px 40px hsl(222 40% 4% / 0.56);
+  --rm-font-sans: var(--dsh-font-sans, "Inter", -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif);
+  --rm-font-mono: var(--dsh-font-mono, "JetBrains Mono", "SFMono-Regular", Consolas, monospace);
+}
+
+[data-theme="light"] {
+  --rm-bg-canvas: var(--dsh-bg-primary, hsl(216 28% 97%));
+  --rm-bg-surface: var(--dsh-bg-secondary, hsl(0 0% 100%));
+  --rm-bg-elevated: var(--dsh-bg-elevated, hsl(214 25% 94%));
+  --rm-bg-hover: var(--dsh-bg-hover, hsl(214 24% 90%));
+  --rm-bg-selected: hsl(212 80% 92%);
+  --rm-bg-backdrop: hsl(220 25% 12% / 0.46);
+
+  --rm-text-primary: var(--dsh-text-primary, hsl(222 32% 13%));
+  --rm-text-secondary: var(--dsh-text-secondary, hsl(218 22% 29%));
+  --rm-text-muted: var(--dsh-text-muted, hsl(217 17% 39%));
+  --rm-text-on-accent: hsl(0 0% 100%);
+
+  --rm-border-subtle: var(--dsh-border-subtle, hsl(215 20% 80%));
+  --rm-border-input: var(--dsh-border-strong, hsl(216 18% 50%));
+  --rm-border-focus: hsl(212 88% 42%);
+
+  --rm-accent-primary: hsl(212 88% 40%);
+  --rm-accent-primary-bg: hsl(212 85% 92%);
+  --rm-status-todo: hsl(218 24% 28%);
+  --rm-status-todo-bg: hsl(216 24% 90%);
+  --rm-status-onhold: hsl(28 84% 31%);
+  --rm-status-onhold-bg: hsl(38 92% 90%);
+  --rm-status-doing: hsl(208 86% 32%);
+  --rm-status-doing-bg: hsl(206 88% 91%);
+  --rm-status-review: hsl(266 68% 36%);
+  --rm-status-review-bg: hsl(268 78% 93%);
+  --rm-status-done: hsl(146 66% 26%);
+  --rm-status-done-bg: hsl(146 60% 90%);
+  --rm-danger-text: hsl(0 74% 35%);
+  --rm-danger-bg: hsl(0 82% 93%);
+  --rm-warning-text: hsl(30 84% 30%);
+  --rm-warning-bg: hsl(42 92% 90%);
+
+  --rm-shadow-overlay: 0 14px 34px hsl(220 25% 15% / 0.18);
+}
+
+.rm-root {
+  font-family: var(--rm-font-sans);
+  color: var(--rm-text-primary);
+  background: var(--rm-bg-canvas);
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.rm-root *,
+.rm-root *::before,
+.rm-root *::after {
+  box-sizing: inherit;
+}
+
+.rm-root :focus-visible {
+  outline: 2px solid var(--rm-border-focus);
+  outline-offset: 2px;
+}
+
+/* Session Companion Bar (44px single non-wrapping bar inside DSH chat session) */
+.rm-companion-bar {
+  height: 44px;
+  min-height: 44px;
+  padding: 0 14px;
+  background: var(--rm-bg-surface);
+  border-bottom: 1px solid var(--rm-border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.rm-companion-left,
+.rm-companion-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rm-companion-subject {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--rm-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 2-Row Non-Wrapping Top Toolbar */
+.rm-toolbar {
+  background: var(--rm-bg-surface);
+  border-bottom: 1px solid var(--rm-border-subtle);
+  padding: 10px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rm-toolbar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+}
+
+.rm-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Buttons, Inputs & Custom Listbox Dropdowns (Zero native <select>) */
+.rm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 12px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--rm-text-primary);
+  background: var(--rm-bg-elevated);
+  border: 1px solid var(--rm-border-input);
+  border-radius: var(--rm-radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rm-btn:hover {
+  background: var(--rm-bg-hover);
+}
+
+.rm-btn-primary {
+  background: var(--rm-accent-primary);
+  color: var(--rm-text-on-accent);
+  border-color: var(--rm-accent-primary);
+  font-weight: 600;
+}
+
+.rm-btn-active {
+  background: var(--rm-accent-primary-bg);
+  color: var(--rm-accent-primary);
+  border-color: var(--rm-accent-primary);
+}
+
+.rm-input,
+.rm-textarea {
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--rm-text-primary);
+  background: var(--rm-bg-canvas);
+  border: 1px solid var(--rm-border-input);
+  border-radius: var(--rm-radius-sm);
+  padding: 6px 10px;
+  min-height: 34px;
+}
+
+.rm-textarea {
+  width: 100%;
+  min-height: 92px;
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.rm-dropdown {
+  position: relative;
+  display: inline-block;
+}
+
+.rm-listbox {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 60;
+  min-width: 210px;
+  max-height: 300px;
+  overflow-y: auto;
+  background: var(--rm-bg-elevated);
+  border: 1px solid var(--rm-border-input);
+  border-radius: var(--rm-radius-md);
+  box-shadow: var(--rm-shadow-overlay);
+  padding: 4px;
+}
+
+.rm-listbox-option {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  color: var(--rm-text-primary);
+  padding: 7px 10px;
+  font-size: 13px;
+  border-radius: var(--rm-radius-sm);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rm-listbox-option:hover,
+.rm-listbox-option[aria-selected="true"] {
+  background: var(--rm-bg-selected);
+}
+
+/* Main Workspace & 1120px Adaptive Split-Pane Detail Panel */
+.rm-workspace {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+}
+
+.rm-main-stage {
+  flex: 1;
+  min-width: 0;
+  padding: 14px 16px;
+  overflow: auto;
+}
+
+/* Single-Row 4-Column Kanban */
+.rm-kanban-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(250px, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.rm-kanban-col {
+  background: var(--rm-bg-surface);
+  border: 1px solid var(--rm-border-subtle);
+  border-radius: var(--rm-radius-md);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rm-kanban-col-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--rm-border-subtle);
+}
+
+.rm-card {
+  background: var(--rm-bg-elevated);
+  border: 1px solid var(--rm-border-subtle);
+  border-radius: var(--rm-radius-sm);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rm-card[data-selected="true"] {
+  border-color: var(--rm-border-focus);
+  background: var(--rm-bg-selected);
+}
+
+.rm-card-title-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  color: var(--rm-text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.rm-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.rm-badge[data-tone="todo"] { color: var(--rm-status-todo); background: var(--rm-status-todo-bg); }
+.rm-badge[data-tone="onhold"] { color: var(--rm-status-onhold); background: var(--rm-status-onhold-bg); }
+.rm-badge[data-tone="doing"] { color: var(--rm-status-doing); background: var(--rm-status-doing-bg); }
+.rm-badge[data-tone="review"] { color: var(--rm-status-review); background: var(--rm-status-review-bg); }
+.rm-badge[data-tone="done"] { color: var(--rm-status-done); background: var(--rm-status-done-bg); }
+.rm-badge[data-tone="danger"] { color: var(--rm-danger-text); background: var(--rm-danger-bg); }
+.rm-badge[data-tone="warning"] { color: var(--rm-warning-text); background: var(--rm-warning-bg); }
+
+/* List & Treegrid Table */
+.rm-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--rm-bg-surface);
+  border: 1px solid var(--rm-border-subtle);
+  border-radius: var(--rm-radius-md);
+  overflow: hidden;
+  font-size: 13px;
+}
+
+.rm-table th,
+.rm-table td {
+  padding: 9px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--rm-border-subtle);
+}
+
+.rm-table th {
+  color: var(--rm-text-secondary);
+  font-weight: 600;
+  background: var(--rm-bg-elevated);
+}
+
+/* Detail Panel: Modal overlay below 1120px, side-by-side split pane at >= 1120px */
+.rm-detail-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--rm-bg-backdrop);
+  z-index: 40;
+}
+
+.rm-detail-panel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(540px, 100vw);
+  background: var(--rm-bg-surface);
+  border-left: 1px solid var(--rm-border-subtle);
+  box-shadow: var(--rm-shadow-overlay);
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+}
+
+@media (min-width: 1120px) {
+  .rm-detail-backdrop {
+    display: none !important;
+  }
+  .rm-detail-panel {
+    position: static;
+    width: 480px;
+    flex-shrink: 0;
+    box-shadow: none;
+  }
+}
+
+.rm-tabs {
+  display: flex;
+  border-bottom: 1px solid var(--rm-border-subtle);
+  padding: 0 12px;
+  gap: 4px;
+  overflow-x: auto;
+}
+
+.rm-tab-btn {
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--rm-text-secondary);
+  padding: 10px 10px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rm-tab-btn[aria-selected="true"] {
+  color: var(--rm-accent-primary);
+  border-bottom-color: var(--rm-accent-primary);
+  font-weight: 600;
+}
+
+/* Modal Dialog (422 Required Fields / Test Subissue / Staged Timesheet) */
+.rm-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--rm-bg-backdrop);
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.rm-modal {
+  width: min(560px, 100%);
+  max-height: 88vh;
+  overflow-y: auto;
+  background: var(--rm-bg-surface);
+  border: 1px solid var(--rm-border-input);
+  border-radius: var(--rm-radius-lg);
+  box-shadow: var(--rm-shadow-overlay);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.rm-code {
+  font-family: var(--rm-font-mono);
+  font-size: 12px;
+}
+
+.redmine-kroki-img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  border-radius: var(--rm-radius-sm);
+}
+
+@media (any-pointer: coarse) {
+  .rm-btn,
+  .rm-input,
+  .rm-listbox-option,
+  .rm-tab-btn {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rm-root *,
+  .rm-root *::before,
+  .rm-root *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

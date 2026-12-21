@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DBackup 任务工作台 - DSH Redmine</title>
+  <link rel="stylesheet" href="./styles/tokens.css" />
+</head>
+<body style="margin: 0">
+  <div id="dsh-redmine-companion-mount"></div>
+  <div id="dsh-redmine-workbench-mount"></div>
+  <script type="module">
+    import { RedmineWorkbenchApiClient } from './core/api-client.js';
+    import { RedmineWorkbenchView } from './views/workbench.js';
+    import { RedmineCompanionBar } from './views/companion-bar.js';
+
+    const params = new URLSearchParams(window.location.search);
+    const sessionId = params.get('sessionId') || null;
+    const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+
+    const workbench = new RedmineWorkbenchView({
+      mountEl: document.getElementById('dsh-redmine-workbench-mount'),
+      apiClient,
+      sessionId,
+    });
+
+    if (sessionId) {
+      const companion = new RedmineCompanionBar({
+        mountEl: document.getElementById('dsh-redmine-companion-mount'),
+        apiClient,
+        sessionId,
+        onStageTimesheetEntry: (entry) => workbench.stageTimesheetEntry(entry),
+        onOpenIssueInWorkbench: (issueId) => workbench.openIssueDetail(issueId),
+        onNotify: (msg) => {
+          workbench.state.bannerMessage = msg;
+          workbench.render();
+        },
+      });
+      companion.init().catch(console.error);
+    }
+
+    workbench.init().catch(console.error);
+  </script>
+</body>
+</html>

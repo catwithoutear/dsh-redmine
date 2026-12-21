@@ -1,0 +1,424 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { RedmineHttpError } from './adapters/scutech-redmine-client.js';
+import { scrubSecretFromText } from './constants.js';
+import { DomainValidationError } from './domain/transition-validator.js';
+import { SecurityRejectionError } from './security.js';
+
+const JSON_BODY_LIMIT_BYTES = 1024 * 1024; // 1MB
+const UPLOAD_BODY_LIMIT_BYTES = 20 * 1024 * 1024; // 20MB
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WEB_ROOT_DIR = path.resolve(__dirname, '../web');
+
+const STATIC_MIME_TYPES = Object.freeze({
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+});
+
+async function readStreamBuffer(req, maxBytes) {
+  if (Buffer.isBuffer(req.rawBody)) {
+    if (req.rawBody.length > maxBytes) {
+      throw new DomainValidationError(`请求体超出 ${maxBytes} 字节上限`, {
+        statusCode: 413,
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+    }
+    return req.rawBody;
+  }
+  if (req.body !== undefined && req.body !== null) {
+    if (Buffer.isBuffer(req.body)) {
+      if (req.body.length > maxBytes) {
+        throw new DomainValidationError(`请求体超出 ${maxBytes} 字节上限`, {
+          statusCode: 413,
+          code: 'PAYLOAD_TOO_LARGE',
+        });
+      }
+      return req.body;
+    }
+    if (typeof req.body === 'string') {
+      const buf = Buffer.from(req.body, 'utf8');
+      if (buf.length > maxBytes) {
+        throw new DomainValidationError(`请求体超出 ${maxBytes} 字节上限`, {
+          statusCode: 413,
+          code: 'PAYLOAD_TOO_LARGE',
+        });
+      }
+      return buf;
+    }
+    if (typeof req.body === 'object') {
+      const buf = Buffer.from(JSON.stringify(req.body), 'utf8');
+      if (buf.length > maxBytes) {
+        throw new DomainValidationError(`请求体超出 ${maxBytes} 字节上限`, {
+          statusCode: 413,
+          code: 'PAYLOAD_TOO_LARGE',
+        });
+      }
+      return buf;
+    }
+  }
+
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new DomainValidationError(`请求体超出 ${maxBytes} 字节上限`, {
+        statusCode: 413,
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function readJsonBody(req, maxBytes = JSON_BODY_LIMIT_BYTES) {
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    const sizeCheck = Buffer.byteLength(JSON.stringify(req.body), 'utf8');
+    if (sizeCheck > maxBytes) {
+      throw new DomainValidationError('JSON 请求体超过 1MB 上限', {
+        statusCode: 413,
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+    }
+    return req.body;
+  }
+  const buf = await readStreamBuffer(req, maxBytes);
+  const rawText = buf.toString('utf8').trim();
+  if (!rawText) return {};
+  try {
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('JSON root must be an object');
+    }
+    return parsed;
+  } catch {
+    throw new DomainValidationError('JSON 请求体格式非法', {
+      statusCode: 400,
+      code: 'INVALID_JSON',
+    });
+  }
+}
+
+function sendJson(res, statusCode, payload, secretsToScrub = []) {
+  const safeBody = scrubSecretFromText(JSON.stringify(payload), secretsToScrub);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(safeBody);
+}
+
+/**
+ * Creates the unified HTTP route controller for all 13 `/api/redmine/*` endpoints
+ * plus static `/redmine-workbench/*` frontend module delivery.
+ */
+export function createRedmineHttpHandler({
+  config,
+  guardrails,
+  projections,
+  securityGuard,
+  webRootDir = WEB_ROOT_DIR,
+}) {
+  const secrets = [config.apiKey];
+
+  const handleApiRequest = async (req, res, parsedUrl) => {
+    await securityGuard.assertAuthorized(req);
+
+    const method = String(req.method || 'GET').toUpperCase();
+    const pathname = parsedUrl.pathname;
+    const sp = parsedUrl.searchParams;
+
+    // 1. GET /api/redmine/bootstrap
+    if (method === 'GET' && pathname === '/api/redmine/bootstrap') {
+      const dto = await guardrails.getBootstrap({
+        activeDay: sp.get('activeDay') || undefined,
+        includeClosedVersions: sp.get('includeClosedVersions') === '1',
+      });
+      sendJson(res, 200, dto, secrets);
+      return true;
+    }
+
+    // 2. GET /api/redmine/issues
+    if (method === 'GET' && pathname === '/api/redmine/issues') {
+      const versionId = sp.get('versionId') || sp.get('version') || 'all';
+      const scope = sp.get('scope') || 'sole';
+      const q = sp.get('q') || '';
+      const includeHierarchy = sp.get('includeHierarchy') === '1';
+      const dto = await guardrails.listIssues({
+        versionId,
+        scope,
+        q,
+        includeHierarchy,
+      });
+      sendJson(res, 200, dto, secrets);
+      return true;
+    }
+
+    // 3 & 4. GET / PUT /api/redmine/issues/:id
+    const issueExactMatch = /^\/api\/redmine\/issues\/(\d+)$/.exec(pathname);
+    if (issueExactMatch) {
+      const issueId = Number(issueExactMatch[1]);
+      if (method === 'GET') {
+        const sessionId = sp.get('sessionId') || undefined;
+        const workspaceRoot = sessionId ? projections.getWorkspaceRootForSession(sessionId) : null;
+        const result = await guardrails.getIssueDetail(issueId, {
+          wikiPage: sp.get('wikiPage') || undefined,
+          includeWiki: true,
+          includeSubtree: sp.get('includeSubtree') === '1',
+          workspaceRoot,
+        });
+        sendJson(res, 200, result, secrets);
+        return true;
+      }
+      if (method === 'PUT') {
+        const body = await readJsonBody(req);
+        const workspaceRoot = body.sessionId
+          ? projections.getWorkspaceRootForSession(String(body.sessionId))
+          : null;
+        const updated = await guardrails.updateIssue(issueId, body, { workspaceRoot });
+        sendJson(res, 200, { issue: updated }, secrets);
+        return true;
+      }
+    }
+
+    // 5. POST /api/redmine/issues/:id/test-subissue
+    const testSubMatch = /^\/api\/redmine\/issues\/(\d+)\/test-subissue$/.exec(pathname);
+    if (method === 'POST' && testSubMatch) {
+      const parentId = Number(testSubMatch[1]);
+      const body = await readJsonBody(req);
+      const workspaceRoot = body.sessionId
+        ? projections.getWorkspaceRootForSession(String(body.sessionId))
+        : null;
+      const createdIssue = await guardrails.createTestSubissue(parentId, body, { workspaceRoot });
+      sendJson(res, 201, { createdIssue }, secrets);
+      return true;
+    }
+
+    // 6 & 7. GET / PUT /api/redmine/issues/:id/triage-note
+    const triageMatch = /^\/api\/redmine\/issues\/(\d+)\/triage-note$/.exec(pathname);
+    if (triageMatch) {
+      const issueId = Number(triageMatch[1]);
+      if (method === 'GET') {
+        const sessionId = sp.get('sessionId') || undefined;
+        const workspaceRoot = sessionId ? projections.getWorkspaceRootForSession(sessionId) : null;
+        const triageNote = await guardrails.getTriageNote(issueId, { workspaceRoot });
+        sendJson(res, 200, { triageNote }, secrets);
+        return true;
+      }
+      if (method === 'PUT') {
+        const body = await readJsonBody(req);
+        const workspaceRoot = body.sessionId
+          ? projections.getWorkspaceRootForSession(String(body.sessionId))
+          : null;
+        const triageNote = await guardrails.saveTriageNote(issueId, body, { workspaceRoot });
+        sendJson(res, 200, { triageNote }, secrets);
+        return true;
+      }
+    }
+
+    // 8. POST /api/redmine/uploads
+    if (method === 'POST' && pathname === '/api/redmine/uploads') {
+      const contentType = String(req.headers['content-type'] || '').toLowerCase();
+      if (!contentType.startsWith('application/octet-stream')) {
+        throw new DomainValidationError('上传附件必须使用 Content-Type: application/octet-stream', {
+          statusCode: 415,
+          code: 'UNSUPPORTED_MEDIA_TYPE',
+        });
+      }
+      const filename = sp.get('filename') || 'attachment.bin';
+      const binaryBuf = await readStreamBuffer(req, UPLOAD_BODY_LIMIT_BYTES);
+      const uploaded = await guardrails.client.uploadBinary(filename, binaryBuf, {
+        maxBytes: UPLOAD_BODY_LIMIT_BYTES,
+      });
+      sendJson(res, 201, uploaded, secrets);
+      return true;
+    }
+
+    // 9. GET /api/redmine/attachments/:id
+    const attMatch = /^\/api\/redmine\/attachments\/(\d+)$/.exec(pathname);
+    if (method === 'GET' && attMatch) {
+      const attId = Number(attMatch[1]);
+      const downloaded = await guardrails.client.downloadAttachment(attId);
+      res.writeHead(downloaded.statusCode, downloaded.headers);
+      res.end(downloaded.buffer);
+      return true;
+    }
+
+    // 10. POST /api/redmine/preview
+    if (method === 'POST' && pathname === '/api/redmine/preview') {
+      const body = await readJsonBody(req, JSON_BODY_LIMIT_BYTES);
+      const preview = await guardrails.previewMarkdown(body);
+      sendJson(res, 200, preview, secrets);
+      return true;
+    }
+
+    // 11. GET /api/redmine/timesheet
+    if (method === 'GET' && pathname === '/api/redmine/timesheet') {
+      const from = sp.get('from') || '';
+      const to = sp.get('to') || '';
+      const rangeDto = await guardrails.getTimesheet(from, to);
+      sendJson(res, 200, rangeDto, secrets);
+      return true;
+    }
+
+    // 12. POST /api/redmine/timesheet/commit
+    if (method === 'POST' && pathname === '/api/redmine/timesheet/commit') {
+      const body = await readJsonBody(req);
+      const result = await guardrails.commitTimesheet(body);
+      sendJson(res, 200, result, secrets);
+      return true;
+    }
+
+    // 13. GET / PUT /api/redmine/sessions/:sid/binding
+    const bindingMatch = /^\/api\/redmine\/sessions\/([^/]+)\/binding$/.exec(pathname);
+    if (bindingMatch) {
+      const sid = decodeURIComponent(bindingMatch[1]);
+      if (method === 'GET') {
+        const projection = projections.getProjection(sid);
+        sendJson(res, 200, { projection }, secrets);
+        return true;
+      }
+      if (method === 'PUT') {
+        const body = await readJsonBody(req);
+        const projection = await projections.updateBinding(sid, body);
+        sendJson(res, 200, { projection }, secrets);
+        return true;
+      }
+    }
+
+    return false;
+  };
+
+  const handleStaticWebAsset = async (req, res, parsedUrl) => {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') return false;
+    const prefix = '/redmine-workbench';
+    if (parsedUrl.pathname !== prefix && !parsedUrl.pathname.startsWith(`${prefix}/`)) {
+      return false;
+    }
+    await securityGuard.assertAuthorized(req);
+
+    const relPath =
+      parsedUrl.pathname === prefix || parsedUrl.pathname === `${prefix}/`
+        ? 'index.html'
+        : parsedUrl.pathname.slice(prefix.length + 1);
+
+    const candidate = path.resolve(webRootDir, relPath);
+    if (candidate !== webRootDir && !candidate.startsWith(`${webRootDir}${path.sep}`)) {
+      sendJson(res, 403, { code: 'FORBIDDEN_PATH', message: '拒绝越界静态资源访问' }, secrets);
+      return true;
+    }
+
+    try {
+      const lst = await fs.lstat(candidate);
+      if (!lst.isFile() || lst.isSymbolicLink()) {
+        sendJson(res, 404, { code: 'NOT_FOUND', message: '静态资源不存在' }, secrets);
+        return true;
+      }
+      const ext = path.extname(candidate).toLowerCase();
+      const mime = STATIC_MIME_TYPES[ext] || 'application/octet-stream';
+      const content = await fs.readFile(candidate);
+      res.writeHead(200, {
+        'Content-Type': mime,
+        'Content-Length': String(content.length),
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-cache',
+      });
+      res.end(method === 'HEAD' ? undefined : content);
+      return true;
+    } catch {
+      sendJson(res, 404, { code: 'NOT_FOUND', message: '静态资源不存在' }, secrets);
+      return true;
+    }
+  };
+
+  return async function handleHttpRequest(req, res) {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(req.url || '/', `http://${req.headers?.host || 'localhost'}`);
+    } catch {
+      sendJson(res, 400, { code: 'INVALID_URL', message: '非法请求路径' }, secrets);
+      return true;
+    }
+
+    try {
+      if (parsedUrl.pathname.startsWith('/api/redmine/')) {
+        const matched = await handleApiRequest(req, res, parsedUrl);
+        if (!matched) {
+          sendJson(res, 404, { code: 'ROUTE_NOT_FOUND', message: `未知接口: ${parsedUrl.pathname}` }, secrets);
+        }
+        return true;
+      }
+      if (parsedUrl.pathname.startsWith('/redmine-workbench')) {
+        return await handleStaticWebAsset(req, res, parsedUrl);
+      }
+      return false;
+    } catch (err) {
+      if (err instanceof SecurityRejectionError) {
+        sendJson(res, err.statusCode, { code: err.code, message: err.message }, secrets);
+        return true;
+      }
+      if (err instanceof DomainValidationError) {
+        const payload =
+          err.payload && Object.keys(err.payload).length > 0
+            ? err.payload
+            : { code: err.code, message: err.message };
+        sendJson(res, err.statusCode, payload, secrets);
+        return true;
+      }
+      if (err instanceof RedmineHttpError) {
+        sendJson(res, err.statusCode, { code: err.code, message: err.message }, secrets);
+        return true;
+      }
+      const safeMessage = scrubSecretFromText(err?.message || '内部服务错误', secrets);
+      sendJson(res, 500, { code: 'INTERNAL_ERROR', message: safeMessage }, secrets);
+      return true;
+    }
+  };
+}
+
+/**
+ * Declarative route table descriptor for DSH 0.3.x host router registration (`requestBody: 'buffered'` / `'raw'`).
+ */
+export const DSH_ROUTE_DESCRIPTORS = Object.freeze([
+  { method: 'GET', path: '/api/redmine/bootstrap' },
+  { method: 'GET', path: '/api/redmine/issues' },
+  { method: 'GET', path: '/api/redmine/issues/:id' },
+  { method: 'PUT', path: '/api/redmine/issues/:id', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'POST', path: '/api/redmine/issues/:id/test-subissue', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'GET', path: '/api/redmine/issues/:id/triage-note' },
+  { method: 'PUT', path: '/api/redmine/issues/:id/triage-note', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'POST', path: '/api/redmine/uploads', options: { requestBody: 'stream', maxBodyBytes: UPLOAD_BODY_LIMIT_BYTES } },
+  { method: 'GET', path: '/api/redmine/attachments/:id' },
+  { method: 'POST', path: '/api/redmine/preview', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'GET', path: '/api/redmine/timesheet' },
+  { method: 'POST', path: '/api/redmine/timesheet/commit', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'GET', path: '/api/redmine/sessions/:sid/binding' },
+  { method: 'PUT', path: '/api/redmine/sessions/:sid/binding', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+]);
+
+export function registerRoutesWithHost(ctx, handler) {
+  const router = ctx?.router || ctx?.server?.router || ctx?.http;
+  if (!router) return [];
+  const disposers = [];
+
+  if (typeof router.register === 'function') {
+    for (const desc of DSH_ROUTE_DESCRIPTORS) {
+      const dispose = router.register(desc.method, desc.path, handler, desc.options || {});
+      if (typeof dispose === 'function') disposers.push(dispose);
+    }
+  } else if (typeof router.use === 'function') {
+    const dispose = router.use(handler);
+    if (typeof dispose === 'function') disposers.push(dispose);
+  }
+  return disposers;
+}

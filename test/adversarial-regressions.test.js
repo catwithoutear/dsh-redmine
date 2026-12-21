@@ -1,0 +1,349 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import { TextileMacroCodec } from '../src/adapters/textile-macro-codec.js';
+import { HierarchyAggregator, normalizeIssueRelations } from '../src/domain/hierarchy-aggregator.js';
+import { TriageNoteStore } from '../src/domain/triage-note-store.js';
+import { RedmineProjectionService } from '../src/projections.js';
+import { RouteSecurityGuard } from '../src/security.js';
+import { OverlayStackController } from '../web/core/overlay-stack.js';
+
+test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t) => {
+  await t.test('T-17: freezes <pre><code> before Kroki scan, blocks prototype-chain diagram types, and avoids link double-encoding', async () => {
+    const krokiCalls = [];
+    const codec = new TextileMacroCodec({
+      krokiBaseUrl: 'https://kroki.internal/api', // no trailing slash -> must preserve `/api/`!
+      fetchImpl: async (url, init) => {
+        krokiCalls.push({ url, body: init.body });
+        return new Response('<svg xmlns="http://www.w3.org/2000/svg"></svg>', {
+          status: 200,
+          headers: { 'Content-Type': 'image/svg+xml; charset=utf-8' },
+        });
+      },
+    });
+
+    // 1. Kroki inside <pre><code> + prototype property names (`toString`, `__proto__`, `constructor`) must issue ZERO requests!
+    const input = [
+      '<pre><code>',
+      '{{kroki(mermaid)',
+      'graph TD; SECRET-->LEAK;',
+      '}}',
+      '</code></pre>',
+      '{{kroki(toString)',
+      'graph TD; A-->B;',
+      '}}',
+      '{{kroki(constructor)',
+      'graph TD; A-->B;',
+      '}}',
+      '{{kroki(mermaid/svg)',
+      'graph LR; Safe-->Diagram;',
+      '}}',
+      '参见 [[Foo&Bar|A&B]] 以及 "Click":https://example.com"onmouseover="alert(1)',
+    ].join('\n');
+
+    const { renderedHtml, krokiFallbackBlocks } = await codec.renderTextileToSafeHtml(input);
+    assert.equal(krokiCalls.length, 1, 'Only the legitimate outside-<pre> mermaid block may call Kroki');
+    assert.equal(krokiCalls[0].url, 'https://kroki.internal/api/mermaid/svg', 'Must preserve /api/ sub-path');
+    assert.equal(krokiCalls[0].body.includes('SECRET'), false);
+    assert.equal(krokiFallbackBlocks.length, 2, 'toString and constructor fall back safely without HTTP requests');
+    assert.ok(renderedHtml.includes('href="#wiki:Foo%26Bar"'), 'Wiki href must encode & once, not %26amp%3B');
+    assert.ok(renderedHtml.includes('href="https://example.com"'), 'External link must stop before &quot;');
+    assert.equal(renderedHtml.includes('onmouseover="alert'), false);
+  });
+
+  await t.test('T-18: TriageNoteStore blocks hardlinks (nlink > 1), directory masquerading, boolean issueId coercion, and memory mutation', async () => {
+    const store = new TriageNoteStore();
+
+    // Reject boolean `true` -> `1` coercion
+    await assert.rejects(() => store.readNote(true), (err) => err.statusCode === 400);
+    await assert.rejects(
+      () => store.writeNote(true, { readiness: 'plan-ready', changeProposal: 'no', contentMd: 'x' }),
+      (err) => err.statusCode === 400
+    );
+
+    // Memory fallback immutability
+    await store.writeNote(10, { readiness: 'plan-ready', changeProposal: 'no', contentMd: 'original' });
+    const m1 = await store.readNote(10);
+    m1.contentMd = 'MUTATED_BY_CALLER';
+    const m2 = await store.readNote(10);
+    assert.equal(m2.contentMd, 'original');
+
+    const wsRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-rm-hl-ws-'));
+    const outDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-rm-hl-out-'));
+    const secretFile = path.join(outDir, 'secret.md');
+    await fs.writeFile(secretFile, 'TOP_SECRET_HARDLINK_TARGET', 'utf8');
+
+    t.after(async () => {
+      await fs.rm(wsRoot, { recursive: true, force: true });
+      await fs.rm(outDir, { recursive: true, force: true });
+    });
+
+    const issue20Dir = path.join(wsRoot, '.changes', '20');
+    await fs.mkdir(issue20Dir, { recursive: true });
+    await fs.link(secretFile, path.join(issue20Dir, 'research.md'));
+
+    await assert.rejects(
+      () => store.readNote(20, { workspaceRoot: wsRoot }),
+      (err) => err.statusCode === 403 && err.code === 'HARDLINK_ESCAPE_REJECTED'
+    );
+    await assert.rejects(
+      () => store.writeNote(20, { readiness: 'plan-ready', changeProposal: 'no', contentMd: 'overwrite' }, { workspaceRoot: wsRoot }),
+      (err) => err.statusCode === 403 && err.code === 'HARDLINK_ESCAPE_REJECTED'
+    );
+
+    // Directory placed at `.changes/50/research.md` -> controlled 403 INVALID_PATH_TYPE instead of raw EISDIR
+    await fs.mkdir(path.join(wsRoot, '.changes', '50', 'research.md'), { recursive: true });
+    await assert.rejects(
+      () => store.readNote(50, { workspaceRoot: wsRoot }),
+      (err) => err.statusCode === 403 && err.code === 'INVALID_PATH_TYPE'
+    );
+  });
+
+  await t.test('T-19: RouteSecurityGuard blocks cross-scheme Origin, userinfo in Origin, and malformed Host ports', async () => {
+    const guard = new RouteSecurityGuard();
+
+    // Cross-scheme (`https:` Origin hitting unencrypted `http:` socket)
+    await assert.rejects(
+      () =>
+        guard.assertAuthorized({
+          method: 'POST',
+          socket: { remoteAddress: '127.0.0.1', encrypted: false },
+          headers: {
+            host: 'localhost:3000',
+            origin: 'https://localhost:3000',
+            'x-dsh-redmine-client': '1',
+          },
+        }),
+      (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+    );
+
+    // Userinfo in Origin
+    await assert.rejects(
+      () =>
+        guard.assertAuthorized({
+          method: 'POST',
+          socket: { remoteAddress: '127.0.0.1', encrypted: false },
+          headers: {
+            host: 'localhost:3000',
+            origin: 'http://user:pass@localhost:3000',
+            'x-dsh-redmine-client': '1',
+          },
+        }),
+      (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+    );
+
+    // Out-of-range port & multi-colon Host
+    for (const badHost of ['localhost:99999', 'localhost:0', 'localhost:3000:4000']) {
+      await assert.rejects(
+        () =>
+          guard.assertAuthorized({
+            method: 'GET',
+            socket: { remoteAddress: '127.0.0.1' },
+            headers: { host: badHost },
+          }),
+        (err) => err.statusCode === 403 && err.code === 'FORBIDDEN_HOST'
+      );
+    }
+  });
+
+  await t.test('T-20: RedmineProjectionService preserves full atomicity on async errors and rejects concurrent TOCTOU lost updates', async () => {
+    let clockMs = 1_000_000;
+    const mockGuardrails = {
+      getIssueDetail: async (id) => {
+        await new Promise((r) => setTimeout(r, 20));
+        if (id === 404) {
+          const e = new Error('Not found');
+          e.statusCode = 404;
+          throw e;
+        }
+        return {
+          issue: {
+            id,
+            tracker: { name: 'Bug' },
+            subject: `Issue #${id}`,
+            status: { id: 2, name: 'In Progress', displayLabelZh: '进行中' },
+            parentId: null,
+            customFields: { cf_56: `fix/${id}` },
+            relations: [],
+            triageNote: { readiness: 'plan-ready' },
+          },
+          subtree: undefined,
+        };
+      },
+    };
+
+    const svc = new RedmineProjectionService({
+      guardrails: mockGuardrails,
+      nowFn: () => clockMs,
+    });
+    svc.ensureSession('s1');
+
+    // Bind #100 (`rev -> 2`) and start timer (`rev -> 3`)
+    await svc.updateBinding('s1', { expectedRev: 1, boundIssueId: 100 });
+    await svc.updateBinding('s1', { expectedRev: 2, timerAction: 'start' });
+    clockMs += 65_000;
+
+    // Path A: Switch to failing #404 while timer is running -> MUST NOT pause timer or bump accumulatedSec!
+    await assert.rejects(() => svc.updateBinding('s1', { expectedRev: 3, boundIssueId: 404 }));
+    let snap = svc.getProjection('s1');
+    assert.equal(snap.rev, 3);
+    assert.equal(snap.boundIssue.id, 100);
+    assert.equal(snap.timer.running, true);
+    assert.equal(snap.timer.accumulatedSec, 0);
+
+    // Path C: `boundIssueId: null` + `timerAction: 'start'` -> MUST throw 400 with ZERO state change!
+    await assert.rejects(
+      () => svc.updateBinding('s1', { expectedRev: 3, boundIssueId: null, timerAction: 'start' }),
+      (err) => err.statusCode === 400
+    );
+    snap = svc.getProjection('s1');
+    assert.equal(snap.rev, 3);
+    assert.equal(snap.boundIssue.id, 100);
+    assert.equal(snap.timer.running, true);
+
+    // Pause timer legitimately (`rev -> 4, accumulatedSec = 65`)
+    await svc.updateBinding('s1', { expectedRev: 3, timerAction: 'pause' });
+
+    // Path B: `timerAction: 'reset'` + failing `boundIssueId: 404` -> MUST NOT wipe `accumulatedSec = 65`!
+    await assert.rejects(() =>
+      svc.updateBinding('s1', { expectedRev: 4, stagedIssueId: 100, timerAction: 'reset', boundIssueId: 404 })
+    );
+    snap = svc.getProjection('s1');
+    assert.equal(snap.rev, 4);
+    assert.equal(snap.timer.accumulatedSec, 65);
+
+    // Concurrent TOCTOU race: two simultaneous `expectedRev: 4` switches (`#201` vs `#202`) -> exactly ONE wins!
+    const outcomes = await Promise.allSettled([
+      svc.updateBinding('s1', { expectedRev: 4, boundIssueId: 201 }),
+      svc.updateBinding('s1', { expectedRev: 4, boundIssueId: 202 }),
+    ]);
+    const fulfilled = outcomes.filter((o) => o.status === 'fulfilled');
+    const rejected = outcomes.filter((o) => o.status === 'rejected');
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.equal(rejected[0].reason.statusCode, 409);
+    assert.equal(rejected[0].reason.code, 'STALE_PROJECTION_REV');
+  });
+
+  await t.test('T-21: OverlayStackController viewport-dismiss restores focus, self-relations are dropped, and wide BFS discovers all grandchildren', async () => {
+    const winListeners = new Map();
+    const fakeDoc = { activeElement: null, addEventListener: () => {}, removeEventListener: () => {} };
+    const fakeWin = {
+      addEventListener: (tName, fn) => winListeners.set(tName, fn),
+      removeEventListener: (tName) => winListeners.delete(tName),
+    };
+    const triggerBtn = {
+      focused: false,
+      focus() {
+        this.focused = true;
+        fakeDoc.activeElement = this;
+      },
+    };
+    const menuOption = {
+      focus() {
+        fakeDoc.activeElement = this;
+      },
+    };
+
+    const stack = new OverlayStackController(fakeDoc, fakeWin);
+    let closed = false;
+    stack.push({
+      id: 'menu-test',
+      triggerEl: triggerBtn,
+      dismissOnViewportChange: true,
+      onClose: () => {
+        closed = true;
+      },
+    });
+    menuOption.focus();
+    assert.equal(fakeDoc.activeElement, menuOption);
+
+    // Trigger scroll -> menu closes AND focus returns to `triggerBtn`!
+    winListeners.get('scroll')();
+    assert.equal(closed, true);
+    assert.equal(fakeDoc.activeElement, triggerBtn);
+    stack.destroy();
+
+    // Self-relation rejection
+    const selfRels = normalizeIssueRelations(
+      10,
+      [{ id: 1, issue_id: 10, issue_to_id: 10, relation_type: 'blocks' }],
+      new Map()
+    );
+    assert.equal(selfRels.length, 0);
+
+    // Wide BFS frontier: root #1 with 9 children (#10..#18), each having 1 grandchild (#100..#108)
+    const childrenMap = new Map([[1, []]]);
+    for (let c = 10; c <= 18; c += 1) {
+      childrenMap.get(1).push({ id: c, parent: { id: 1 }, status: { id: 2, name: 'In Progress' } });
+      childrenMap.set(c, [{ id: c * 10, parent: { id: c }, status: { id: 1, name: 'New' } }]);
+    }
+    const stubClient = {
+      config: { defaultProjectId: 13 },
+      fetchIssuesByIds: async () => [],
+      fetchChildrenByParentId: async (pid) => childrenMap.get(pid) || [],
+      mapRawIssueToSummary: (raw) => ({
+        id: raw.id,
+        isAccessible: true,
+        projectId: 13,
+        tracker: { id: 6, name: 'Task' },
+        subject: `Node ${raw.id}`,
+        status: { id: raw.status.id, name: raw.status.name, displayLabelZh: '进行中', columnKey: 'doing', isClosed: false, isOnHold: false },
+        priority: { id: 2, name: 'Normal' },
+        assignees: [],
+        parentId: raw.parent ? raw.parent.id : null,
+        customFields: { cf_56: 'feat/x', cf_90: '', cf_106: [], cf_127: '', cf_137: '', cf_142: '', cf_143: '', cf_144: '', cf_146: '' },
+        relations: [],
+        mySprintSpentHours: 1,
+        issueTotalSpentHours: 1,
+        subtreeTotalSpentHours: 1,
+        updatedOnUtc: '',
+      }),
+    };
+
+    const agg = new HierarchyAggregator(stubClient);
+    const rootTree = await agg.buildSingleIssueSubtree(
+      { id: 1, parent: null, status: { id: 2, name: 'In Progress' } },
+      7
+    );
+    assert.equal(rootTree.children.length, 9);
+    const child18 = rootTree.children.find((n) => n.issue.id === 18);
+    assert.ok(child18);
+    assert.equal(child18.children.length, 1);
+    assert.equal(child18.children[0].issue.id, 180, '9th child grandchild #180 must not be dropped');
+  });
+
+  await t.test('T-22: prevents colon-delimiter collision in TimesheetLedger idemKey and blocks %2F encoded path traversal in buildUrl', async () => {
+    const { ScutechRedmineClient } = await import('../src/adapters/scutech-redmine-client.js');
+    const { TimesheetLedger } = await import('../src/domain/timesheet-ledger.js');
+    const { normalizePluginConfig } = await import('../src/config.js');
+
+    const cfg = normalizePluginConfig({ baseUrl: 'https://redmine.scutech.com/redmine/', apiKey: 'secret1234' });
+    const client = new ScutechRedmineClient(cfg);
+    assert.throws(() => client.buildUrl('..%2Fadmin.json'), (err) => err.code === 'SUB_URI_VIOLATION');
+    assert.throws(() => client.buildUrl('issues/..%2e%2e/users.json'), (err) => err.code === 'SUB_URI_VIOLATION');
+
+    let postCount = 0;
+    const stubClient = {
+      config: cfg,
+      getCurrentUser: async () => ({ id: 7, login: 'dev', name: 'Dev' }),
+      listMyTimeEntries: async () => [],
+      createTimeEntry: async (tp) => ({ id: 9000 + ++postCount, ...tp }),
+    };
+    const ledger = new TimesheetLedger(stubClient);
+    const r1 = await ledger.commitTimesheetBatch({
+      batchIdempotencyKey: 'a:b',
+      entries: [{ clientEntryId: 'c', spentOn: '2026-12-21', issueId: 101, hours: 1.0, activityId: 27 }],
+    });
+    const r2 = await ledger.commitTimesheetBatch({
+      batchIdempotencyKey: 'a',
+      entries: [{ clientEntryId: 'b:c', spentOn: '2026-12-21', issueId: 102, hours: 1.0, activityId: 27 }],
+    });
+    assert.equal(postCount, 2, 'Distinct (batchKey, clientEntryId) tuples containing colons must never collide');
+    assert.equal(r1.committed[0].dedupedRetry, false);
+    assert.equal(r2.committed[0].dedupedRetry, false);
+  });
+});

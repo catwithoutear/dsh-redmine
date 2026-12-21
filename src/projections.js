@@ -1,0 +1,365 @@
+import { DomainValidationError } from './domain/transition-validator.js';
+
+/**
+ * Converts accumulated timer seconds into staged hours (`INV-6` §7.2):
+ * - Zero-duration early exit: `<= 0` returns `{ shouldStage: false, hours: 0 }`.
+ * - Positive duration: `Math.min(12.0, Math.max(0.5, Math.round(accumulatedSec / 1800) * 0.5))`.
+ */
+export function convertAccumulatedSecToStagedHours(accumulatedSec) {
+  const sec = Number(accumulatedSec || 0);
+  if (!Number.isFinite(sec) || sec <= 0) {
+    return {
+      shouldStage: false,
+      hours: 0,
+      reason: '当前累计时长为 0，无需生成待提交工时',
+    };
+  }
+  const roundedHalfHours = Math.round(sec / 1800) * 0.5;
+  const hours = Math.min(12.0, Math.max(0.5, Number(roundedHalfHours.toFixed(2))));
+  return {
+    shouldStage: true,
+    hours,
+  };
+}
+
+export class RedmineProjectionService {
+  /**
+   * @param {{
+   *   guardrails: import('./domain/guardrail-service.js').DomainGuardrailService,
+   *   resolveSession?: (sessionId: string) => { id: string, workspaceRoot?: string | null } | null,
+   *   nowFn?: () => number,
+   * }} deps
+   */
+  constructor(deps) {
+    this.guardrails = deps.guardrails;
+    this.nowFn = deps.nowFn || (() => Date.now());
+    this._externalResolveSession = deps.resolveSession || null;
+    /** @type {Map<string, { workspaceRoot: string | null, projection: import('./types.js').RedmineSessionProjection }>} */
+    this._sessions = new Map();
+    this._projectionHandle = null;
+  }
+
+  ensureSession(sessionId, { workspaceRoot = null } = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return null;
+    let record = this._sessions.get(sid);
+    if (!record) {
+      record = {
+        workspaceRoot: workspaceRoot || null,
+        projection: {
+          rev: 1,
+          hasWorkspace: Boolean(workspaceRoot),
+          boundIssue: null,
+          linkedTaskGroup: [],
+          timer: {
+            running: false,
+            accumulatedSec: 0,
+            lastResumedAtMs: null,
+            serverNowMs: this.nowFn(),
+          },
+        },
+      };
+      this._sessions.set(sid, record);
+    } else if (workspaceRoot !== undefined && workspaceRoot !== null) {
+      record.workspaceRoot = workspaceRoot;
+      record.projection.hasWorkspace = true;
+    }
+    return record;
+  }
+
+  resolveSessionRecord(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return null;
+    const existing = this._sessions.get(sid);
+    if (existing) return existing;
+
+    if (typeof this._externalResolveSession === 'function') {
+      const hostSession = this._externalResolveSession(sid);
+      if (hostSession) {
+        return this.ensureSession(sid, { workspaceRoot: hostSession.workspaceRoot ?? null });
+      }
+    }
+    return null;
+  }
+
+  getWorkspaceRootForSession(sessionId) {
+    if (!sessionId) return null;
+    const rec = this.resolveSessionRecord(sessionId);
+    if (!rec) {
+      throw new DomainValidationError(`指定的会话不存在: ${sessionId}`, {
+        statusCode: 404,
+        code: 'SESSION_NOT_FOUND',
+      });
+    }
+    return rec.workspaceRoot;
+  }
+
+  async registerWithHost(ctx) {
+    const sp = ctx?.sessionProjections;
+    if (!sp || typeof sp.register !== 'function') {
+      return null;
+    }
+    this._projectionHandle = await sp.register('redmineSession', {
+      initialState: (session) => {
+        const sid = String(session?.id || session?.sessionId || 'default');
+        const ws = session?.workspaceRoot || session?.cwd || null;
+        const rec = this.ensureSession(sid, { workspaceRoot: ws });
+        return this._snapshotProjection(rec.projection);
+      },
+    });
+    return this._projectionHandle;
+  }
+
+  _snapshotProjection(proj) {
+    return {
+      rev: proj.rev,
+      hasWorkspace: proj.hasWorkspace,
+      boundIssue: proj.boundIssue ? { ...proj.boundIssue } : null,
+      linkedTaskGroup: proj.linkedTaskGroup.map((x) => ({ ...x })),
+      timer: {
+        ...proj.timer,
+        serverNowMs: this.nowFn(),
+      },
+    };
+  }
+
+  _syncHostHandle(sessionId, snapshot) {
+    if (!this._projectionHandle) return;
+    try {
+      if (typeof this._projectionHandle.set === 'function') {
+        this._projectionHandle.set(sessionId, snapshot);
+      } else if (typeof this._projectionHandle.update === 'function') {
+        this._projectionHandle.update(sessionId, () => snapshot);
+      }
+    } catch {
+      // best-effort sync
+    }
+  }
+
+  getProjection(sessionId) {
+    const rec = this.resolveSessionRecord(sessionId);
+    if (!rec) {
+      throw new DomainValidationError(`会话不存在: ${sessionId}`, {
+        statusCode: 404,
+        code: 'SESSION_NOT_FOUND',
+      });
+    }
+    return this._snapshotProjection(rec.projection);
+  }
+
+  _pauseTimerCopy(timerCopy, nowMs) {
+    if (!timerCopy.running) return;
+    if (typeof timerCopy.lastResumedAtMs === 'number') {
+      const deltaSec = Math.max(0, Math.round((nowMs - timerCopy.lastResumedAtMs) / 1000));
+      timerCopy.accumulatedSec += deltaSec;
+    }
+    timerCopy.running = false;
+    timerCopy.lastResumedAtMs = null;
+    timerCopy.serverNowMs = nowMs;
+  }
+
+  _throwStaleRev(proj, message = '会话状态版本已过期，请同步最新投影后重试') {
+    throw new DomainValidationError(message, {
+      statusCode: 409,
+      code: 'STALE_PROJECTION_REV',
+      payload: {
+        code: 'STALE_PROJECTION_REV',
+        projection: this._snapshotProjection(proj),
+      },
+    });
+  }
+
+  /**
+   * Atomically mutates session binding and/or timer state under `expectedRev` optimistic concurrency (`INV-6`):
+   * - Stages all mutations on shadow copies (`nextTimer`, `nextBoundIssue`, `nextLinkedTaskGroup`) BEFORE any `await`,
+   *   so upstream `404`/`502` or validation errors NEVER leave `proj` partially mutated without a `rev` bump.
+   * - Re-verifies `proj.rev === expRev` immediately AFTER `await getIssueDetail(...)` to prevent concurrent TOCTOU lost updates.
+   * - Auto-pauses active timer on `boundIssueId` switch and triple-guards `timerAction: 'reset'`.
+   */
+  async updateBinding(sessionId, { expectedRev, boundIssueId, stagedIssueId, includeSubtree = true, timerAction } = {}) {
+    const rec = this.resolveSessionRecord(sessionId);
+    if (!rec) {
+      throw new DomainValidationError(`会话不存在: ${sessionId}`, {
+        statusCode: 404,
+        code: 'SESSION_NOT_FOUND',
+      });
+    }
+
+    const proj = rec.projection;
+    const expRev = typeof expectedRev === 'number' ? expectedRev : Number(expectedRev);
+    if (typeof expectedRev === 'boolean' || !Number.isInteger(expRev) || expRev !== proj.rev) {
+      this._throwStaleRev(proj);
+    }
+
+    const nowMs = this.nowFn();
+    const nextTimer = { ...proj.timer };
+    let nextBoundIssue = proj.boundIssue ? { ...proj.boundIssue } : null;
+    let nextLinkedTaskGroup = proj.linkedTaskGroup.map((x) => ({ ...x }));
+
+    // 1. Validate `reset` guard on shadow state BEFORE any network await
+    if (timerAction === 'reset') {
+      const expectedStagedId = typeof stagedIssueId === 'boolean' ? NaN : Number(stagedIssueId);
+      if (
+        nextTimer.running ||
+        !nextBoundIssue ||
+        !Number.isInteger(expectedStagedId) ||
+        nextBoundIssue.id !== expectedStagedId
+      ) {
+        this._throwStaleRev(proj, '计时器运行中或关联单据已变更，拒绝清零计时时长');
+      }
+      nextTimer.accumulatedSec = 0;
+      nextTimer.lastResumedAtMs = null;
+      nextTimer.serverNowMs = nowMs;
+    }
+
+    // 2. Validate & stage `boundIssueId` transition
+    if (boundIssueId !== undefined) {
+      const currentId = nextBoundIssue ? nextBoundIssue.id : null;
+      const nextId =
+        boundIssueId === null
+          ? null
+          : typeof boundIssueId === 'boolean'
+            ? NaN
+            : Number(boundIssueId);
+
+      if (nextId !== null && (!Number.isInteger(nextId) || nextId <= 0)) {
+        throw new DomainValidationError(`非法绑定单据号: ${String(boundIssueId)}`, {
+          statusCode: 400,
+          code: 'INVALID_PARAMS',
+        });
+      }
+
+      // Fail fast BEFORE awaiting or mutating if caller attempts `boundIssueId: null` + `timerAction: 'start'`
+      if (nextId === null && timerAction === 'start') {
+        throw new DomainValidationError('未绑定任务单据前无法启动会话计时器', {
+          statusCode: 400,
+          code: 'NO_BOUND_ISSUE',
+        });
+      }
+
+      if (nextId === null) {
+        if (currentId !== null && nextTimer.running) {
+          this._pauseTimerCopy(nextTimer, nowMs);
+        }
+        nextBoundIssue = null;
+        nextLinkedTaskGroup = [];
+      } else {
+        const { issue, subtree } = await this.guardrails.getIssueDetail(nextId, {
+          includeSubtree: Boolean(includeSubtree),
+          workspaceRoot: rec.workspaceRoot,
+        });
+
+        // Re-check `proj.rev === expRev` AFTER async network call to prevent TOCTOU lost updates!
+        if (proj.rev !== expRev) {
+          this._throwStaleRev(proj);
+        }
+
+        const settledNowMs = this.nowFn();
+        if (nextId !== currentId && nextTimer.running) {
+          this._pauseTimerCopy(nextTimer, settledNowMs);
+        }
+
+        let parentSummary;
+        const linkedTaskGroup = [];
+
+        if (subtree) {
+          const flatten = (node) => {
+            let role = 'sibling';
+            if (node.issue.id === issue.id) role = 'self';
+            else if (node.depth === 0) role = 'root';
+            else if (node.issue.parentId === issue.id) role = 'child';
+
+            if (issue.parentId && node.issue.id === issue.parentId) {
+              parentSummary = {
+                id: node.issue.id,
+                subject: node.issue.subject,
+                branchCf56: node.issue.customFields.cf_56,
+              };
+            }
+
+            linkedTaskGroup.push({
+              id: node.issue.id,
+              trackerName: node.issue.tracker.name,
+              subject: node.issue.subject,
+              statusName: node.issue.status.name,
+              statusLabelZh: node.issue.status.displayLabelZh,
+              branchCf56: node.issue.customFields.cf_56,
+              relationRole: role,
+            });
+            for (const ch of node.children) flatten(ch);
+          };
+          flatten(subtree);
+        } else {
+          linkedTaskGroup.push({
+            id: issue.id,
+            trackerName: issue.tracker.name,
+            subject: issue.subject,
+            statusName: issue.status.name,
+            statusLabelZh: issue.status.displayLabelZh,
+            branchCf56: issue.customFields.cf_56,
+            relationRole: 'self',
+          });
+        }
+
+        for (const rel of issue.relations) {
+          if (rel.type === 'blocked_by' && !linkedTaskGroup.some((g) => g.id === rel.targetId)) {
+            linkedTaskGroup.push({
+              id: rel.targetId,
+              trackerName: 'Task',
+              subject: rel.targetSubject || `单据 #${rel.targetId}`,
+              statusName: rel.targetStatusName || '',
+              statusLabelZh: rel.targetStatusName || '未知',
+              branchCf56: '',
+              relationRole: 'blocker',
+            });
+          }
+        }
+
+        nextBoundIssue = {
+          id: issue.id,
+          trackerName: issue.tracker.name,
+          subject: issue.subject,
+          statusId: issue.status.id,
+          statusName: issue.status.name,
+          statusLabelZh: issue.status.displayLabelZh,
+          branchCf56: issue.customFields.cf_56,
+          readiness: issue.triageNote.readiness,
+          ...(parentSummary ? { parentSummary } : {}),
+        };
+        nextLinkedTaskGroup = linkedTaskGroup;
+      }
+    }
+
+    const commitNowMs = this.nowFn();
+    if (timerAction === 'start') {
+      if (!nextBoundIssue) {
+        throw new DomainValidationError('未绑定任务单据前无法启动会话计时器', {
+          statusCode: 400,
+          code: 'NO_BOUND_ISSUE',
+        });
+      }
+      if (!nextTimer.running) {
+        nextTimer.running = true;
+        nextTimer.lastResumedAtMs = commitNowMs;
+      }
+      nextTimer.serverNowMs = commitNowMs;
+    } else if (timerAction === 'pause') {
+      this._pauseTimerCopy(nextTimer, commitNowMs);
+    }
+
+    // 3. Atomic synchronous commit + monotonic `rev` increment
+    proj.boundIssue = nextBoundIssue;
+    proj.linkedTaskGroup = nextLinkedTaskGroup;
+    proj.timer = nextTimer;
+    proj.rev += 1;
+
+    const snapshot = this._snapshotProjection(proj);
+    this._syncHostHandle(String(sessionId), snapshot);
+    return snapshot;
+  }
+
+  dispose() {
+    this._sessions.clear();
+    this._projectionHandle = null;
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "name": "dsh-redmine",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Scutech Redmine (DBackup / dbackup2) dual-mode workbench, protocol guardrails, and conversational agent tools for DeepSeek Harness 0.3.x",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/catwithoutear/dsh-redmine.git"
+  },
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./src/types.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/types.d.ts",
+      "default": "./src/index.js"
+    },
+    "./web/*": "./web/*"
+  },
+  "files": [
+    "src/**",
+    "web/**",
+    "scripts/**",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "probe": "node scripts/probe-scutech-instance.mjs",
+    "probe:self-test": "node scripts/probe-scutech-instance.mjs --self-test",
+    "check:dsh": "node scripts/sync-dsh-version.mjs --self-check",
+    "sync:dsh": "node scripts/sync-dsh-version.mjs"
+  },
+  "engines": {
+    "node": ">=22.12.0",
+    "dsh": ">=0.3.0-rc.1 <0.3.1-0"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/schemastery": "^3.20.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  }
+}

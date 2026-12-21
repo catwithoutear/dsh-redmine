@@ -1,0 +1,405 @@
+import {
+  CONTAINER_ISSUE_PRESETS,
+  DBACKUP2_TRACKERS,
+  VERIFIED_ACTIVITIES,
+  formatShanghaiDate,
+  isIssueStatusResolvedOrClosed,
+  parseIsoDateStrict,
+} from '../constants.js';
+import { HierarchyAggregator, normalizeIssueRelations } from './hierarchy-aggregator.js';
+import { DomainValidationError, TransitionValidator } from './transition-validator.js';
+import { TimesheetLedger } from './timesheet-ledger.js';
+import { TriageNoteStore } from './triage-note-store.js';
+
+const VALID_SCOPES = new Set(['sole', 'collab', 'all']);
+
+function extractFirstWikiLink(textile) {
+  const match = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/.exec(String(textile || ''));
+  return match ? match[1].trim() : null;
+}
+
+export class DomainGuardrailService {
+  /**
+   * @param {{
+   *   client: import('../adapters/scutech-redmine-client.js').ScutechRedmineClient,
+   *   codec: import('../adapters/textile-macro-codec.js').TextileMacroCodec,
+   *   hierarchyAggregator?: HierarchyAggregator,
+   *   transitionValidator?: TransitionValidator,
+   *   timesheetLedger?: TimesheetLedger,
+   *   triageNoteStore?: TriageNoteStore,
+   *   nowFn?: () => number,
+   * }} deps
+   */
+  constructor(deps) {
+    this.client = deps.client;
+    this.codec = deps.codec;
+    this.nowFn = deps.nowFn || (() => Date.now());
+    this.hierarchy = deps.hierarchyAggregator || new HierarchyAggregator(this.client);
+    this.transitions = deps.transitionValidator || new TransitionValidator(this.client, this.codec);
+    this.timesheet = deps.timesheetLedger || new TimesheetLedger(this.client, { nowFn: this.nowFn });
+    this.triageNotes = deps.triageNoteStore || new TriageNoteStore();
+
+    this._recentHoursCache = null; // { expiresAt, map: Map<number, number> }
+  }
+
+  invalidateHoursCache() {
+    this._recentHoursCache = null;
+  }
+
+  async _getRecentMyHoursMap() {
+    const now = this.nowFn();
+    if (this._recentHoursCache && this._recentHoursCache.expiresAt > now) {
+      return this._recentHoursCache.map;
+    }
+    const toYmd = formatShanghaiDate(now);
+    const fromYmd = formatShanghaiDate(now - 28 * 86_400_000);
+    const map = new Map();
+    try {
+      const entries = await this.client.listMyTimeEntries(fromYmd, toYmd);
+      for (const e of entries) {
+        if (e.issueId > 0) {
+          map.set(e.issueId, Number(((map.get(e.issueId) || 0) + e.hours).toFixed(2)));
+        }
+      }
+    } catch {
+      // Non-fatal on list summary if time_entries endpoint temporarily degrades
+    }
+    this._recentHoursCache = {
+      expiresAt: now + Math.min(30_000, this.client.config.cacheTtlMs),
+      map,
+    };
+    return map;
+  }
+
+  async getBootstrap({ activeDay, includeClosedVersions = false } = {}) {
+    const dayYmd = activeDay ? String(activeDay).trim() : formatShanghaiDate(this.nowFn());
+    if (!parseIsoDateStrict(dayYmd).valid) {
+      throw new DomainValidationError(`非法日期参数: ${activeDay}`, {
+        statusCode: 400,
+        code: 'INVALID_DATE',
+      });
+    }
+
+    const [currentUser, versionInfo, trackers, dayRange] = await Promise.all([
+      this.client.getCurrentUser(),
+      this.client.getProjectVersions(),
+      this.client.getProjectTrackers(),
+      this.timesheet.getTimesheetRange(dayYmd, dayYmd),
+    ]);
+
+    return {
+      currentUser,
+      openVersions: versionInfo.openVersions,
+      archivedVersionsCount: versionInfo.archivedVersionsCount,
+      ...(includeClosedVersions ? { allVersions: versionInfo.allVersions } : {}),
+      trackers,
+      activities: [...VERIFIED_ACTIVITIES],
+      containerIssues: [...CONTAINER_ISSUE_PRESETS],
+      activeDaySummary: dayRange.days[0],
+    };
+  }
+
+  _matchesQuery(rawIssue, queryLower) {
+    if (!queryLower) return true;
+    if (String(rawIssue.id).includes(queryLower) || `#${rawIssue.id}` === queryLower) return true;
+    if (String(rawIssue.subject || '').toLowerCase().includes(queryLower)) return true;
+    if (String(rawIssue.description || '').toLowerCase().includes(queryLower)) return true;
+    if (String(rawIssue.assigned_to?.name || '').toLowerCase().includes(queryLower)) return true;
+    if (String(rawIssue.fixed_version?.name || '').toLowerCase().includes(queryLower)) return true;
+    if (Array.isArray(rawIssue.custom_fields)) {
+      for (const cf of rawIssue.custom_fields) {
+        const val = Array.isArray(cf?.value) ? cf.value.join(' ') : String(cf?.value ?? '');
+        if (val.toLowerCase().includes(queryLower)) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Lists sprint issues, filters unindexed `cf_*` in memory, derives single-source `trackerCounts` & `sprintProgress` (`INV-2`),
+   * and optionally constructs the bounded `parent_id` spanning forest (`INV-5`).
+   */
+  async listIssues({ versionId = 'all', scope = 'sole', q = '', includeHierarchy = false } = {}) {
+    if (!VALID_SCOPES.has(scope)) {
+      throw new DomainValidationError(`非法经办范围参数: ${scope}`, {
+        statusCode: 400,
+        code: 'INVALID_PARAMS',
+      });
+    }
+
+    const [currentUser, pool, myHoursByIssue] = await Promise.all([
+      this.client.getCurrentUser(),
+      this.client.fetchSprintIssuePool({ versionId, scope }),
+      this._getRecentMyHoursMap(),
+    ]);
+
+    const queryLower = String(q || '').trim().toLowerCase();
+    const filteredRaw = queryLower
+      ? pool.rawIssues.filter((iss) => this._matchesQuery(iss, queryLower))
+      : pool.rawIssues;
+
+    const hydrated = await this.hierarchy.hydrateIssuesAndForest({
+      seedRawIssues: filteredRaw,
+      currentUserId: currentUser.id,
+      myHoursByIssue,
+      buildHierarchy: Boolean(includeHierarchy),
+      expandChildrenForIds: includeHierarchy
+        ? filteredRaw.slice(0, 8).map((iss) => Number(iss.id))
+        : [],
+    });
+
+    // Single-source-of-truth counts derived strictly from `hydrated.issues` (`INV-2`)
+    const trackerCounts = { 0: hydrated.issues.length };
+    for (const t of DBACKUP2_TRACKERS) {
+      trackerCounts[t.id] = 0;
+    }
+    let doneCount = 0;
+    for (const iss of hydrated.issues) {
+      trackerCounts[iss.tracker.id] = (trackerCounts[iss.tracker.id] || 0) + 1;
+      if (isIssueStatusResolvedOrClosed(iss.status.id, iss.status.name)) {
+        doneCount += 1;
+      }
+    }
+
+    return {
+      issues: hydrated.issues,
+      trackerCounts,
+      sprintProgress: {
+        doneCount,
+        totalCount: hydrated.issues.length,
+      },
+      ...(includeHierarchy ? { hierarchyRoots: hydrated.hierarchyRoots } : {}),
+      hierarchyTruncated: hydrated.hierarchyTruncated,
+      poolTruncated: pool.poolTruncated,
+      totalUpstreamCount: pool.totalUpstreamCount,
+    };
+  }
+
+  async _hydrateRawDetail(rawIssue, { wikiPage, includeWiki = false, workspaceRoot = null } = {}) {
+    const [currentUser, myHoursByIssue] = await Promise.all([
+      this.client.getCurrentUser(),
+      this._getRecentMyHoursMap(),
+    ]);
+
+    const summary = this.client.mapRawIssueToSummary(rawIssue, currentUser.id, myHoursByIssue);
+
+    // Hydrate external relation targets so `isResolved` and `targetSubject` are accurate
+    const summaryById = new Map([[summary.id, summary]]);
+    if (Array.isArray(rawIssue.relations) && rawIssue.relations.length > 0) {
+      const targetIds = [];
+      for (const r of rawIssue.relations) {
+        const a = Number(r?.issue_id);
+        const b = Number(r?.issue_to_id);
+        if (a > 0 && a !== summary.id) targetIds.push(a);
+        if (b > 0 && b !== summary.id) targetIds.push(b);
+      }
+      if (targetIds.length > 0) {
+        const relatedRaw = await this.client.fetchIssuesByIds(targetIds);
+        for (const item of relatedRaw) {
+          summaryById.set(Number(item.id), this.client.mapRawIssueToSummary(item, currentUser.id, myHoursByIssue));
+        }
+      }
+      summary.relations = normalizeIssueRelations(summary.id, rawIssue.relations, summaryById);
+    }
+
+    const rawDescriptionTextile = String(rawIssue.description || '');
+    const descRendered = await this.codec.renderTextileToSafeHtml(rawDescriptionTextile);
+
+    const attachments = Array.isArray(rawIssue.attachments)
+      ? rawIssue.attachments.map((att) => ({
+          id: Number(att.id),
+          filename: String(att.filename || ''),
+          filesize: Number(att.filesize || 0),
+          contentType: String(att.content_type || 'application/octet-stream'),
+          createdOnUtc: String(att.created_on || ''),
+          authorName: String(att.author?.name || ''),
+          proxyDownloadUrl: `/api/redmine/attachments/${Number(att.id)}`,
+        }))
+      : [];
+
+    const rawJournals = Array.isArray(rawIssue.journals) ? rawIssue.journals : [];
+    const journals = await Promise.all(
+      rawJournals.map(async (j) => {
+        const rawNotes = String(j.notes || '');
+        const rendered = rawNotes.trim()
+          ? await this.codec.renderTextileToSafeHtml(rawNotes)
+          : { renderedHtml: '' };
+        const propertyChanges = Array.isArray(j.details)
+          ? j.details.map((d) => ({
+              property: String(d.property || ''),
+              name: String(d.name || ''),
+              ...(d.old_value !== undefined && d.old_value !== null ? { oldValue: String(d.old_value) } : {}),
+              ...(d.new_value !== undefined && d.new_value !== null ? { newValue: String(d.new_value) } : {}),
+            }))
+          : [];
+        return {
+          id: Number(j.id),
+          user: {
+            id: Number(j.user?.id || 0),
+            name: String(j.user?.name || '未知用户'),
+          },
+          createdOnUtc: String(j.created_on || ''),
+          rawNotesTextile: rawNotes,
+          renderedNotesHtml: rendered.renderedHtml,
+          propertyChanges,
+        };
+      })
+    );
+
+    const { allowedStatuses, allowedStatusesSource } = this.transitions.extractAllowedStatuses(rawIssue);
+
+    let linkedWiki;
+    const targetWikiTitle =
+      typeof wikiPage === 'string' && wikiPage.trim()
+        ? wikiPage.trim()
+        : includeWiki
+          ? extractFirstWikiLink(rawDescriptionTextile)
+          : null;
+
+    if (targetWikiTitle) {
+      try {
+        const wp = await this.client.getWikiPage(targetWikiTitle);
+        if (wp) {
+          const wikiRender = await this.codec.renderTextileToSafeHtml(wp.rawTextile);
+          linkedWiki = {
+            ...wp,
+            renderedHtml: wikiRender.renderedHtml,
+          };
+        }
+      } catch {
+        // Leave linkedWiki undefined if referenced wiki page does not exist or is restricted
+      }
+    }
+
+    const triageNote = await this.triageNotes.readNote(summary.id, { workspaceRoot });
+
+    return {
+      ...summary,
+      rawDescriptionTextile,
+      renderedDescriptionHtml: descRendered.renderedHtml,
+      krokiFallbackBlocks: descRendered.krokiFallbackBlocks,
+      attachments,
+      journals,
+      allowedStatuses,
+      allowedStatusesSource,
+      ...(linkedWiki ? { linkedWiki } : {}),
+      triageNote,
+    };
+  }
+
+  async getIssueDetail(issueId, { wikiPage, includeWiki = false, includeSubtree = false, workspaceRoot = null } = {}) {
+    const raw = await this.client.getRawIssueDetail(issueId);
+    const detail = await this._hydrateRawDetail(raw, { wikiPage, includeWiki, workspaceRoot });
+    if (!includeSubtree) {
+      return { issue: detail };
+    }
+    const [currentUser, myHoursByIssue] = await Promise.all([
+      this.client.getCurrentUser(),
+      this._getRecentMyHoursMap(),
+    ]);
+    const subtree = await this.hierarchy.buildSingleIssueSubtree(raw, currentUser.id, myHoursByIssue);
+    return { issue: detail, subtree };
+  }
+
+  async updateIssue(issueId, body = {}, { workspaceRoot = null } = {}) {
+    return await this.transitions.updateIssueGuarded({
+      issueId,
+      statusId: body.statusId,
+      statusName: body.statusName,
+      customFields: body.customFields,
+      commentMd: body.commentMd,
+      appendAiNote: Boolean(body.appendAiNote ?? false),
+      uploads: body.uploads,
+      expectedUpdatedOnUtc: body.expectedUpdatedOnUtc,
+      hydrateDetailFn: (raw) => this._hydrateRawDetail(raw, { workspaceRoot }),
+      nowMs: this.nowFn(),
+    });
+  }
+
+  async addComment(issueId, { markdown, appendAiNote = true, workspaceRoot = null }) {
+    const md = String(markdown ?? '').trim();
+    if (!md) {
+      throw new DomainValidationError('评论内容不能为空', {
+        statusCode: 400,
+        code: 'INVALID_PARAMS',
+      });
+    }
+    const textile = this.codec.markdownToTextile(md, { appendAiNote });
+    const updatedIssue = await this.updateIssue(
+      issueId,
+      { commentMd: md, appendAiNote },
+      { workspaceRoot }
+    );
+    const lastJournal =
+      updatedIssue.journals.length > 0
+        ? updatedIssue.journals[updatedIssue.journals.length - 1]
+        : null;
+    return {
+      journalId: lastJournal ? lastJournal.id : 0,
+      textile,
+      issue: updatedIssue,
+    };
+  }
+
+  async createTestSubissue(parentIssueId, body = {}, { workspaceRoot = null } = {}) {
+    return await this.transitions.createTestSubissueGuarded({
+      parentIssueId,
+      subject: body.subject,
+      cf_56: body.cf_56,
+      cf_127: body.cf_127,
+      assigneeId: body.assigneeId,
+      hydrateDetailFn: (raw) => this._hydrateRawDetail(raw, { workspaceRoot }),
+    });
+  }
+
+  async getTriageNote(issueId, { workspaceRoot = null } = {}) {
+    return await this.triageNotes.readNote(issueId, { workspaceRoot });
+  }
+
+  async saveTriageNote(issueId, body = {}, { workspaceRoot = null } = {}) {
+    return await this.triageNotes.writeNote(
+      issueId,
+      {
+        readiness: body.readiness,
+        changeProposal: body.changeProposal,
+        contentMd: body.contentMd,
+      },
+      { workspaceRoot }
+    );
+  }
+
+  async previewMarkdown(body = {}) {
+    const md = String(body.markdown ?? '');
+    if (Buffer.byteLength(md, 'utf8') > 1024 * 1024) {
+      throw new DomainValidationError('预览文本体积超过 1MB 上限', {
+        statusCode: 400,
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+    }
+    return await this.codec.previewMarkdown(md, {
+      appendAiNote: Boolean(body.appendAiNote ?? false),
+    });
+  }
+
+  async getTimesheet(fromYmd, toYmd) {
+    let candidateIssues = [];
+    try {
+      const currentUser = await this.client.getCurrentUser();
+      const pool = await this.client.fetchSprintIssuePool({ versionId: 'all', scope: 'collab' });
+      candidateIssues = pool.rawIssues.map((r) => this.client.mapRawIssueToSummary(r, currentUser.id));
+    } catch {
+      // Optional enrichment for issue subjects & backfill suggestion
+    }
+    return await this.timesheet.getTimesheetRange(fromYmd, toYmd, { candidateIssues });
+  }
+
+  async commitTimesheet(body = {}) {
+    const res = await this.timesheet.commitTimesheetBatch({
+      batchIdempotencyKey: body.batchIdempotencyKey,
+      allowOverQuota: Boolean(body.allowOverQuota ?? false),
+      entries: body.entries,
+    });
+    this.invalidateHoursCache();
+    return res;
+  }
+}

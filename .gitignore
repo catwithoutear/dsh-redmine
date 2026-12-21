@@ -1,0 +1,31 @@
+# Dependencies & build artifacts
+node_modules/
+*.tgz
+SHA256SUMS
+SHA256SUMS.txt
+MEMBERS.txt
+
+# Local secrets & environment variables (NEVER commit real Redmine credentials)
+.env
+.env.*
+!.env.example
+
+# Agent working scratchpads & task loops
+.changes/
+coverage/
+tmp/
+*.log
+
+# OS / Editor metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Repository-owned agent guidance, policies and ignore rules override the
+# user's global ignores so a fresh clone keeps the same workflow.
+!.gitignore
+!AGENTS.md
+!.rules/
+!.rules/**
