@@ -2,6 +2,43 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.1.1] - 2026-12-21
+
+### New features
+- Added DSH profile bundle integration (`cordis.patch.yml` + `package.json` `dsh.bundle.patch`) so `dsh plugin --profile web add` registers and activates `dsh-redmine` automatically as a profile layer on DeepSeek Harness `0.3.0-rc.1` through `0.3.0-rc.4`.
+
+### Fixed bugs
+- **插件安装后无法作为 DSH profile 层自动加载**
+  - **现象**：在 DSH `0.3.0-rc.1` / `0.3.0-rc.4` 中执行 `dsh plugin --profile web add ./dsh-redmine-0.1.0.tgz` 时告警 `declares no dsh.bundle — installed as a plain dependency, not a profile layer`，启动 `dsh web` 后插件完全未激活。
+  - **原因**：`package.json` 未声明 `dsh.bundle.patch`，包内也缺少 `cordis.patch.yml`。
+  - **影响版本**：`v0.1.0`。已新增 `cordis.patch.yml` 并在 `package.json` 中声明 `dsh.bundle.patch` 与 `files` 白名单。
+- **Schemastery 空串默认值短路 `REDMINE_API_KEY` 环境变量回退**
+  - **现象**：宿主进程已配置 `REDMINE_API_KEY` / `REDMINE_BASE_URL` 环境变量，但在 DSH 中激活插件仍抛出 `Redmine apiKey is required`。
+  - **原因**：`src/config.js` 的 Schemastery Schema 对 `apiKey` 声明 `.default('')`，`normalizePluginConfig` 使用 `raw.apiKey ?? process.env.REDMINE_API_KEY` 时被空串 `""` 短路。
+  - **影响版本**：`v0.1.0`。已改为先对配置字符串 `trim()` 再按真值回退至环境变量与默认值。
+- **DSH `0.3.x` 宿主接缝与 Cordis 生命周期不兼容导致激活失败或未挂载**
+  - **现象**：真实 `dsh web` 激活阶段依次抛出 `session projection undefined stateVersion must be a non-negative integer` 与 `TypeError: Invalid effect`，且 HTTP 路由和 5 个 Agent 工具未能挂入宿主。
+  - **原因**：`src/projections.js` 使用了旧式双参数 `register(key, opts)`；`src/routes.js` 查找不存在的 `ctx.router/http` 而非 `@deepseek-ai/dsh-host-webserver` 的 `ctx.webServer.register`；`src/tools.js` 使用了双参数 `register(name, spec)` 且缺少 `parameters` 与 `output` Schema；`src/index.js` 的 `apply()` 返回了普通对象 `runtime`。
+  - **影响版本**：`v0.1.0`。已全面对齐 DSH `0.3.0-rc.1` / `0.3.0-rc.4` 的 `ctx.inject`、`sessionProjections`、`webServer` 与 `tools` 真实签名，并令 `apply()` 返回 `void`。
+- **真实浏览器中 `window.fetch` 触发 `Illegal invocation` 导致工作台白屏**
+  - **现象**：在 Chromium 中打开工作台与伴随栏时，所有请求抛出 `TypeError: Failed to execute 'fetch' on 'Window': Illegal invocation`，页面无法加载任何数据。
+  - **原因**：`web/core/api-client.js` 将 `globalThis.fetch` 存入实例属性 `this.fetchImpl` 并以方法形式调用，破坏浏览器 `fetch` 的 `Window` 接收者绑定。
+  - **影响版本**：`v0.1.0`。已包装默认与 `globalThis.fetch` 调用，消除非法调用错误。
+- **访问无尾斜杠 `/redmine-workbench` 导致静态资源 404**
+  - **现象**：浏览器直访 `/redmine-workbench` 时，`./styles/tokens.css` 与 `./core/api-client.js` 被解析为根路径 `/styles/...`、`/core/...` 返回 404。
+  - **原因**：`src/routes.js` 直接返回 `index.html` 而未将 `/redmine-workbench` 重定向至 `/redmine-workbench/`。
+  - **影响版本**：`v0.1.0`。已对无尾斜杠路径返回 `302` 重定向并保留查询参数。
+- **`GET /api/redmine/timesheet` 缺省日期参数返回 500**
+  - **现象**：不传 `from`/`to` 请求 `/api/redmine/timesheet` 时返回 `500 INTERNAL_ERROR`。
+  - **原因**：`src/routes.js` 将空串透传给 `getTimesheetRange`。
+  - **影响版本**：`v0.1.0`。缺省 `from`/`to` 时已默认取 `Asia/Shanghai` 当日日期。
+
+### Other changes and upgrade steps
+- Verified end-to-end isolated installation and real Chromium workbench/API flows against both `@deepseek-ai/dsh@0.3.0-rc.1` and `@deepseek-ai/dsh@0.3.0-rc.4` (Node 24, zero shims, zero console/page errors).
+- Added T-24 regression tests covering empty-string env fallback, strict browser `fetch` receiver binding, `/redmine-workbench` 302 redirect, default timesheet date, and `ctx.webServer` peer authentication + CSRF enforcement.
+- Concrete upgrade command:
+  `dsh plugin --profile web add ./dsh-redmine-0.1.1.tgz`
+
 ## [0.1.0] - 2026-12-21
 
 ### New features

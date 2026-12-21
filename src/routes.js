@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RedmineHttpError } from './adapters/scutech-redmine-client.js';
-import { scrubSecretFromText } from './constants.js';
+import { formatShanghaiDate, scrubSecretFromText } from './constants.js';
 import { DomainValidationError } from './domain/transition-validator.js';
 import { SecurityRejectionError } from './security.js';
 
@@ -263,8 +263,11 @@ export function createRedmineHttpHandler({
 
     // 11. GET /api/redmine/timesheet
     if (method === 'GET' && pathname === '/api/redmine/timesheet') {
-      const from = sp.get('from') || '';
-      const to = sp.get('to') || '';
+      const todayYmd = formatShanghaiDate(guardrails.nowFn());
+      const rawFrom = (sp.get('from') || '').trim();
+      const rawTo = (sp.get('to') || '').trim();
+      const from = rawFrom || rawTo || todayYmd;
+      const to = rawTo || rawFrom || todayYmd;
       const rangeDto = await guardrails.getTimesheet(from, to);
       sendJson(res, 200, rangeDto, secrets);
       return true;
@@ -307,8 +310,18 @@ export function createRedmineHttpHandler({
     }
     await securityGuard.assertAuthorized(req);
 
+    // Redirect `/redmine-workbench` (no trailing slash) -> `/redmine-workbench/` so relative `./` assets resolve
+    if (parsedUrl.pathname === prefix) {
+      res.writeHead(302, {
+        Location: `${prefix}/${parsedUrl.search}`,
+        'Cache-Control': 'no-cache',
+      });
+      res.end();
+      return true;
+    }
+
     const relPath =
-      parsedUrl.pathname === prefix || parsedUrl.pathname === `${prefix}/`
+      parsedUrl.pathname === `${prefix}/`
         ? 'index.html'
         : parsedUrl.pathname.slice(prefix.length + 1);
 
@@ -406,10 +419,38 @@ export const DSH_ROUTE_DESCRIPTORS = Object.freeze([
   { method: 'PUT', path: '/api/redmine/sessions/:sid/binding', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
 ]);
 
+export const DSH_WEBSERVER_PREFIXES = Object.freeze(['/api/redmine', '/redmine-workbench']);
+
 export function registerRoutesWithHost(ctx, handler) {
-  const router = ctx?.router || ctx?.server?.router || ctx?.http;
-  if (!router) return [];
   const disposers = [];
+
+  // Primary DSH 0.3.x host carrier (`@deepseek-ai/dsh-host-webserver`)
+  const webServer = ctx?.webServer;
+  if (webServer && typeof webServer.register === 'function') {
+    const wrappedHandler = async (req, res, peer) => {
+      if (peer) req.dshAuthenticated = true;
+      const handled = await handler(req, res);
+      if (!handled && !res.writableEnded) {
+        res.statusCode = 404;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end('Not Found');
+      }
+    };
+    for (const prefixPath of DSH_WEBSERVER_PREFIXES) {
+      const dispose = webServer.register({
+        kind: 'prefix',
+        path: prefixPath,
+        auth: 'required',
+        handler: wrappedHandler,
+      });
+      if (typeof dispose === 'function') disposers.push(dispose);
+    }
+    return disposers;
+  }
+
+  // Fallback for standalone / legacy router harnesses
+  const router = ctx?.router || ctx?.server?.router || ctx?.http;
+  if (!router) return disposers;
 
   if (typeof router.register === 'function') {
     for (const desc of DSH_ROUTE_DESCRIPTORS) {

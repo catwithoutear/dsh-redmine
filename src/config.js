@@ -58,11 +58,13 @@ export function normalizeKrokiBaseUrl(rawUrl) {
 }
 
 export function normalizePluginConfig(raw = {}) {
-  const apiKey = String(raw.apiKey ?? process.env.REDMINE_API_KEY ?? '').trim();
+  const rawApiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
+  const apiKey = rawApiKey || String(process.env.REDMINE_API_KEY ?? '').trim();
   if (!apiKey) {
     throw new Error('Redmine apiKey is required (provide config.apiKey or REDMINE_API_KEY)');
   }
-  const baseUrl = normalizeRedmineBaseUrl(raw.baseUrl ?? process.env.REDMINE_BASE_URL ?? DEFAULT_BASE_URL);
+  const rawBaseUrl = typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : '';
+  const baseUrl = normalizeRedmineBaseUrl(rawBaseUrl || process.env.REDMINE_BASE_URL || DEFAULT_BASE_URL);
   const defaultProjectId = Number(raw.defaultProjectId ?? DEFAULT_PROJECT_ID);
   if (!Number.isInteger(defaultProjectId) || defaultProjectId <= 0) {
     throw new Error('defaultProjectId must be a positive integer');
@@ -92,7 +94,9 @@ export function normalizePluginConfig(raw = {}) {
     defaultProjectKey,
     defaultQaAssigneeId,
     allowInsecureTls: Boolean(raw.allowInsecureTls ?? process.env.REDMINE_NO_SSL_VERIFY === 'true'),
-    krokiBaseUrl: normalizeKrokiBaseUrl(raw.krokiBaseUrl ?? process.env.REDMINE_KROKI_BASE_URL),
+    krokiBaseUrl: normalizeKrokiBaseUrl(
+      (typeof raw.krokiBaseUrl === 'string' ? raw.krokiBaseUrl.trim() : '') || process.env.REDMINE_KROKI_BASE_URL
+    ),
     cacheTtlMs: Number.isFinite(cacheTtlMs) && cacheTtlMs >= 0 ? cacheTtlMs : 60_000,
     dailyQuota: Object.freeze({
       monToThuHours: Number.isFinite(monToThuHours) && monToThuHours >= 0 ? monToThuHours : 8.0,
@@ -110,7 +114,7 @@ export function normalizePluginConfig(raw = {}) {
 export function buildSchemasteryConfig(Schema) {
   if (Schema && typeof Schema.object === 'function') {
     return Schema.object({
-      baseUrl: Schema.string().default(DEFAULT_BASE_URL).description('Scutech Redmine 基地址（自动保留 /redmine/ 子路径）'),
+      baseUrl: Schema.string().default('').description('Scutech Redmine 基地址（留空时回退 REDMINE_BASE_URL 或默认值，自动保留 /redmine/ 子路径）'),
       apiKey: Schema.string().role('secret').default('').description('Redmine API 访问密钥（为空时回退读取 REDMINE_API_KEY 环境变量）'),
       defaultProjectId: Schema.natural().default(DEFAULT_PROJECT_ID).description('默认项目数值 ID (DBackup=13)'),
       defaultProjectKey: Schema.string().default(DEFAULT_PROJECT_KEY).description('默认项目标识 (dbackup2)'),

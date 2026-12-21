@@ -1,6 +1,6 @@
 {
   "name": "dsh-redmine",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Scutech Redmine (DBackup / dbackup2) dual-mode workbench, protocol guardrails, and conversational agent tools for DeepSeek Harness 0.3.x",
   "repository": {
@@ -18,11 +18,17 @@
     "./web/*": "./web/*"
   },
   "files": [
+    "cordis.patch.yml",
     "src/**",
     "web/**",
     "scripts/**",
     "README.md"
   ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "scripts": {
     "test": "node --test test/*.test.js",
     "probe": "node scripts/probe-scutech-instance.mjs",

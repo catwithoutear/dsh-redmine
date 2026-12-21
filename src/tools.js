@@ -19,15 +19,18 @@ export class RedmineToolBridge {
     this.config = deps.config;
     this.guardrails = deps.guardrails;
     this.projections = deps.projections;
+    this.resolveWorkspaceRoot = typeof deps.resolveWorkspaceRoot === 'function' ? deps.resolveWorkspaceRoot : null;
   }
 
   _extractTrustedSessionContext(toolCtx) {
-    const sess = toolCtx?.session;
+    const agent = toolCtx?.agent;
+    const sess = toolCtx?.session || agent?.session || agent;
     if (!sess) {
       return { sessionId: null, workspaceRoot: null, boundIssueId: null };
     }
-    const sid = String(sess.id || sess.sessionId || '').trim() || null;
-    const explicitWs = sess.workspaceRoot || sess.cwd || null;
+    const sid = String(sess.id || sess.sessionId || agent?.id || '').trim() || null;
+    const resolvedWs = agent && this.resolveWorkspaceRoot ? this.resolveWorkspaceRoot(agent) : null;
+    const explicitWs = sess.workspaceRoot || sess.cwd || agent?.workspaceRoot || agent?.cwd || resolvedWs || null;
     if (sid) {
       const rec = this.projections.ensureSession(sid, { workspaceRoot: explicitWs });
       return {
@@ -283,37 +286,115 @@ export class RedmineToolBridge {
     const registry = ctx?.tools || ctx?.tool;
     const disposers = [];
 
+    const outputSpec = {
+      schema: { type: 'object', additionalProperties: true },
+      render(_args, value) {
+        return [{ type: 'text', text: JSON.stringify(value, null, 2) }];
+      },
+    };
+
     const toolSpecs = [
       {
         name: 'redmine_get_issue_context',
         description: '读取当前绑定或指定 DBackup Redmine 单据的完整详情、父子任务层级、阻塞关系、关联 Wiki 与本地排查笔记。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            issueId: { type: 'integer', minimum: 1, description: '目标单据号；省略时使用当前会话绑定单据。' },
+            includeWiki: { type: 'boolean', description: '是否读取关联 Wiki 页面（默认 true）。' },
+            includeSubtree: { type: 'boolean', description: '是否聚合父子任务层级树（默认 true）。' },
+          },
+        },
+        output: outputSpec,
         execute: handlers.redmine_get_issue_context,
+        isConcurrencySafe: () => true,
+        presentCall: (args) => ({ card: 'generic', title: 'redmine_get_issue_context', kind: 'read', rawInput: args }),
       },
       {
         name: 'redmine_update_issue',
         description: '更新 Redmine 单据状态（支持中英文名如 "Resolved" / "已解决"）或自定义字段，自动执行并发校验、必填项诊断与写后状态核查。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            issueId: { type: 'integer', minimum: 1, description: '目标单据号；省略时使用当前会话绑定单据。' },
+            statusId: { type: 'integer', minimum: 1, description: '目标状态数字 ID。' },
+            statusName: { type: 'string', description: '目标状态名（支持中英文，如 "In Progress" / "处理中" / "Resolved" / "已解决"）。' },
+            customFields: { type: 'object', additionalProperties: true, description: '需要更新的自定义字段映射（如 cf_56、cf_146）。' },
+            expectedUpdatedOnUtc: { type: 'string', description: '乐观并发校验时间戳（来自最近一次单据读取）。' },
+          },
+        },
+        output: outputSpec,
         execute: handlers.redmine_update_issue,
+        isConcurrencySafe: () => false,
+        presentCall: (args) => ({ card: 'generic', title: 'redmine_update_issue', kind: 'execute', rawInput: args }),
       },
       {
         name: 'redmine_add_comment',
         description: '将 Markdown 排查结论安全转译为 Scutech Textile（保留宏与代码特殊符号）并发表为单据评论。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            issueId: { type: 'integer', minimum: 1, description: '目标单据号；省略时使用当前会话绑定单据。' },
+            markdown: { type: 'string', description: 'Markdown 格式评论正文。' },
+            appendAiNote: { type: 'boolean', description: '是否附加 AI 辅助标注（默认 true）。' },
+          },
+          required: ['markdown'],
+        },
+        output: outputSpec,
         execute: handlers.redmine_add_comment,
+        isConcurrencySafe: () => false,
+        presentCall: (args) => ({ card: 'generic', title: 'redmine_add_comment', kind: 'execute', rawInput: args }),
       },
       {
         name: 'redmine_create_test_subissue',
         description: '在父任务下创建 Test (id=5) 提测子任务，强校验分支名称 (cf_56) 与测试任务类型 (cf_127)。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            parentIssueId: { type: 'integer', minimum: 1, description: '父单据号；省略时使用当前会话绑定单据。' },
+            subject: { type: 'string', description: '提测子任务标题。' },
+            cf_56: { type: 'string', description: '代码分支名称（cf_56）。' },
+            cf_127: { type: 'string', description: '测试任务类型（cf_127）。' },
+            assigneeId: { type: 'integer', minimum: 1, description: '测试负责人用户 ID（可选）。' },
+          },
+          required: ['subject', 'cf_56', 'cf_127'],
+        },
+        output: outputSpec,
         execute: handlers.redmine_create_test_subissue,
+        isConcurrencySafe: () => false,
+        presentCall: (args) => ({ card: 'generic', title: 'redmine_create_test_subissue', kind: 'execute', rawInput: args }),
       },
       {
         name: 'redmine_log_time',
         description: '登记单笔 Redmine 工时（只增不改删），带同日同额重复检测、每日定额预检与写后当日总工时回查。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            issueId: { type: 'integer', minimum: 1, description: '目标单据号；省略时使用当前会话绑定单据。' },
+            hours: { type: 'number', description: '工时小时数（> 0）。' },
+            activityId: { type: 'integer', minimum: 1, description: '工时活动 ID。' },
+            spentOn: { type: 'string', description: '日期 YYYY-MM-DD（Asia/Shanghai 口径，默认当日）。' },
+            comments: { type: 'string', description: '工时说明（可选）。' },
+            forceCreate: { type: 'boolean', description: '同日同单同活动分段工时确认标记（默认 false）。' },
+            allowOverQuota: { type: 'boolean', description: '允许超出当日工时定额（默认 false）。' },
+          },
+          required: ['hours', 'activityId'],
+        },
+        output: outputSpec,
         execute: handlers.redmine_log_time,
+        isConcurrencySafe: () => false,
+        presentCall: (args) => ({ card: 'generic', title: 'redmine_log_time', kind: 'execute', rawInput: args }),
       },
     ];
 
     if (registry && typeof registry.register === 'function') {
       for (const spec of toolSpecs) {
-        const dispose = registry.register(spec.name, spec);
+        const dispose = registry.register(spec);
         if (typeof dispose === 'function') disposers.push(dispose);
       }
     }
