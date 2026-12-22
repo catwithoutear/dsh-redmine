@@ -182,6 +182,30 @@ export function normalizePluginConfig(raw = {}, { requireApiKey = true, resolved
   const rawUpdateManifestUrl = unwrapVolatile(src.updateManifestUrl);
   const updateManifestUrl = typeof rawUpdateManifestUrl === 'string' ? rawUpdateManifestUrl.trim() : '';
 
+  const rawDefaultGitlabRepo = unwrapVolatile(src.defaultGitlabRepoUrl);
+  const candidateGitlabRepo = typeof rawDefaultGitlabRepo === 'string' ? rawDefaultGitlabRepo.trim() : '';
+  let defaultGitlabRepoUrl = '';
+  if (candidateGitlabRepo) {
+    // Accept safe http/https URLs (without credentials) or SCP-style git@host:owner/repo(.git);
+    // silently ignore malformed optional fallback URL so it never disables the Redmine runtime.
+    if (/^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+:[a-zA-Z0-9._/-]+$/.test(candidateGitlabRepo)) {
+      defaultGitlabRepoUrl = candidateGitlabRepo;
+    } else {
+      try {
+        const parsedGitlab = new URL(candidateGitlabRepo);
+        if (
+          (parsedGitlab.protocol === 'https:' || parsedGitlab.protocol === 'http:') &&
+          !parsedGitlab.username &&
+          !parsedGitlab.password
+        ) {
+          defaultGitlabRepoUrl = parsedGitlab.href;
+        }
+      } catch {
+        defaultGitlabRepoUrl = '';
+      }
+    }
+  }
+
   const quotaRaw = unwrapVolatile(src.dailyQuota) ?? {};
   const monToThuHours = Number(quotaRaw.monToThuHours ?? 8.0);
   const fridayHours = Number(quotaRaw.fridayHours ?? 6.0);
@@ -201,6 +225,7 @@ export function normalizePluginConfig(raw = {}, { requireApiKey = true, resolved
     autoRefreshMinutes,
     desktopNotifications,
     updateManifestUrl,
+    defaultGitlabRepoUrl,
     cacheTtlMs: Number.isFinite(cacheTtlMs) && cacheTtlMs >= 0 ? cacheTtlMs : 60_000,
     dailyQuota: Object.freeze({
       monToThuHours: Number.isFinite(monToThuHours) && monToThuHours >= 0 ? monToThuHours : 8.0,
@@ -222,6 +247,7 @@ export function tryReadLiveConfig(raw = {}, { resolvedCredential = null } = {}) 
       autoRefreshMinutes: _ignoredRefresh,
       desktopNotifications: _ignoredNotif,
       updateManifestUrl: _ignoredManifest,
+      defaultGitlabRepoUrl: _ignoredGitlabRepo,
       ...runtimeCore
     } = config;
     const fingerprint = crypto
@@ -288,6 +314,9 @@ export function buildSchemasteryConfig(Schema) {
       ),
       updateManifestUrl: withVolatile(
         Schema.string().default('').description('可选：覆写插件在线更新清单 URL（默认指向 catwithoutear/dsh-plugins）')
+      ),
+      defaultGitlabRepoUrl: withVolatile(
+        Schema.string().default('').description('可选：无 Git 工作区会话下按 cf_56 分支反查 GitLab MR 的默认仓库地址（如 https://gitlab.scutech.com/dbackup/dbackup2）')
       ),
       cacheTtlMs: withVolatile(
         Schema.natural().default(60_000).description('迭代单据池服务端内存缓存毫秒数')

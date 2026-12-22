@@ -171,7 +171,10 @@ function startMockRedmineServer() {
         {
           id: 5000 + i,
           user: { id: 7, name: '张工' },
-          notes: '初始排查记录',
+          notes:
+            id === 160000
+              ? '初始排查记录，关联 MR: https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420'
+              : '初始排查记录',
           created_on: '2026-12-22T01:00:00Z',
           details: [],
         },
@@ -377,12 +380,47 @@ function createStrictCordisHost({ activeSessions }) {
   const registeredTools = [];
   let projectionDisposedCount = 0;
 
+  const trackedMrUrls = [];
+  const mockRepo = { forge: 'gitlab', host: 'gitlab.scutech.com', owner: 'dbackup', name: 'dbackup2' };
+
   const services = {
     agents: {
       get: (sid) => activeSessions.get(sid),
     },
     workingDirectory: {
       get: (agent) => agent?.workspaceRoot || null,
+    },
+    forge: {
+      readiness: async () => ({ state: 'ready' }),
+      repositoryFromRemote: () => mockRepo,
+      changeRequestFromUrl: (url) => {
+        const m = /merge_requests\/(\d+)/.exec(String(url || ''));
+        return m ? { repository: mockRepo, number: Number(m[1]) } : undefined;
+      },
+      changeRequestUrl: (ref) =>
+        `https://${ref.repository.host}/${ref.repository.owner}/${ref.repository.name}/-/merge_requests/${ref.number}`,
+      findByHead: async () => [],
+      latest: (ref) =>
+        ref?.number === 420
+          ? {
+              ref,
+              url: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420',
+              title: 'fix(#160000): E2E linked GitLab MR',
+              state: 'open',
+              draft: false,
+              headBranch: 'feat/e2e-160000',
+              baseBranch: 'main',
+              checksRollup: 'success',
+              reviewDecision: 'approved',
+              unresolvedThreads: 0,
+            }
+          : undefined,
+    },
+    forgeSession: {
+      changeRequests: () => [],
+      track: (_session, url) => {
+        trackedMrUrls.push(url);
+      },
     },
     settings: {
       configure: () => () => {},
@@ -511,6 +549,7 @@ function buildEmbeddedShellHtml() {
     import { RedmineCompanionBar } from '/redmine-workbench/views/companion-bar.js';
 
     window.__e2eSettingsClicks = 0;
+    window.__e2eOpenedMrs = [];
     const params = new URLSearchParams(window.location.search);
     const sessionId = params.get('sessionId') || null;
     const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
@@ -519,6 +558,7 @@ function buildEmbeddedShellHtml() {
       apiClient,
       sessionId,
       onOpenSettings: () => { window.__e2eSettingsClicks += 1; },
+      onOpenForgeMr: (url, opts) => { window.__e2eOpenedMrs.push({ url, ...(opts || {}) }); },
     });
     window.__e2eWorkbench = workbench;
     if (sessionId) {
@@ -1139,6 +1179,29 @@ async function main() {
     })()`);
     assert.equal(embeddedCheck.overflow, false, 'DSH embedded host frame must not cause outer viewport scroll');
     assert.ok(embeddedCheck.detailWidth >= 400 && embeddedCheck.detailHeight >= 400);
+
+    // 4.1a Stage 3 Linked GitLab MR card actions on active session (open-forge-mr, open-forge-mr-split, track-forge-mr)
+    await runAgentBrowser(['open', `${hostOrigin}/__e2e/embedded?sessionId=e2e-active-session`]);
+    await runAgentBrowser(['wait', '--load', 'networkidle']);
+    await runAgentBrowser(['wait', '[data-issue-card]']);
+    await runAgentBrowser(['click', '[data-issue-card="160000"]']);
+    await runAgentBrowser(['wait', '[data-role="linked-mrs-section"]']);
+    await runAgentBrowser(['click', '[data-action="open-forge-mr"]']);
+    markAction('open-forge-mr');
+    await runAgentBrowser(['click', '[data-action="open-forge-mr-split"]']);
+    markAction('open-forge-mr-split');
+    await runAgentBrowser(['click', '[data-action="track-forge-mr"]']);
+    markAction('track-forge-mr');
+    await runAgentBrowser(['wait', '150']);
+    const mrCheck = await evalJson(`({
+      opened: window.__e2eOpenedMrs,
+      trackedBadge: document.body.innerText.includes('已关联当前会话'),
+    })`);
+    assert.equal(mrCheck.opened.length, 2, 'Expected open-forge-mr and open-forge-mr-split callbacks');
+    assert.equal(mrCheck.opened[0].preferNewPane, false, 'Default MR open must target same right-sidebar pane');
+    assert.equal(mrCheck.opened[1].preferNewPane, true, 'Split MR open must pass preferNewPane: true');
+    assert.equal(mrCheck.trackedBadge, true, 'track-forge-mr must update card to show 已关联当前会话');
+
     await runAgentBrowser(['press', 'Escape']);
     await runAgentBrowser(['wait', '100']);
 
