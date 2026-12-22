@@ -9,6 +9,9 @@
 
 const NS = 'dsh-redmine';
 const SETTINGS_NS = 'dsh-redmine';
+const DRAWER_ID = 'dsh-redmine/issue-drawer';
+const DRAWER_KIND = 'dsh-redmine-issue';
+const FORGE_REVIEW_PREFIX = 'dsh-resource://forge-review/';
 
 const BADGE_GLOBAL_CSS = `
 .rm-nav-badge {
@@ -24,6 +27,27 @@ const BADGE_GLOBAL_CSS = `
   line-height: 1;
   background: var(--rm-accent-primary, var(--dsh-accent-primary, hsl(210 92% 66%)));
   color: var(--rm-text-on-accent, var(--dsh-text-on-accent, hsl(222 30% 8%)));
+}
+.rm-header-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--rm-border-input, var(--dsh-border-subtle, hsl(220 14% 32%)));
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.rm-header-pill:hover {
+  background: var(--rm-bg-hover, var(--dsh-bg-hover, hsl(220 14% 24% / 0.35)));
+}
+.rm-header-pill[data-active="true"] {
+  border-color: var(--rm-accent-primary, var(--dsh-accent-primary, hsl(210 92% 66%)));
 }
 `;
 
@@ -147,6 +171,11 @@ const DICTS = {
     helpQaId: '填 0 或留空表示不指定默认测试负责人。',
     fieldKroki: '私有 Kroki 地址 (krokiBaseUrl)',
     helpKroki: '可选，用于服务端渲染 PlantUML / Graphviz 图表；留空则禁用一切外部图表请求。',
+    fieldGitlabRepo: '默认 GitLab 仓库地址 (defaultGitlabRepoUrl)',
+    helpGitlabRepo: '可选，无 Git 工作区会话下用于按 cf_56 分支反查关联 GitLab MR（如 https://gitlab.scutech.com/dbackup/dbackup2）。',
+    drawerTabTitle: 'Redmine 工单',
+    drawerGuideTitle: 'Redmine 关联工单',
+    drawerGuideDesc: '在对话旁查看绑定单据、关联 GitLab MR、流转状态与登记工时',
     fieldInsecureTls: '跳过上游 TLS 证书校验（仅隔离自签名环境使用）',
     fieldThemeTitle: '界面主题 (theme)',
     helpTheme: '默认跟随 DeepSeek Harness 宿主主题；选择浅色或深色将立即覆盖工作台主题，无需刷新单据列表。',
@@ -196,6 +225,11 @@ const DICTS = {
     helpQaId: 'Use 0 or blank to leave unassigned.',
     fieldKroki: 'Private Kroki Base URL (krokiBaseUrl)',
     helpKroki: 'Optional self-hosted Kroki endpoint; leave blank to disable diagram requests.',
+    fieldGitlabRepo: 'Default GitLab Repository URL (defaultGitlabRepoUrl)',
+    helpGitlabRepo: 'Optional fallback GitLab repo URL to resolve cf_56 branches when no git workspace is attached.',
+    drawerTabTitle: 'Redmine Issue',
+    drawerGuideTitle: 'Redmine Issue',
+    drawerGuideDesc: 'Inspect bound issue, linked GitLab MRs, transitions, and timesheet beside chat',
     fieldInsecureTls: 'Skip upstream TLS verification (isolated self-signed labs only)',
     fieldThemeTitle: 'Workbench Theme (theme)',
     helpTheme: 'Follows DeepSeek Harness host theme by default; explicit light or dark applies immediately without reloading issues.',
@@ -242,6 +276,122 @@ function parseNonNegativeNumber(raw, fallback) {
 function normalizeAutoRefreshMinutes(raw) {
   const n = Number(raw ?? 5);
   return n === 0 || n === 1 || n === 5 || n === 10 || n === 15 ? n : 5;
+}
+
+function isSafeClientHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    return (u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
+function formatTimerHms(totalSec) {
+  const s = Math.max(0, Math.floor(Number(totalSec || 0)));
+  const hh = String(Math.floor(s / 3600)).padStart(2, '0');
+  const mm = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+function createSessionIssueStore() {
+  const emptyEntry = Object.freeze({ projection: null, overrideIssueId: null, loaded: false });
+  const entries = new Map();
+  const inFlight = new Map();
+  const listeners = new Set();
+  let workbenchTargetIssueId = null;
+
+  const emit = () => {
+    for (const fn of listeners) {
+      try {
+        fn();
+      } catch {
+        // ignore listener failure
+      }
+    }
+  };
+  const refresh = async (sessionId) => {
+    if (!sessionId) return null;
+    if (inFlight.has(sessionId)) return await inFlight.get(sessionId);
+    const p = (async () => {
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const res = await api.getSessionBinding(sessionId);
+        const proj = res?.projection || null;
+        const latest = entries.get(sessionId) || emptyEntry;
+        entries.set(sessionId, Object.freeze({ ...latest, projection: proj, loaded: true }));
+        emit();
+        return proj;
+      } catch {
+        return null;
+      } finally {
+        inFlight.delete(sessionId);
+      }
+    })();
+    inFlight.set(sessionId, p);
+    return await p;
+  };
+  return {
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    getEntry(sessionId) {
+      if (!sessionId) return emptyEntry;
+      return entries.get(sessionId) || emptyEntry;
+    },
+    setProjection(sessionId, projection) {
+      if (!sessionId) return;
+      const cur = entries.get(sessionId) || emptyEntry;
+      entries.set(sessionId, Object.freeze({ ...cur, projection: projection || null, loaded: true }));
+      emit();
+    },
+    syncBoundIssueStatus(sessionId, issueId, statusName) {
+      if (!sessionId || !issueId || !statusName) return;
+      const cur = entries.get(sessionId);
+      if (!cur?.projection?.boundIssue || Number(cur.projection.boundIssue.id) !== Number(issueId)) return;
+      const nextProj = {
+        ...cur.projection,
+        boundIssue: { ...cur.projection.boundIssue, statusName },
+      };
+      entries.set(sessionId, Object.freeze({ ...cur, projection: nextProj }));
+      emit();
+    },
+    setOverrideIssue(sessionId, issueId) {
+      const id = Number(issueId);
+      if (!sessionId || !Number.isInteger(id) || id <= 0) return;
+      const cur = entries.get(sessionId) || emptyEntry;
+      entries.set(sessionId, Object.freeze({ ...cur, overrideIssueId: id }));
+      emit();
+    },
+    clearOverrideIssue(sessionId) {
+      if (!sessionId) return;
+      const cur = entries.get(sessionId);
+      if (!cur || cur.overrideIssueId === null) return;
+      entries.set(sessionId, Object.freeze({ ...cur, overrideIssueId: null }));
+      emit();
+    },
+    requestOpenInWorkbench(issueId) {
+      const id = Number(issueId);
+      if (!Number.isInteger(id) || id <= 0) return;
+      workbenchTargetIssueId = id;
+      emit();
+    },
+    getWorkbenchTargetIssueId: () => workbenchTargetIssueId,
+    clearWorkbenchTargetIssueId() {
+      if (workbenchTargetIssueId === null) return;
+      workbenchTargetIssueId = null;
+      emit();
+    },
+    refresh,
+    async ensureLoaded(sessionId) {
+      if (!sessionId) return null;
+      const cur = entries.get(sessionId);
+      if (cur?.loaded) return cur.projection;
+      return await refresh(sessionId);
+    },
+  };
 }
 
 function createActivityMonitor({ configBridge, onSelectPanel }) {
@@ -595,7 +745,7 @@ function makeClientPlugin(React) {
     return h('style', null, `${TOKENS_CSS}\n${CLIENT_EXTRA_CSS}`);
   }
 
-  function EmbeddedWorkbench({ ctx, sessionId, mainActive, configBridge, activityMonitor, onOpenSettings }) {
+  function EmbeddedWorkbench({ ctx, sessionId, mainActive, configBridge, activityMonitor, onOpenSettings, onOpenForgeMr, sessionIssueStore }) {
     const companionRef = React.useRef(null);
     const workbenchRef = React.useRef(null);
     const wbInstanceRef = React.useRef(null);
@@ -644,6 +794,7 @@ function makeClientPlugin(React) {
         themeOverride: mountThemeMode !== 'auto',
         themeManagedExternally: true,
         onOpenSettings,
+        onOpenForgeMr,
         onOwnIssueMutation: (issueId, updatedOnUtc) => activityMonitor?.recordOwnMutation(issueId, updatedOnUtc),
         onMarkActivityRead: () => activityMonitor?.markAllRead(),
         onMarkActivityIssueRead: (issueId) => activityMonitor?.markIssueRead(issueId),
@@ -661,6 +812,7 @@ function makeClientPlugin(React) {
           sessionId,
           onStageTimesheetEntry: (entry) => workbench.stageTimesheetEntry(entry),
           onOpenIssueInWorkbench: (issueId) => workbench.openIssueDetail(issueId),
+          onProjectionChange: (proj) => sessionIssueStore?.setProjection(sessionId, proj),
           onNotify: (msg) => {
             workbench.state.bannerMessage = msg;
             workbench.render();
@@ -681,7 +833,18 @@ function makeClientPlugin(React) {
         if (companion) companion.dispose();
         workbench.dispose();
       };
-    }, [sessionId, onOpenSettings]);
+    }, [sessionId, onOpenSettings, onOpenForgeMr, sessionIssueStore]);
+
+    const workbenchTargetIssue = React.useSyncExternalStore(
+      sessionIssueStore ? sessionIssueStore.subscribe : () => () => {},
+      () => (sessionIssueStore ? sessionIssueStore.getWorkbenchTargetIssueId() : null)
+    );
+    React.useEffect(() => {
+      if (mainActive && workbenchTargetIssue && wbInstanceRef.current) {
+        void wbInstanceRef.current.openIssueDetail(workbenchTargetIssue);
+        sessionIssueStore?.clearWorkbenchTargetIssueId();
+      }
+    }, [mainActive, workbenchTargetIssue, sessionIssueStore]);
 
     // Auto-reload mounted workbench immediately after user saves settings (no reload/restart required)
     const lastConfigKeyRef = React.useRef(configVersionKey);
@@ -757,6 +920,7 @@ function makeClientPlugin(React) {
     const [projectKey, setProjectKey] = React.useState(() => String(val.defaultProjectKey ?? 'dbackup2'));
     const [qaId, setQaId] = React.useState(() => String(val.defaultQaAssigneeId ?? 0));
     const [krokiBaseUrl, setKrokiBaseUrl] = React.useState(() => String(val.krokiBaseUrl ?? ''));
+    const [defaultGitlabRepoUrl, setDefaultGitlabRepoUrl] = React.useState(() => String(val.defaultGitlabRepoUrl ?? ''));
     const [allowInsecureTls, setAllowInsecureTls] = React.useState(() => Boolean(val.allowInsecureTls));
     const [themeMode, setThemeMode] = React.useState(() => normalizeClientThemeMode(val.theme));
     const [autoRefreshMinutes, setAutoRefreshMinutes] = React.useState(() =>
@@ -814,6 +978,7 @@ function makeClientPlugin(React) {
       setProjectKey(String(val.defaultProjectKey ?? 'dbackup2'));
       setQaId(String(val.defaultQaAssigneeId ?? 0));
       setKrokiBaseUrl(String(val.krokiBaseUrl ?? ''));
+      setDefaultGitlabRepoUrl(String(val.defaultGitlabRepoUrl ?? ''));
       setAllowInsecureTls(Boolean(val.allowInsecureTls));
       setThemeMode(normalizeClientThemeMode(val.theme));
       setAutoRefreshMinutes(normalizeAutoRefreshMinutes(val.autoRefreshMinutes));
@@ -827,6 +992,7 @@ function makeClientPlugin(React) {
       val.defaultProjectKey,
       val.defaultQaAssigneeId,
       val.krokiBaseUrl,
+      val.defaultGitlabRepoUrl,
       val.allowInsecureTls,
       val.theme,
       val.autoRefreshMinutes,
@@ -890,6 +1056,7 @@ function makeClientPlugin(React) {
         const normBaseUrl = baseUrl.trim();
         const normProjectKey = projectKey.trim() || 'dbackup2';
         const normKroki = krokiBaseUrl.trim();
+        const normGitlabRepo = defaultGitlabRepoUrl.trim();
         const normTheme = normalizeClientThemeMode(themeMode);
         const normRefresh = normalizeAutoRefreshMinutes(autoRefreshMinutes);
         const normNotif = Boolean(desktopNotifications);
@@ -900,6 +1067,7 @@ function makeClientPlugin(React) {
         const prevQa = Math.max(0, parseInt(String(val.defaultQaAssigneeId ?? 0), 10) || 0);
         const prevInsecure = Boolean(val.allowInsecureTls);
         const prevKroki = String(val.krokiBaseUrl ?? '').trim();
+        const prevGitlabRepo = String(val.defaultGitlabRepoUrl ?? '').trim();
         const prevMth = parseNonNegativeNumber(val.dailyQuota?.monToThuHours ?? 8, 8);
         const prevFri = parseNonNegativeNumber(val.dailyQuota?.fridayHours ?? 6, 6);
         const prevWk = parseNonNegativeNumber(val.dailyQuota?.weekendHours ?? 0, 0);
@@ -913,6 +1081,7 @@ function makeClientPlugin(React) {
           qaNum !== prevQa ||
           Boolean(allowInsecureTls) !== prevInsecure ||
           normKroki !== prevKroki ||
+          normGitlabRepo !== prevGitlabRepo ||
           mth !== prevMth ||
           fri !== prevFri ||
           wk !== prevWk;
@@ -960,6 +1129,7 @@ function makeClientPlugin(React) {
             await form.set('defaultQaAssigneeId', qaNum);
             await form.set('allowInsecureTls', Boolean(allowInsecureTls));
             await form.set('krokiBaseUrl', normKroki);
+            await form.set('defaultGitlabRepoUrl', normGitlabRepo);
             await form.set('dailyQuota', {
               monToThuHours: mth,
               fridayHours: fri,
@@ -1284,6 +1454,21 @@ function makeClientPlugin(React) {
         h(
           'div',
           { className: 'rm-settings-field' },
+          h('label', { className: 'rm-settings-label', htmlFor: 'rm-cfg-gitlab-repo' }, t('fieldGitlabRepo')),
+          h('input', {
+            id: 'rm-cfg-gitlab-repo',
+            type: 'text',
+            className: 'rm-input',
+            value: defaultGitlabRepoUrl,
+            disabled: !writable || saving,
+            placeholder: 'https://gitlab.scutech.com/dbackup/dbackup2',
+            onChange: (e) => setDefaultGitlabRepoUrl(e.target.value),
+          }),
+          h('span', { className: 'rm-settings-help' }, t('helpGitlabRepo'))
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-field' },
           h('span', { className: 'rm-settings-label' }, t('fieldThemeTitle')),
           h(
             'div',
@@ -1507,6 +1692,869 @@ function makeClientPlugin(React) {
     );
   }
 
+  function RedmineIssueDrawer({
+    ctx,
+    sessionId,
+    configBridge,
+    activityMonitor,
+    sessionIssueStore,
+    onOpenForgeMr,
+    onOpenForgeChanges,
+    onOpenInWorkbench,
+    onOpenSettings,
+  }) {
+    const configSnap = React.useSyncExternalStore(
+      configBridge ? configBridge.subscribe : () => () => {},
+      configBridge ? configBridge.getSnapshot : () => null
+    );
+    const storeEntry = React.useSyncExternalStore(
+      sessionIssueStore.subscribe,
+      () => sessionIssueStore.getEntry(sessionId)
+    );
+    const configuredTheme = normalizeClientThemeMode(configSnap?.value?.theme);
+    const effectiveTheme = resolveEffectiveTheme(configuredTheme);
+    const isThemeOverride = configuredTheme !== 'auto';
+
+    const [detail, setDetail] = React.useState(null);
+    const [linkedMrs, setLinkedMrs] = React.useState(null);
+    const [loading, setLoading] = React.useState(false);
+    const [errorMsg, setErrorMsg] = React.useState('');
+    const [noticeMsg, setNoticeMsg] = React.useState('');
+    const [drawerTab, setDrawerTab] = React.useState('overview'); // 'overview' | 'actions'
+    const [pickerOpen, setPickerOpen] = React.useState(false);
+    const [pickerQuery, setPickerQuery] = React.useState('');
+    const [pickerIssues, setPickerIssues] = React.useState([]);
+    const [pickerLoading, setPickerLoading] = React.useState(false);
+    const [commentText, setCommentText] = React.useState('');
+    const [submitting, setSubmitting] = React.useState(false);
+    const [tsHours, setTsHours] = React.useState('1.0');
+    const [tsActivityId, setTsActivityId] = React.useState(27);
+    const [tsComments, setTsComments] = React.useState('');
+    const [activities, setActivities] = React.useState([
+      { id: 27, name: '后端编码' },
+      { id: 34, name: '技术预研' },
+      { id: 17, name: '测试执行' },
+    ]);
+    const [timerTick, setTimerTick] = React.useState(0);
+    const [timerBusy, setTimerBusy] = React.useState(false);
+    const mountedRef = React.useRef(true);
+    const loadSeqRef = React.useRef(0);
+    const loadAbortRef = React.useRef(null);
+    const activitiesLoadedRef = React.useRef(false);
+    const targetIssueRef = React.useRef(null);
+
+    React.useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        if (loadAbortRef.current) {
+          try {
+            loadAbortRef.current.abort();
+          } catch {
+            // ignore
+          }
+          loadAbortRef.current = null;
+        }
+      };
+    }, []);
+
+    const projection = storeEntry?.projection || null;
+    const boundIssueId = projection?.boundIssue?.id || null;
+    const overrideIssueId = storeEntry?.overrideIssueId || null;
+    const targetIssueId = overrideIssueId || boundIssueId || null;
+    targetIssueRef.current = targetIssueId;
+
+    // Live 1s timer tick while session timer is running
+    React.useEffect(() => {
+      if (!projection?.timer?.running) return undefined;
+      const id = setInterval(() => setTimerTick((n) => n + 1), 1000);
+      return () => clearInterval(id);
+    }, [projection?.timer?.running]);
+
+    React.useEffect(() => {
+      if (sessionId) {
+        void sessionIssueStore.refresh(sessionId);
+      }
+    }, [sessionId, sessionIssueStore]);
+
+    const loadIssueAndMrs = React.useCallback(
+      async (issueId) => {
+        if (loadAbortRef.current) {
+          try {
+            loadAbortRef.current.abort();
+          } catch {
+            // ignore
+          }
+          loadAbortRef.current = null;
+        }
+        if (!issueId) {
+          setDetail(null);
+          setLinkedMrs(null);
+          setErrorMsg('');
+          setLoading(false);
+          return;
+        }
+        const seq = ++loadSeqRef.current;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        loadAbortRef.current = controller;
+        setLoading(true);
+        setErrorMsg('');
+        setLinkedMrs((prev) => (prev && Number(prev.issueId) === Number(issueId) ? prev : null));
+        try {
+          const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+          const detailPromise = api.getIssueDetail(issueId, {
+            sessionId: sessionId || undefined,
+            signal: controller?.signal,
+          });
+          const bootPromise = !activitiesLoadedRef.current
+            ? api.getBootstrap().catch(() => null)
+            : Promise.resolve(null);
+          const [detailRes, bootRes] = await Promise.all([detailPromise, bootPromise]);
+          if (!mountedRef.current || seq !== loadSeqRef.current) return;
+          setDetail(detailRes?.issue || null);
+          if (Array.isArray(bootRes?.activities) && bootRes.activities.length > 0) {
+            activitiesLoadedRef.current = true;
+            setActivities(bootRes.activities);
+          }
+          const mrsRes = await api
+            .getIssueLinkedMrs(issueId, {
+              sessionId: sessionId || undefined,
+              signal: controller?.signal,
+            })
+            .catch(() => null);
+          if (!mountedRef.current || seq !== loadSeqRef.current) return;
+          setLinkedMrs(mrsRes || null);
+        } catch (err) {
+          if (!mountedRef.current || seq !== loadSeqRef.current || err?.name === 'AbortError') return;
+          setErrorMsg(err?.message || '加载工单详情失败');
+        } finally {
+          if (loadAbortRef.current === controller) {
+            loadAbortRef.current = null;
+          }
+          if (mountedRef.current && seq === loadSeqRef.current) {
+            setLoading(false);
+          }
+        }
+      },
+      [sessionId]
+    );
+
+    React.useEffect(() => {
+      void loadIssueAndMrs(targetIssueId);
+    }, [targetIssueId, loadIssueAndMrs]);
+
+    const openPicker = async () => {
+      const next = !pickerOpen;
+      setPickerOpen(next);
+      if (next && pickerIssues.length === 0) {
+        setPickerLoading(true);
+        try {
+          const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+          const res = await api.listIssues({ scope: 'collab', includeClosed: false });
+          if (mountedRef.current) {
+            setPickerIssues(Array.isArray(res?.issues) ? res.issues.slice(0, 60) : []);
+          }
+        } catch {
+          // ignore
+        } finally {
+          if (mountedRef.current) setPickerLoading(false);
+        }
+      }
+    };
+
+    const handleBindIssue = async (issueId) => {
+      if (!sessionId) return;
+      setSubmitting(true);
+      setNoticeMsg('');
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const curRev = projection?.rev;
+        const res = await api.updateSessionBinding(sessionId, {
+          action: 'bind_issue',
+          issueId,
+          ...(curRev !== undefined ? { expectedRev: curRev } : {}),
+        });
+        if (!mountedRef.current) return;
+        sessionIssueStore.clearOverrideIssue(sessionId);
+        if (res?.projection) sessionIssueStore.setProjection(sessionId, res.projection);
+        setPickerOpen(false);
+        setNoticeMsg(`已绑定单据 #${issueId}`);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        if (err?.status === 409) {
+          void sessionIssueStore.refresh(sessionId);
+          setNoticeMsg('会话绑定状态已被外部更新，已自动刷新，请重试。');
+        } else {
+          setNoticeMsg(err?.message || '绑定单据失败');
+        }
+      } finally {
+        if (mountedRef.current) setSubmitting(false);
+      }
+    };
+
+    const handleUnbindIssue = async () => {
+      if (!sessionId) return;
+      setSubmitting(true);
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const res = await api.updateSessionBinding(sessionId, {
+          action: 'unbind_issue',
+          ...(projection?.rev !== undefined ? { expectedRev: projection.rev } : {}),
+        });
+        if (!mountedRef.current) return;
+        sessionIssueStore.clearOverrideIssue(sessionId);
+        if (res?.projection) sessionIssueStore.setProjection(sessionId, res.projection);
+        setDetail(null);
+        setLinkedMrs(null);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        if (err?.status === 409) {
+          void sessionIssueStore.refresh(sessionId);
+          setNoticeMsg('会话绑定状态已变更，已自动刷新，请重试。');
+        } else {
+          setNoticeMsg(err?.message || '解除绑定失败');
+        }
+      } finally {
+        if (mountedRef.current) setSubmitting(false);
+      }
+    };
+
+    const handleToggleTimer = async () => {
+      if (!sessionId || timerBusy) return;
+      const isRunning = Boolean(projection?.timer?.running);
+      setTimerBusy(true);
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const res = await api.updateSessionBinding(sessionId, {
+          action: isRunning ? 'pause_timer' : 'start_timer',
+          ...(projection?.rev !== undefined ? { expectedRev: projection.rev } : {}),
+        });
+        if (mountedRef.current && res?.projection) {
+          sessionIssueStore.setProjection(sessionId, res.projection);
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        if (err?.status === 409) {
+          void sessionIssueStore.refresh(sessionId);
+          setNoticeMsg('计时状态已同步更新，请重试。');
+        } else {
+          setNoticeMsg(err?.message || '计时操作失败');
+        }
+      } finally {
+        if (mountedRef.current) setTimerBusy(false);
+      }
+    };
+
+    const handleQuickTransition = async (statusId) => {
+      if (!detail) return;
+      const reqIssueId = detail.id;
+      setSubmitting(true);
+      setNoticeMsg('');
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const res = await api.updateIssue(reqIssueId, {
+          statusId,
+          expectedUpdatedOnUtc: detail.updatedOnUtc,
+          sessionId: sessionId || undefined,
+        });
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        if (res?.issue) {
+          setDetail(res.issue);
+          const nextStatusLabel = res.issue.status?.displayLabelZh || res.issue.status?.name || '';
+          activityMonitor?.recordOwnMutation(res.issue.id, res.issue.updatedOnUtc);
+          sessionIssueStore.syncBoundIssueStatus(sessionId, res.issue.id, nextStatusLabel);
+          setNoticeMsg(`单据 #${res.issue.id} 状态已更新为「${nextStatusLabel}」`);
+        }
+      } catch (err) {
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        if (err?.status === 422 && Array.isArray(err?.payload?.missingFields)) {
+          const labels = err.payload.missingFields.map((f) => f.label || f.key).join('、');
+          setNoticeMsg(`该流转需要补充必填字段（${labels}），请点击底部「在完整工作台打开」填写后提交。`);
+        } else {
+          setNoticeMsg(err?.message || '状态流转失败');
+        }
+      } finally {
+        if (mountedRef.current) setSubmitting(false);
+      }
+    };
+
+    const handleAddComment = async () => {
+      if (!detail || !commentText.trim()) return;
+      const reqIssueId = detail.id;
+      setSubmitting(true);
+      setNoticeMsg('');
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const res = await api.updateIssue(reqIssueId, {
+          commentMd: commentText.trim(),
+          appendAiNote: false,
+          expectedUpdatedOnUtc: detail.updatedOnUtc,
+          sessionId: sessionId || undefined,
+        });
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        if (res?.issue) {
+          setDetail(res.issue);
+          activityMonitor?.recordOwnMutation(res.issue.id, res.issue.updatedOnUtc);
+        }
+        setCommentText('');
+        setNoticeMsg('评论已发表。');
+      } catch (err) {
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        setNoticeMsg(err?.message || '发表评论失败');
+      } finally {
+        if (mountedRef.current) setSubmitting(false);
+      }
+    };
+
+    const handleCommitQuickTime = async () => {
+      if (!detail) return;
+      const reqIssueId = detail.id;
+      const hrs = Number(tsHours);
+      if (!Number.isFinite(hrs) || hrs <= 0) {
+        setNoticeMsg('请输入大于 0 的工时小时数。');
+        return;
+      }
+      setSubmitting(true);
+      setNoticeMsg('');
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const d = new Date(Date.now() + 8 * 3600_000);
+        const spentOn = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+        const res = await api.commitTimesheet({
+          batchIdempotencyKey: `drawer-${reqIssueId}-${Date.now()}`,
+          entries: [
+            {
+              issueId: reqIssueId,
+              hours: hrs,
+              activityId: Number(tsActivityId) || 27,
+              spentOn,
+              comments: tsComments.trim(),
+            },
+          ],
+        });
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        if (Array.isArray(res?.failedEntries) && res.failedEntries.length > 0) {
+          setNoticeMsg(res.failedEntries[0].message || '登记工时未成功');
+        } else {
+          setTsComments('');
+          setNoticeMsg(`已登记 ${hrs}h 工时至 #${reqIssueId}（${spentOn}）。`);
+          void loadIssueAndMrs(reqIssueId);
+        }
+      } catch (err) {
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        setNoticeMsg(err?.message || '登记工时失败');
+      } finally {
+        if (mountedRef.current) setSubmitting(false);
+      }
+    };
+
+    const handleTrackMr = async (mrUrl) => {
+      if (!sessionId || !isSafeClientHttpUrl(mrUrl)) return;
+      const reqIssueId = targetIssueRef.current;
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        await api.trackSessionMr(sessionId, mrUrl);
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        setLinkedMrs((prev) =>
+          prev && Array.isArray(prev.items)
+            ? { ...prev, items: prev.items.map((x) => (x.url === mrUrl ? { ...x, trackedInSession: true } : x)) }
+            : prev
+        );
+        setNoticeMsg('已将该 GitLab MR 关联到当前会话。');
+      } catch (err) {
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        setNoticeMsg(err?.message || '关联 MR 失败');
+      }
+    };
+
+    const computeTimerSec = () => {
+      const tmr = projection?.timer;
+      if (!tmr) return 0;
+      const base = Number(tmr.accumulatedSec || 0);
+      if (tmr.running && typeof tmr.lastResumedAtMs === 'number') {
+        return base + Math.max(0, Math.floor((Date.now() - tmr.lastResumedAtMs) / 1000));
+      }
+      return base;
+    };
+
+    const elapsedSec = computeTimerSec();
+    void timerTick;
+    const filteredPicker = pickerQuery.trim()
+      ? pickerIssues.filter((iss) => {
+          const q = pickerQuery.trim().toLowerCase();
+          return String(iss.id).includes(q) || String(iss.subject || '').toLowerCase().includes(q);
+        })
+      : pickerIssues;
+
+    const activeLinkedMrs = linkedMrs && detail && Number(linkedMrs.issueId) === Number(detail.id) ? linkedMrs : null;
+    const mrItems = Array.isArray(activeLinkedMrs?.items) ? activeLinkedMrs.items : [];
+    const showForgeHint =
+      Boolean(activeLinkedMrs?.forgeHint) &&
+      (activeLinkedMrs.forgeState === 'unauthenticated' ||
+        activeLinkedMrs.forgeState === 'tool-missing' ||
+        activeLinkedMrs.forgeState === 'degraded');
+
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape' && pickerOpen) {
+        e.stopPropagation();
+        e.preventDefault();
+        setPickerOpen(false);
+      }
+    };
+
+    return h(
+      'div',
+      {
+        className: 'rm-drawer-root',
+        'data-theme': effectiveTheme,
+        'data-theme-override': isThemeOverride ? 'true' : undefined,
+        'data-dsh-redmine-drawer': '1',
+        onKeyDown: handleKeyDown,
+      },
+      h(StyleSheet),
+      h(
+        'div',
+        { className: 'rm-drawer-header' },
+        h(
+          'div',
+          { className: 'rm-group', style: { justifyContent: 'space-between', width: '100%' } },
+          h(
+            'div',
+            { className: 'rm-group', style: { minWidth: 0 } },
+            targetIssueId
+              ? h('span', { className: 'rm-code' }, `#${targetIssueId}`)
+              : h('strong', null, 'Redmine 关联工单'),
+            detail?.status &&
+              h(
+                'span',
+                { className: 'rm-badge', 'data-tone': detail.status.columnKey || 'todo' },
+                detail.status.displayLabelZh || detail.status.name
+              )
+          ),
+          h(
+            'div',
+            { className: 'rm-group' },
+            sessionId &&
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rm-btn',
+                  disabled: submitting,
+                  'aria-expanded': String(pickerOpen),
+                  onClick: openPicker,
+                },
+                targetIssueId ? '切换单据' : '绑定单据'
+              ),
+            sessionId &&
+              projection?.boundIssue?.id &&
+              h(
+                'button',
+                { type: 'button', className: 'rm-btn', disabled: submitting, onClick: handleUnbindIssue },
+                '解绑'
+              )
+          )
+        ),
+        detail?.subject && h('div', { style: { fontWeight: 600, lineHeight: 1.4 } }, detail.subject),
+        detail &&
+          h(
+            'div',
+            { className: 'rm-group', style: { flexWrap: 'wrap' } },
+            detail.customFields?.cf_56 &&
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rm-btn',
+                  onClick: () => {
+                    const branch = detail.customFields.cf_56;
+                    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                      navigator.clipboard
+                        .writeText(branch)
+                        .then(() => {
+                          if (mountedRef.current) setNoticeMsg(`已复制分支名：${branch}`);
+                        })
+                        .catch(() => {
+                          if (mountedRef.current) setNoticeMsg(`分支名：${branch}`);
+                        });
+                    } else {
+                      setNoticeMsg(`分支名：${branch}`);
+                    }
+                  },
+                },
+                `分支: ${detail.customFields.cf_56}`
+              ),
+            sessionId &&
+              boundIssueId === detail.id &&
+              h(
+                'button',
+                { type: 'button', className: 'rm-btn', disabled: timerBusy, onClick: handleToggleTimer },
+                `${projection.timer?.running ? '暂停' : '计时'} ${formatTimerHms(elapsedSec)}`
+              ),
+            sessionId &&
+              overrideIssueId &&
+              boundIssueId &&
+              overrideIssueId !== boundIssueId &&
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rm-btn',
+                  onClick: () => sessionIssueStore.clearOverrideIssue(sessionId),
+                },
+                `返回绑定 #${boundIssueId}`
+              )
+          ),
+        pickerOpen &&
+          h(
+            'div',
+            {
+              className: 'rm-card',
+              role: 'listbox',
+              'aria-label': '选择要绑定的 Redmine 单据',
+              style: { maxHeight: '220px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' },
+            },
+            h('input', {
+              type: 'search',
+              className: 'rm-input',
+              placeholder: '输入单号或标题筛选...',
+              value: pickerQuery,
+              onChange: (e) => setPickerQuery(e.target.value),
+            }),
+            pickerLoading && h('div', { className: 'rm-mr-hint' }, '加载经办单据中...'),
+            !pickerLoading &&
+              filteredPicker.slice(0, 20).map((iss) =>
+                h(
+                  'button',
+                  {
+                    key: iss.id,
+                    type: 'button',
+                    role: 'option',
+                    'aria-selected': String(iss.id === targetIssueId),
+                    className: 'rm-listbox-option',
+                    onClick: () => handleBindIssue(iss.id),
+                  },
+                  h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `#${iss.id} ${iss.subject}`)
+                )
+              )
+          )
+      ),
+      h(
+        'div',
+        { className: 'rm-drawer-body' },
+        noticeMsg && h('div', { className: 'rm-banner-bar', role: 'status' }, noticeMsg),
+        errorMsg &&
+          h(
+            'div',
+            { className: 'rm-banner-bar', 'data-tone': 'danger', role: 'alert' },
+            errorMsg,
+            onOpenSettings &&
+              h(
+                'button',
+                { type: 'button', className: 'rm-btn', style: { marginLeft: '8px' }, onClick: onOpenSettings },
+                '打开设置'
+              )
+          ),
+        !targetIssueId &&
+          !loading &&
+          h(
+            'div',
+            { className: 'rm-card', style: { padding: '14px' } },
+            h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, '当前会话尚未绑定 Redmine 工单'),
+            h(
+              'p',
+              { className: 'rm-mr-hint', style: { margin: '0 0 10px 0' } },
+              '点击上方「绑定单据」选择当前正在处理的工单，即可同步查看关联 GitLab MR、流转状态与记录工时。'
+            )
+          ),
+        loading && !detail && h('div', { className: 'rm-mr-hint' }, '正在加载工单详情与关联 MR...'),
+        detail &&
+          (mrItems.length > 0 || showForgeHint) &&
+          h(
+            'div',
+            { className: 'rm-mr-section' },
+            h(
+              'div',
+              { className: 'rm-mr-section-head' },
+              h('span', null, `关联 GitLab MR (${mrItems.length})`),
+              linkedMrs?.cf_56 && h('span', { className: 'rm-code' }, linkedMrs.cf_56)
+            ),
+            showForgeHint && h('div', { className: 'rm-mr-hint' }, linkedMrs.forgeHint),
+            mrItems.map((mr) =>
+              h(
+                'div',
+                { key: mr.url, className: 'rm-mr-card' },
+                h(
+                  'div',
+                  { className: 'rm-group', style: { flexWrap: 'wrap' } },
+                  mr.iid ? h('span', { className: 'rm-code' }, `!${mr.iid}`) : null,
+                  mr.state &&
+                    h(
+                      'span',
+                      { className: 'rm-badge', 'data-tone': mr.draft ? 'todo' : mr.state === 'merged' ? 'done' : 'doing' },
+                      mr.draft ? 'Draft' : mr.state
+                    ),
+                  mr.checksRollup &&
+                    mr.checksRollup !== 'none' &&
+                    h(
+                      'span',
+                      {
+                        className: 'rm-badge',
+                        'data-tone': mr.checksRollup === 'success' ? 'done' : mr.checksRollup === 'failure' ? 'danger' : 'review',
+                      },
+                      mr.checksRollup === 'success'
+                        ? 'Pipeline 通过'
+                        : mr.checksRollup === 'failure'
+                          ? 'Pipeline 失败'
+                          : 'Pipeline 运行中'
+                    ),
+                  mr.unresolvedThreads > 0 &&
+                    h('span', { className: 'rm-badge', 'data-tone': 'danger' }, `${mr.unresolvedThreads} 条未决讨论`)
+                ),
+                h('div', { className: 'rm-mr-title' }, mr.title || mr.url),
+                isSafeClientHttpUrl(mr.url) &&
+                  h(
+                    'div',
+                    { className: 'rm-mr-actions' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'rm-btn rm-btn-primary',
+                        onClick: () => onOpenForgeMr(mr.url, { preferNewPane: false, sessionId, canOpenInForge: mr.canOpenInForge }),
+                      },
+                      mr.canOpenInForge ? '打开 MR 评审' : '浏览器打开 MR'
+                    ),
+                    mr.canOpenInForge &&
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'rm-btn',
+                          onClick: () => onOpenForgeMr(mr.url, { preferNewPane: true, sessionId, canOpenInForge: mr.canOpenInForge }),
+                        },
+                        '分屏查看'
+                      ),
+                    mr.canOpenInForge &&
+                      mr.trackedInSession &&
+                      sessionId &&
+                      onOpenForgeChanges &&
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'rm-btn',
+                          onClick: () => onOpenForgeChanges(sessionId, mr.url),
+                        },
+                        '代码差异'
+                      ),
+                    sessionId &&
+                      !mr.trackedInSession &&
+                      linkedMrs?.forgeState === 'ready' &&
+                      h(
+                        'button',
+                        { type: 'button', className: 'rm-btn', onClick: () => handleTrackMr(mr.url) },
+                        '关联到会话'
+                      )
+                  )
+              )
+            )
+          ),
+        detail &&
+          h(
+            'div',
+            { className: 'rm-tabs', role: 'tablist', 'aria-label': '工单抽屉分栏' },
+            h(
+              'button',
+              {
+                type: 'button',
+                role: 'tab',
+                className: 'rm-tab-btn',
+                'aria-selected': String(drawerTab === 'overview'),
+                onClick: () => setDrawerTab('overview'),
+              },
+              `详情与评论 (${detail.journals?.length || 0})`
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                role: 'tab',
+                className: 'rm-tab-btn',
+                'aria-selected': String(drawerTab === 'actions'),
+                onClick: () => setDrawerTab('actions'),
+              },
+              '状态与工时'
+            )
+          ),
+        detail &&
+          drawerTab === 'overview' &&
+          h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+            h('div', {
+              className: 'rm-prose',
+              dangerouslySetInnerHTML: { __html: detail.renderedDescriptionHtml || '<p>暂无任务描述</p>' },
+            }),
+            h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              h('textarea', {
+                className: 'rm-textarea',
+                placeholder: '追加 Markdown 评论（自动转 Redmine Textile）...',
+                value: commentText,
+                disabled: submitting,
+                onChange: (e) => setCommentText(e.target.value),
+              }),
+              h(
+                'div',
+                null,
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'rm-btn rm-btn-primary',
+                    disabled: submitting || !commentText.trim(),
+                    onClick: handleAddComment,
+                  },
+                  '发表评论'
+                )
+              )
+            ),
+            Array.isArray(detail.journals) &&
+              detail.journals
+                .filter((j) => j.renderedNotesHtml)
+                .slice(-5)
+                .reverse()
+                .map((j) =>
+                  h(
+                    'div',
+                    { key: j.id, className: 'rm-card' },
+                    h('div', { className: 'rm-code' }, `${j.user?.name || ''} / ${j.createdOnUtc || ''}`),
+                    h('div', { className: 'rm-prose', dangerouslySetInnerHTML: { __html: j.renderedNotesHtml } })
+                  )
+                )
+          ),
+        detail &&
+          drawerTab === 'actions' &&
+          h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
+            h(
+              'div',
+              { className: 'rm-card', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+              h('div', { style: { fontWeight: 600 } }, '快捷状态流转'),
+              h(
+                'div',
+                { className: 'rm-group', style: { flexWrap: 'wrap' } },
+                (detail.allowedStatuses || [])
+                  .filter((st) => st.id !== detail.status?.id)
+                  .map((st) =>
+                    h(
+                      'button',
+                      {
+                        key: st.id,
+                        type: 'button',
+                        className: 'rm-btn',
+                        disabled: submitting,
+                        onClick: () => handleQuickTransition(st.id),
+                      },
+                      st.displayLabelZh || st.name
+                    )
+                  )
+              )
+            ),
+            h(
+              'div',
+              { className: 'rm-card', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+              h('div', { style: { fontWeight: 600 } }, '快捷登记工时（创建后不可删改）'),
+              h(
+                'div',
+                { className: 'rm-group', style: { flexWrap: 'wrap' } },
+                h('input', {
+                  type: 'number',
+                  step: '0.5',
+                  min: '0.1',
+                  max: '24',
+                  className: 'rm-input',
+                  style: { width: '90px' },
+                  value: tsHours,
+                  disabled: submitting,
+                  onChange: (e) => setTsHours(e.target.value),
+                }),
+                h('span', { className: 'rm-mr-hint' }, '小时')
+              ),
+              h(
+                'div',
+                { className: 'rm-group', style: { flexWrap: 'wrap' } },
+                activities.slice(0, 6).map((act) =>
+                  h(
+                    'button',
+                    {
+                      key: act.id,
+                      type: 'button',
+                      className: `rm-btn${Number(tsActivityId) === Number(act.id) ? ' rm-btn-active' : ''}`,
+                      disabled: submitting,
+                      onClick: () => setTsActivityId(act.id),
+                    },
+                    act.name
+                  )
+                )
+              ),
+              h('input', {
+                type: 'text',
+                className: 'rm-input',
+                placeholder: '工时说明（可选）',
+                value: tsComments,
+                disabled: submitting,
+                onChange: (e) => setTsComments(e.target.value),
+              }),
+              h(
+                'div',
+                null,
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'rm-btn rm-btn-primary',
+                    disabled: submitting,
+                    onClick: handleCommitQuickTime,
+                  },
+                  '提交工时'
+                )
+              )
+            )
+          )
+      ),
+      h(
+        'div',
+        { className: 'rm-drawer-footer' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'rm-btn',
+            onClick: () => onOpenInWorkbench(sessionId, targetIssueId),
+          },
+          '在完整工作台打开'
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'rm-btn',
+            disabled: loading,
+            onClick: () => {
+              if (sessionId) void sessionIssueStore.refresh(sessionId);
+              if (targetIssueId) void loadIssueAndMrs(targetIssueId);
+            },
+          },
+          loading ? '刷新中...' : '刷新'
+        )
+      )
+    );
+  }
+
   return {
     inject: ['slots', 'locale', 'layout'],
     apply(ctx) {
@@ -1528,8 +2576,43 @@ function makeClientPlugin(React) {
       });
       const t = ctx.locale.bind(NS);
       const configBridge = createConfigBridge();
+      const sessionIssueStore = createSessionIssueStore();
+      const sidebarRightRef = { service: null, tabs: null };
+
       ctx.inject(['configForms'], (child) => {
         child.effect(() => configBridge.connect(child.configForms.get(SETTINGS_NS)));
+      });
+
+      ctx.inject(['sidebarRight', 'sidebarRightTabs'], (srChild) => {
+        sidebarRightRef.service = srChild.sidebarRight || null;
+        sidebarRightRef.tabs = srChild.sidebarRightTabs || null;
+        srChild.effect(() => {
+          const disposeTab =
+            typeof srChild.sidebarRightTabs?.register === 'function'
+              ? srChild.sidebarRightTabs.register({
+                  id: DRAWER_ID,
+                  kind: DRAWER_KIND,
+                  keepMounted: true,
+                  title: () => t('drawerTabTitle'),
+                  guide: [
+                    {
+                      id: 'bound-issue',
+                      order: 65,
+                      title: () => t('drawerGuideTitle'),
+                      description: () => t('drawerGuideDesc'),
+                      icon: RedmineIcon,
+                    },
+                  ],
+                })
+              : undefined;
+          return () => {
+            if (typeof disposeTab === 'function') disposeTab();
+            if (sidebarRightRef.service === srChild.sidebarRight) {
+              sidebarRightRef.service = null;
+              sidebarRightRef.tabs = null;
+            }
+          };
+        });
       });
 
       const activityMonitor = createActivityMonitor({
@@ -1559,6 +2642,103 @@ function makeClientPlugin(React) {
         }
       };
 
+      const openForgeMr = (mrUrl, { preferNewPane = false, canOpenInForge = true } = {}) => {
+        if (!isSafeClientHttpUrl(mrUrl)) return;
+        const sr = sidebarRightRef.service || (typeof ctx?.get === 'function' ? ctx.get('sidebarRight') : ctx?.sidebarRight);
+        const tabs = sidebarRightRef.tabs || (typeof ctx?.get === 'function' ? ctx.get('sidebarRightTabs') : ctx?.sidebarRightTabs);
+        const addr = `${FORGE_REVIEW_PREFIX}${encodeURIComponent(mrUrl)}`;
+        const canResolveInTabs =
+          typeof tabs?.candidates === 'function' ? tabs.candidates(addr).length > 0 : true;
+        const openExternal = () => {
+          if (typeof window !== 'undefined' && typeof window.open === 'function') {
+            window.open(mrUrl, '_blank', 'noopener,noreferrer');
+          }
+        };
+        if (canOpenInForge && canResolveInTabs && sr && typeof sr.openResource === 'function') {
+          const openOpts = preferNewPane ? { preferNewPane: true } : { destination: 'sidebar' };
+          const tryOpenNow = () => {
+            try {
+              sr.openResource(addr, openOpts);
+              return true;
+            } catch {
+              return false;
+            }
+          };
+          const hasMountedSession =
+            typeof sr.mounted?.getSnapshot === 'function' ? Boolean(sr.mounted.getSnapshot()) : true;
+          if (hasMountedSession && tryOpenNow()) return;
+
+          // If triggered from Main Workbench (`main:dsh-redmine`), switch back to the conversation surface first
+          if (!hasMountedSession && typeof ctx?.layout?.selectPanel === 'function') {
+            ctx.layout.selectPanel(null);
+            let attempts = 0;
+            const retryOpen = () => {
+              attempts += 1;
+              if (typeof sr.mounted?.getSnapshot === 'function' && sr.mounted.getSnapshot()) {
+                if (!tryOpenNow()) openExternal();
+                return;
+              }
+              if (attempts < 10 && typeof setTimeout === 'function') {
+                setTimeout(retryOpen, 40);
+                return;
+              }
+              if (!tryOpenNow()) openExternal();
+            };
+            if (typeof setTimeout === 'function') {
+              setTimeout(retryOpen, 30);
+              return;
+            }
+          }
+        }
+        openExternal();
+      };
+
+      const openForgeChanges = (sessionId, mrUrl) => {
+        if (!isSafeClientHttpUrl(mrUrl)) return;
+        const fc = typeof ctx?.get === 'function' ? ctx.get('forgeChanges') : ctx?.forgeChanges;
+        if (sessionId && fc && typeof fc.open === 'function') {
+          try {
+            fc.open({ sessionId, source: { kind: 'change', url: mrUrl } });
+            return;
+          } catch {
+            // fall back to review view
+          }
+        }
+        openForgeMr(mrUrl, { preferNewPane: false, canOpenInForge: true });
+      };
+
+      const openIssueDrawer = ({ sessionId = null, issueId = null, clearOverride = false, preferNewPane = false } = {}) => {
+        if (sessionId) {
+          if (clearOverride) {
+            sessionIssueStore.clearOverrideIssue(sessionId);
+          } else if (issueId) {
+            sessionIssueStore.setOverrideIssue(sessionId, issueId);
+          }
+        }
+        const sr = sidebarRightRef.service || (typeof ctx?.get === 'function' ? ctx.get('sidebarRight') : ctx?.sidebarRight);
+        if (sr && typeof sr.openTab === 'function') {
+          try {
+            sr.openTab(DRAWER_KIND, preferNewPane ? { preferNewPane: true } : {});
+            return;
+          } catch {
+            // fall back to main panel
+          }
+        }
+        if (issueId) sessionIssueStore.requestOpenInWorkbench(issueId);
+        if (typeof ctx?.layout?.selectPanel === 'function') {
+          ctx.layout.selectPanel('dsh-redmine');
+        }
+      };
+
+      const openInWorkbench = (_sessionId, issueId) => {
+        if (issueId) {
+          sessionIssueStore.requestOpenInWorkbench(issueId);
+        }
+        if (typeof ctx?.layout?.selectPanel === 'function') {
+          ctx.layout.selectPanel('dsh-redmine');
+        }
+      };
+
       function Settings(props) {
         return h(SettingsPanel, {
           ctx,
@@ -1579,6 +2759,93 @@ function makeClientPlugin(React) {
         return h('span', { className: 'rm-nav-badge', 'aria-hidden': 'true' }, label);
       }
 
+      function DrawerTab(props) {
+        return h(RedmineIssueDrawer, {
+          ctx,
+          sessionId: props?.sessionId || null,
+          configBridge,
+          activityMonitor,
+          sessionIssueStore,
+          onOpenForgeMr: openForgeMr,
+          onOpenForgeChanges: openForgeChanges,
+          onOpenInWorkbench: openInWorkbench,
+          onOpenSettings: openSettingsSection,
+        });
+      }
+
+      function DrawerTabTitle(props) {
+        const sid = props?.sessionId || null;
+        const entry = React.useSyncExternalStore(
+          sessionIssueStore.subscribe,
+          () => sessionIssueStore.getEntry(sid)
+        );
+        const bound = entry?.projection?.boundIssue;
+        if (entry?.overrideIssueId && entry.overrideIssueId !== bound?.id) {
+          return h('span', null, `#${entry.overrideIssueId}`);
+        }
+        if (bound?.id) {
+          return h('span', null, `#${bound.id} ${bound.statusName || ''}`.trim());
+        }
+        return h('span', null, t('drawerTabTitle'));
+      }
+
+      function SessionHeaderPill(props) {
+        const sid = props?.sessionId || null;
+        const entry = React.useSyncExternalStore(
+          sessionIssueStore.subscribe,
+          () => sessionIssueStore.getEntry(sid)
+        );
+        React.useEffect(() => {
+          if (sid) void sessionIssueStore.ensureLoaded(sid);
+        }, [sid]);
+        const bound = entry?.projection?.boundIssue;
+        const running = Boolean(entry?.projection?.timer?.running);
+        const label = bound?.id
+          ? `#${bound.id}${bound.statusName ? ` ${bound.statusName}` : ''}${running ? ' [计时中]' : ''}`
+          : '关联工单';
+        return h(
+          'button',
+          {
+            type: 'button',
+            className: 'rm-header-pill',
+            'data-active': bound?.id ? 'true' : 'false',
+            title: bound?.subject || '打开 Redmine 关联工单抽屉',
+            onClick: () => openIssueDrawer({ sessionId: sid, clearOverride: true }),
+          },
+          h(RedmineIcon, { size: 14 }),
+          h('span', null, label)
+        );
+      }
+
+      function ForgeCardRedmineAction(props) {
+        const sid = props?.sessionId || null;
+        const entry = React.useSyncExternalStore(
+          sessionIssueStore.subscribe,
+          () => sessionIssueStore.getEntry(sid)
+        );
+        React.useEffect(() => {
+          if (sid) void sessionIssueStore.ensureLoaded(sid);
+        }, [sid]);
+        const boundId = entry?.projection?.boundIssue?.id || null;
+        if (!boundId) return null;
+        return h(
+          'button',
+          {
+            type: 'button',
+            className: 'rm-header-pill',
+            title: `在右侧栏查看当前会话绑定的 Redmine 工单 #${boundId}（按住 Shift 分屏打开）`,
+            onClick: (e) =>
+              openIssueDrawer({
+                sessionId: sid,
+                clearOverride: true,
+                preferNewPane: Boolean(e?.shiftKey || e?.altKey),
+              }),
+          },
+          h(RedmineIcon, { size: 13 }),
+          h('span', null, `#${boundId}`)
+        );
+      }
+
       function Main(props) {
         const sessionId =
           typeof props?.useSessions === 'function'
@@ -1595,7 +2862,9 @@ function makeClientPlugin(React) {
           mainActive: activePanel === 'dsh-redmine',
           configBridge,
           activityMonitor,
+          sessionIssueStore,
           onOpenSettings: openSettingsSection,
+          onOpenForgeMr: openForgeMr,
         });
       }
 
@@ -1606,7 +2875,9 @@ function makeClientPlugin(React) {
           mainActive: false,
           configBridge,
           activityMonitor,
+          sessionIssueStore,
           onOpenSettings: openSettingsSection,
+          onOpenForgeMr: openForgeMr,
         });
       }
 
@@ -1616,6 +2887,10 @@ function makeClientPlugin(React) {
         [{ name: 'sidebar.panellist.trailing', id: 'dsh-redmine', order: 70 }, SidebarBadge],
         [{ name: 'main', key: 'dsh-redmine' }, Main],
         [{ name: 'conversation.view', id: 'dsh-redmine', order: 60, label: () => t('title') }, Conversation],
+        [{ name: 'sidebar.right.pane.tab', key: DRAWER_ID }, DrawerTab],
+        [{ name: 'sidebar.right.pane.tab.title', key: DRAWER_ID }, DrawerTabTitle],
+        [{ name: 'conversation.session.header.utilities', id: 'dsh-redmine-drawer-trigger', order: 45 }, SessionHeaderPill],
+        [{ name: 'forge.change-request.card.actions', id: 'dsh-redmine-open-issue', order: 40 }, ForgeCardRedmineAction],
       ];
 
       for (const [options, component] of entries) {

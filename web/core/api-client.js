@@ -188,4 +188,16 @@ export class RedmineWorkbenchApiClient {
       jsonBody: { expectedVersion },
     });
   }
+
+  getIssueLinkedMrs(issueId, { sessionId = null, signal = undefined } = {}) {
+    const qs = sessionId ? `?sessionId=${encodeURIComponent(String(sessionId))}` : '';
+    return this._request(`/issues/${encodeURIComponent(issueId)}/linked-mrs${qs}`, { signal });
+  }
+
+  trackSessionMr(sessionId, url) {
+    return this._request(`/sessions/${encodeURIComponent(sessionId)}/track-mr`, {
+      method: 'POST',
+      jsonBody: { url },
+    });
+  }
 }

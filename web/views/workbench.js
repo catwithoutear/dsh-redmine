@@ -57,6 +57,48 @@ const ACTIVITY_KIND_LABELS = Object.freeze({
   updated: '单据更新',
 });
 
+const MR_STATE_LABELS = Object.freeze({
+  open: 'Open',
+  merged: 'Merged',
+  closed: 'Closed',
+});
+
+const MR_CHECKS_LABELS = Object.freeze({
+  success: 'Pipeline 通过',
+  pending: 'Pipeline 运行中',
+  failure: 'Pipeline 失败',
+  none: '无流水线',
+});
+
+const MR_REVIEW_LABELS = Object.freeze({
+  approved: '已批准',
+  'changes-requested': '待修改',
+  'review-required': '待评审',
+});
+
+function mrStateTone(mr) {
+  if (mr?.draft) return 'todo';
+  if (mr?.state === 'merged') return 'done';
+  if (mr?.state === 'closed') return 'onhold';
+  return 'doing';
+}
+
+function mrChecksTone(checksRollup) {
+  if (checksRollup === 'success') return 'done';
+  if (checksRollup === 'failure') return 'danger';
+  if (checksRollup === 'pending') return 'review';
+  return 'todo';
+}
+
+function isSafeHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    return (u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
 const BRANCH_STATE_LABELS = Object.freeze({
   root: '主任务分支',
   aligned: '与父单分支一致',
@@ -106,6 +148,7 @@ export class RedmineWorkbenchView {
     this.sessionId = opts.sessionId || null;
     this.themeManagedExternally = Boolean(opts.themeManagedExternally);
     this.onOpenSettings = typeof opts.onOpenSettings === 'function' ? opts.onOpenSettings : null;
+    this.onOpenForgeMr = typeof opts.onOpenForgeMr === 'function' ? opts.onOpenForgeMr : null;
     this.overlayStack = new OverlayStackController(
       this.mountEl?.ownerDocument || globalThis.document,
       this.mountEl?.ownerDocument?.defaultView || globalThis.window
@@ -165,6 +208,8 @@ export class RedmineWorkbenchView {
       detailLoading: false,
       detailError: '',
       activeDetail: null,
+      linkedMrsLoading: false,
+      linkedMrsData: null,
       activeDetailTab: 'overview', // 'overview' | 'relations' | 'wiki' | 'triage' | 'comments'
       detailExpanded: false,
       detailWidthPx: this._readSavedDetailWidth(),
@@ -697,6 +742,8 @@ export class RedmineWorkbenchView {
     this.state.detailLoading = false;
     this.state.detailError = '';
     this.state.activeDetail = null;
+    this.state.linkedMrsLoading = false;
+    this.state.linkedMrsData = null;
     this.state.detailExpanded = false;
     this.state.selectedIssueId = null;
     this.state.commentPreviewHtml = '';
@@ -745,8 +792,10 @@ export class RedmineWorkbenchView {
     this.state.commentPreviewHtml = '';
     if (!isSameIssue) {
       this.state.activeDetail = null;
+      this.state.linkedMrsData = null;
       this.state.activeDetailTab = 'overview';
     }
+    this.state.linkedMrsLoading = false;
 
     this._syncSelectedCardHighlight();
     this._renderDetailRegion();
@@ -770,13 +819,38 @@ export class RedmineWorkbenchView {
         signal: controller ? controller.signal : undefined,
       });
       if (seq !== this._detailRequestSeq) return;
-      if (this._detailAbortController === controller) {
-        this._detailAbortController = null;
-      }
       this.state.activeDetail = issue;
       this.state.detailLoading = false;
       this.state.detailError = '';
       this._renderDetailRegion();
+
+      if (typeof this.api?.getIssueLinkedMrs === 'function') {
+        this.state.linkedMrsLoading = true;
+        void this.api
+          .getIssueLinkedMrs(id, {
+            sessionId: this.sessionId || undefined,
+            signal: controller ? controller.signal : undefined,
+          })
+          .then((linked) => {
+            if (seq !== this._detailRequestSeq) return;
+            this.state.linkedMrsData = linked || null;
+            this.state.linkedMrsLoading = false;
+            if (this.state.activeDetail?.id === id) {
+              this._renderLinkedMrsRegion();
+            }
+          })
+          .catch(() => {
+            if (seq !== this._detailRequestSeq) return;
+            this.state.linkedMrsLoading = false;
+          })
+          .finally(() => {
+            if (this._detailAbortController === controller) {
+              this._detailAbortController = null;
+            }
+          });
+      } else if (this._detailAbortController === controller) {
+        this._detailAbortController = null;
+      }
     } catch (err) {
       if (this._detailAbortController === controller) {
         this._detailAbortController = null;
@@ -1566,6 +1640,65 @@ export class RedmineWorkbenchView {
     `;
   }
 
+  _renderLinkedMrsSection() {
+    const data = this.state.linkedMrsData;
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const showHint =
+      Boolean(data?.forgeHint) &&
+      (data.forgeState === 'unauthenticated' || data.forgeState === 'tool-missing' || data.forgeState === 'degraded');
+    if (items.length === 0 && !showHint) return '';
+
+    const canSplit = Boolean(this.onOpenForgeMr);
+    return `
+      <div class="rm-mr-section" data-role="linked-mrs-section">
+        <div class="rm-mr-section-head">
+          <span>关联 GitLab MR (${items.length})</span>
+          ${data?.cf_56 ? `<span class="rm-code">${escapeHtml(data.cf_56)}</span>` : ''}
+        </div>
+        ${showHint ? `<div class="rm-mr-hint">${escapeHtml(data.forgeHint)}</div>` : ''}
+        ${items
+          .map((mr) => {
+            const safeUrl = isSafeHttpUrl(mr.url) ? mr.url : '';
+            const stateText = mr.draft ? 'Draft' : MR_STATE_LABELS[mr.state] || '';
+            const checksText = mr.checksRollup && mr.checksRollup !== 'none' ? MR_CHECKS_LABELS[mr.checksRollup] || '' : '';
+            const reviewText = mr.reviewDecision ? MR_REVIEW_LABELS[mr.reviewDecision] || '' : '';
+            return `
+              <div class="rm-mr-card" data-mr-iid="${Number(mr.iid || 0)}">
+                <div class="rm-group" style="flex-wrap: wrap">
+                  ${mr.iid ? `<span class="rm-code">!${Number(mr.iid)}</span>` : ''}
+                  ${stateText ? `<span class="rm-badge" data-tone="${mrStateTone(mr)}">${escapeHtml(stateText)}</span>` : ''}
+                  ${checksText ? `<span class="rm-badge" data-tone="${mrChecksTone(mr.checksRollup)}">${escapeHtml(checksText)}</span>` : ''}
+                  ${reviewText ? `<span class="rm-badge" data-tone="${mr.reviewDecision === 'approved' ? 'done' : 'review'}">${escapeHtml(reviewText)}</span>` : ''}
+                  ${mr.unresolvedThreads > 0 ? `<span class="rm-badge" data-tone="danger">${Number(mr.unresolvedThreads)} 条未决讨论</span>` : ''}
+                  ${mr.trackedInSession ? `<span class="rm-badge" data-tone="doing">已关联当前会话</span>` : ''}
+                </div>
+                <div class="rm-mr-title">${escapeHtml(mr.title || mr.url)}</div>
+                ${
+                  safeUrl
+                    ? `<div class="rm-mr-actions">
+                        <button type="button" class="rm-btn rm-btn-primary" data-action="open-forge-mr" data-mr-url="${escapeHtml(safeUrl)}" data-can-open-in-forge="${mr.canOpenInForge ? '1' : '0'}">
+                          ${mr.canOpenInForge && this.onOpenForgeMr ? '在变更请求中打开' : '在浏览器打开 MR'}
+                        </button>
+                        ${
+                          canSplit && mr.canOpenInForge
+                            ? `<button type="button" class="rm-btn" data-action="open-forge-mr-split" data-mr-url="${escapeHtml(safeUrl)}" data-can-open-in-forge="1">分屏查看</button>`
+                            : ''
+                        }
+                        ${
+                          this.sessionId && !mr.trackedInSession && data?.forgeState === 'ready'
+                            ? `<button type="button" class="rm-btn" data-action="track-forge-mr" data-mr-url="${escapeHtml(safeUrl)}">关联到会话</button>`
+                            : ''
+                        }
+                      </div>`
+                    : ''
+                }
+              </div>`;
+          })
+          .join('')}
+      </div>
+    `;
+  }
+
   _renderDetailPanel() {
     const d = this.state.activeDetail;
     const expandedAttr = String(Boolean(this.state.detailExpanded));
@@ -1642,6 +1775,7 @@ export class RedmineWorkbenchView {
                 ${d.customFields.cf_137 ? `<div style="grid-column: 1 / -1">进度说明：${escapeHtml(d.customFields.cf_137)}</div>` : ''}
                 ${d.customFields.cf_146 ? `<div style="grid-column: 1 / -1">Reopened 原因：${escapeHtml(d.customFields.cf_146)}</div>` : ''}
               </div>
+              <div data-region="linked-mrs">${this._renderLinkedMrsSection()}</div>
               <div class="rm-prose">${d.renderedDescriptionHtml || '<p>暂无任务描述</p>'}</div>
               ${
                 d.attachments.length > 0
@@ -2210,6 +2344,14 @@ export class RedmineWorkbenchView {
     }
   }
 
+  _renderLinkedMrsRegion() {
+    if (!this._ensureShell()) return;
+    const el = this.mountEl.querySelector('[data-region="linked-mrs"]');
+    if (el) {
+      el.innerHTML = this._renderLinkedMrsSection();
+    }
+  }
+
   _renderDetailRegion() {
     if (!this._ensureShell()) return;
     const detailEl = this.mountEl.querySelector('[data-region="detail"]');
@@ -2755,6 +2897,43 @@ export class RedmineWorkbenchView {
         this.state.activityItems = [];
         if (this._onMarkActivityRead) this._onMarkActivityRead();
         this._renderActivityDropdown();
+        return;
+      }
+
+      case 'open-forge-mr':
+      case 'open-forge-mr-split': {
+        const mrUrl = targetEl.getAttribute('data-mr-url') || '';
+        if (!isSafeHttpUrl(mrUrl)) return;
+        const preferNewPane = action === 'open-forge-mr-split';
+        const canOpenInForge = targetEl.getAttribute('data-can-open-in-forge') !== '0';
+        if (this.onOpenForgeMr) {
+          this.onOpenForgeMr(mrUrl, { preferNewPane, sessionId: this.sessionId, canOpenInForge });
+        } else if (typeof window !== 'undefined' && typeof window.open === 'function') {
+          window.open(mrUrl, '_blank', 'noopener,noreferrer');
+        }
+        return;
+      }
+
+      case 'track-forge-mr': {
+        const mrUrl = targetEl.getAttribute('data-mr-url') || '';
+        if (!isSafeHttpUrl(mrUrl) || !this.sessionId || typeof this.api?.trackSessionMr !== 'function') return;
+        try {
+          await this.api.trackSessionMr(this.sessionId, mrUrl);
+          if (Array.isArray(this.state.linkedMrsData?.items)) {
+            this.state.linkedMrsData = {
+              ...this.state.linkedMrsData,
+              items: this.state.linkedMrsData.items.map((item) =>
+                item.url === mrUrl ? { ...item, trackedInSession: true } : item
+              ),
+            };
+          }
+          this.state.bannerMessage = '已将该 GitLab MR 关联到当前 DSH 会话';
+          this._renderBanner();
+          this._renderLinkedMrsRegion();
+        } catch (err) {
+          this.state.bannerMessage = err?.message || '关联 MR 到会话失败';
+          this._renderBanner();
+        }
         return;
       }
 

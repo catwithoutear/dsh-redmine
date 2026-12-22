@@ -45,6 +45,7 @@ export class RedmineCompanionBar {
     this.onStageTimesheetEntry = opts.onStageTimesheetEntry || null;
     this.onOpenIssueInWorkbench = opts.onOpenIssueInWorkbench || null;
     this.onNotify = opts.onNotify || (() => {});
+    this.onProjectionChange = typeof opts.onProjectionChange === 'function' ? opts.onProjectionChange : null;
 
     this.projection = null;
     this._serverClockOffsetMs = 0;
@@ -65,6 +66,13 @@ export class RedmineCompanionBar {
     this.projection = proj;
     if (proj?.timer?.serverNowMs) {
       this._serverClockOffsetMs = proj.timer.serverNowMs - Date.now();
+    }
+    if (this.onProjectionChange) {
+      try {
+        this.onProjectionChange(proj);
+      } catch {
+        // ignore listener failure
+      }
     }
     this.render();
   }
