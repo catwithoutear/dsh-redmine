@@ -2,6 +2,34 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.1.4] - 2026-12-22
+
+### New features
+- Added a custom WAI-ARIA multi-select **状态过滤器** (`role="listbox"`, `aria-multiselectable="true"`) in the workbench toolbar (replacing the standalone `包含已关闭` toggle) with 3 quick presets (**活跃未关闭** / **全部状态（含已关闭）** / **待验证 / 待合入**), per-status multi-select checkboxes with real-time counts, keyboard `ArrowDown`/`ArrowUp`/`Home`/`End`/`Escape` traversal, 0-network local filtering across active statuses, and on-demand closed-issue loading when a closed status is selected.
+- Added full 8-status semantic recognition for Scutech Redmine (`New`、`In progress`、`Resolved`、`Testable`、`Mergable`/`Mergeable`、`Closed`、`Verified`、`On hold`) via dynamic `GET issue_statuses.json` discovery (with TTL-cached fallback to the verified static catalog), mapping `Testable`（待测试）、`Verified`（已验证）、`Mergable`（待合入） alongside `Resolved` into Kanban column 3 (**待验证 / 待合入**), and supporting both English & Chinese status-name search locally and on server `Enter` queries.
+- Added optional `statusIds` and `statusColumn` query parameters (with strict `400 INVALID_PARAMS` validation) to `GET /api/redmine/issues` and exposed `statuses` in `GET /api/redmine/bootstrap`.
+- Enhanced issue cards and list rows so clicking anywhere on a card/row (outside links, inputs, or active text selection) opens the issue detail drawer immediately with a visible loading skeleton, in-flight request cancellation (`AbortController`), and in-drawer retry preserving trigger focus.
+
+### Fixed bugs
+- **在 DSH 会话中点击单据无法查看单据详情（且伴随栏绑定接口在空闲会话返回 404）**
+  - **现象**：在 DSH 中点击任意看板卡片或列表行时，右侧单据详情抽屉无法打开（无任何反馈或报错 `404 SESSION_NOT_FOUND`）；同时在长列表滚动后，详情抽屉可能被推离首屏可视区。
+  - **原因**：(1) `RedmineProjectionService.getWorkspaceRootForSession(sessionId)` 在空闲/未激活的 DSH 会话未注册于 `ctx.agents` 时直接抛出 `404 SESSION_NOT_FOUND`，且 `GET /api/redmine/sessions/:sid/binding` 在空闲会话未初始化或缓存 `workspaceRoot: null` 后无法在会话唤醒时升级；(2) 点击触发仅限卡片标题按钮且 `openIssueDetail()` 缺少加载态与错误兜底（`catch` 仅写顶部 banner）；(3) `.rm-root` 与 `.rm-dsh-host-frame` 未锁定视口高度滚动，`data-role="detail-panel"` 在 `>= 1120px` 桌面布局下未能固定于右侧可视区域。
+  - **影响版本**：`<= v0.1.3`。已令 `getWorkspaceRootForSession` 对空闲会话优雅回落 `memory_fallback` 并在会话唤醒后自动升级 `workspaceRoot`；详情打开支持全卡片/整行点击、跳过未使用子树的 `includeSubtree=false`、即时加载抽屉 + 错误重试 + `AbortController` 防竞态，并将工作台外框锁定视口高度。
+- **下拉菜单内部滚动、筛选缩容或窗口缩放（`resize`）时误关下拉框或抛未捕获 `TypeError`**
+  - **现象**：在多选状态菜单内滚动、勾选状态导致主看板高度收缩，或在下拉框展开期间缩放浏览器/桌面窗口时，菜单会异常自关或在控制台抛出 `Node.contains(window)` `TypeError`。
+  - **原因**：`OverlayStackController._handleViewportChange` 未区分 `scroll` 与 `resize`（将 `window` 传入 `liveContainer.contains(event.target)`），且未忽略来自下拉框自身或无关兄弟滚动容器（如 `.rm-main-stage`）的滚动事件。
+  - **影响版本**：`<= v0.1.3`。已将容器包含判断严格限定为非 `window`/`document` 的 `scroll` 事件，放行下拉框内部及无关兄弟容器滚动，并在窗口 `resize` 与触发器祖先容器滚动时干净关闭并恢复焦点。
+- **单据写操作后自定义关闭状态退化为「待处理」及层级进度统计不一致**
+  - **现象**：执行评论、状态流转或工时提交后，上游 `issue_statuses.json` 中非 `id=5` 的自定义关闭状态（如 `Rejected`, `is_closed: true`）在列表与层级进度中可能退化为 `isClosed: false` / `columnKey: 'todo'`。
+  - **原因**：`ScutechRedmineClient.invalidateCaches()` 在每次写操作时清空 `_cachedStatuses`，而 `listIssues()` / `_hydrateRawDetail()` 未重新预热状态目录；`HierarchyAggregator` 的 `isResolved` 与 `subtreeProgress.done` 也未同步检查 `status.isClosed`。
+  - **影响版本**：`<= v0.1.3`。已保留 `_cachedStatuses` 按 TTL 管理（并对回退目录启用 TTL 缓存避免 403 请求风暴），在 `listIssues()` / `_hydrateRawDetail()` 并行预热状态目录，并统一 `HierarchyAggregator` 的 `isClosed` 完成判定。
+
+### Other changes and upgrade steps
+- Rebuilt zero-dependency DSH client bundle (`client.js`) and added regression tests `T-28` (8-status semantics without fake IDs, dynamic `issue_statuses.json` discovery & post-write `isClosed` persistence, server status-name search, hierarchy `subtreeProgress.done`, strict 400 validation, idle-session graceful detail & wake-up workspace upgrade) and `T-29` (`OverlayStackController` internal/sibling scroll & `window.resize` safety, detail drawer loading/abort/error/retry focus preservation, `CompanionBar` trigger handling, `role="listbox"` arrow-key traversal, and multi-select status filter state machine).
+- Verified all 5 local gates (`npm run check:dsh`, `npm run probe:self-test`, `npm test` 28/28 pass, `npm pack --dry-run --ignore-scripts`, `git diff --check`) plus headless Chromium dogfooding (`1280×760` & `1180×760`, 0 console/page errors) and 2 rounds of adversarial code review (`READY_WITH_NOTES`).
+- Concrete upgrade command:
+  `dsh plugin --profile web add ./dsh-redmine-0.1.4.tgz`（Desktop profile 可在插件管理中安装 `./dsh-redmine-0.1.4.tgz` 或使用 `dsh plugin --profile desktop add ./dsh-redmine-0.1.4.tgz`）
+
 ## [0.1.3] - 2026-12-22
 
 ### New features

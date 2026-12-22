@@ -202,6 +202,14 @@ export interface BootstrapResponseDto {
   archivedVersionsCount: number;
   allVersions?: Array<{ id: number; name: string; status: 'open' | 'locked' | 'closed'; dueDate?: string }>;
   trackers: Array<{ id: 1 | 2 | 3 | 5 | 6 | 26; name: string }>;
+  statuses?: Array<{
+    id: number;
+    name: string;
+    displayLabelZh: string;
+    columnKey: 'todo' | 'doing' | 'review' | 'done';
+    isClosed: boolean;
+    isOnHold: boolean;
+  }>;
   activities: TimeActivityOptionDto[];
   containerIssues: ContainerIssuePresetDto[];
   activeDaySummary: TimesheetDaySummaryDto;

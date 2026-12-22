@@ -9,9 +9,11 @@ import {
 import {
   CONTAINER_ISSUE_PRESETS,
   DBACKUP2_TRACKERS,
+  SCUTECH_STATUS_CATALOG,
   VERIFIED_ACTIVITIES,
   formatShanghaiDate,
   parseIsoDateStrict,
+  toPublicStatusDto,
 } from './constants.js';
 import { DomainGuardrailService } from './domain/guardrail-service.js';
 import { HierarchyAggregator } from './domain/hierarchy-aggregator.js';
@@ -136,6 +138,7 @@ function buildUnconfiguredBootstrap(config, errorMsg, nowMs) {
     openVersions: [],
     archivedVersionsCount: 0,
     trackers: [...DBACKUP2_TRACKERS],
+    statuses: SCUTECH_STATUS_CATALOG.map(toPublicStatusDto),
     activities: [...VERIFIED_ACTIVITIES],
     containerIssues: [...CONTAINER_ISSUE_PRESETS],
     activeDaySummary: {

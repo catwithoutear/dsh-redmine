@@ -5,8 +5,31 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DBackup 任务工作台 - DSH Redmine</title>
   <link rel="stylesheet" href="./styles/tokens.css" />
+  <style>
+    body {
+      margin: 0;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    #dsh-redmine-companion-mount {
+      flex-shrink: 0;
+    }
+    #dsh-redmine-workbench-mount {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    #dsh-redmine-workbench-mount > .rm-root {
+      height: 100%;
+      flex: 1 1 auto;
+    }
+  </style>
 </head>
-<body style="margin: 0">
+<body>
   <div id="dsh-redmine-companion-mount"></div>
   <div id="dsh-redmine-workbench-mount"></div>
   <script type="module">

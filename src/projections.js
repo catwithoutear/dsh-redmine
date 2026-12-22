@@ -89,7 +89,15 @@ export class RedmineProjectionService {
     const sid = String(sessionId || '').trim();
     if (!sid) return null;
     const existing = this._sessions.get(sid);
-    if (existing) return existing;
+    if (existing) {
+      if (!existing.workspaceRoot && typeof this._externalResolveSession === 'function') {
+        const hostSession = this._externalResolveSession(sid);
+        if (hostSession && hostSession.workspaceRoot) {
+          return this.ensureSession(sid, { workspaceRoot: hostSession.workspaceRoot });
+        }
+      }
+      return existing;
+    }
 
     if (typeof this._externalResolveSession === 'function') {
       const hostSession = this._externalResolveSession(sid);
@@ -103,13 +111,7 @@ export class RedmineProjectionService {
   getWorkspaceRootForSession(sessionId) {
     if (!sessionId) return null;
     const rec = this.resolveSessionRecord(sessionId);
-    if (!rec) {
-      throw new DomainValidationError(`指定的会话不存在: ${sessionId}`, {
-        statusCode: 404,
-        code: 'SESSION_NOT_FOUND',
-      });
-    }
-    return rec.workspaceRoot;
+    return rec ? rec.workspaceRoot : null;
   }
 
   async registerWithHost(ctx) {

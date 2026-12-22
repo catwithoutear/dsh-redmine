@@ -12,6 +12,7 @@ import { TimesheetLedger } from './timesheet-ledger.js';
 import { TriageNoteStore } from './triage-note-store.js';
 
 const VALID_SCOPES = new Set(['sole', 'collab', 'all']);
+const VALID_STATUS_COLUMNS = new Set(['todo', 'doing', 'review', 'done']);
 
 function extractFirstWikiLink(textile) {
   const match = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/.exec(String(textile || ''));
@@ -104,10 +105,11 @@ export class DomainGuardrailService {
       });
     }
 
-    const [currentUser, versionInfo, trackers, dayRange] = await Promise.all([
+    const [currentUser, versionInfo, trackers, statuses, dayRange] = await Promise.all([
       this.client.getCurrentUser(),
       this.client.getProjectVersions(),
       this.client.getProjectTrackers(),
+      this.client.getIssueStatuses(),
       this.timesheet.getTimesheetRange(dayYmd, dayYmd),
     ]);
 
@@ -120,6 +122,7 @@ export class DomainGuardrailService {
       archivedVersionsCount: versionInfo.archivedVersionsCount,
       ...(includeClosedVersions ? { allVersions: versionInfo.allVersions } : {}),
       trackers,
+      statuses,
       activities: [...VERIFIED_ACTIVITIES],
       containerIssues: [...CONTAINER_ISSUE_PRESETS],
       activeDaySummary: dayRange.days[0],
@@ -133,6 +136,9 @@ export class DomainGuardrailService {
     if (String(rawIssue.description || '').toLowerCase().includes(queryLower)) return true;
     if (String(rawIssue.assigned_to?.name || '').toLowerCase().includes(queryLower)) return true;
     if (String(rawIssue.fixed_version?.name || '').toLowerCase().includes(queryLower)) return true;
+    const statusMeta = this.client.resolveStatusMetadata(rawIssue.status);
+    if (String(statusMeta?.name || '').toLowerCase().includes(queryLower)) return true;
+    if (String(statusMeta?.displayLabelZh || '').toLowerCase().includes(queryLower)) return true;
     if (Array.isArray(rawIssue.custom_fields)) {
       for (const cf of rawIssue.custom_fields) {
         const val = Array.isArray(cf?.value) ? cf.value.join(' ') : String(cf?.value ?? '');
@@ -152,9 +158,27 @@ export class DomainGuardrailService {
     q = '',
     includeHierarchy = false,
     includeClosed = true,
+    statusIds = [],
+    statusColumn = '',
   } = {}) {
     if (!VALID_SCOPES.has(scope)) {
       throw new DomainValidationError(`非法经办范围参数: ${scope}`, {
+        statusCode: 400,
+        code: 'INVALID_PARAMS',
+      });
+    }
+    const normalizedStatusIds = Array.isArray(statusIds) ? statusIds.map(Number) : [];
+    for (const sid of normalizedStatusIds) {
+      if (!Number.isInteger(sid) || sid <= 0) {
+        throw new DomainValidationError(`非法状态过滤 ID: ${sid}`, {
+          statusCode: 400,
+          code: 'INVALID_PARAMS',
+        });
+      }
+    }
+    const normalizedColumn = String(statusColumn || '').trim().toLowerCase();
+    if (normalizedColumn && !VALID_STATUS_COLUMNS.has(normalizedColumn)) {
+      throw new DomainValidationError(`非法状态分列参数: ${statusColumn}`, {
         statusCode: 400,
         code: 'INVALID_PARAMS',
       });
@@ -169,12 +193,23 @@ export class DomainGuardrailService {
         includeRelations: Boolean(includeHierarchy),
       }),
       this._getRecentMyHoursMap(),
+      this.client.getIssueStatuses(),
     ]);
 
     const queryLower = String(q || '').trim().toLowerCase();
-    const filteredRaw = queryLower
+    let filteredRaw = queryLower
       ? pool.rawIssues.filter((iss) => this._matchesQuery(iss, queryLower))
       : pool.rawIssues;
+
+    if (normalizedStatusIds.length > 0) {
+      const idSet = new Set(normalizedStatusIds);
+      filteredRaw = filteredRaw.filter((iss) => idSet.has(Number(iss.status?.id)));
+    }
+    if (normalizedColumn) {
+      filteredRaw = filteredRaw.filter(
+        (iss) => this.client.resolveStatusMetadata(iss.status).columnKey === normalizedColumn
+      );
+    }
 
     const hydrated = await this.hierarchy.hydrateIssuesAndForest({
       seedRawIssues: filteredRaw,
@@ -194,7 +229,7 @@ export class DomainGuardrailService {
     let doneCount = 0;
     for (const iss of hydrated.issues) {
       trackerCounts[iss.tracker.id] = (trackerCounts[iss.tracker.id] || 0) + 1;
-      if (isIssueStatusResolvedOrClosed(iss.status.id, iss.status.name)) {
+      if (iss.status.isClosed || isIssueStatusResolvedOrClosed(iss.status.id, iss.status.name)) {
         doneCount += 1;
       }
     }
@@ -217,6 +252,7 @@ export class DomainGuardrailService {
     const [currentUser, myHoursByIssue] = await Promise.all([
       this.client.getCurrentUser(),
       this._getRecentMyHoursMap(),
+      this.client.getIssueStatuses(),
     ]);
 
     const summary = this.client.mapRawIssueToSummary(rawIssue, currentUser.id, myHoursByIssue);
