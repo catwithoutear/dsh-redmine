@@ -123,6 +123,7 @@ export interface RedmineIssueDetailDto extends RedmineIssueSummaryDto {
     authorName: string;
     rawTextile: string;
     renderedHtml: string;
+    attachments?: RedmineAttachmentDto[];
   };
   triageNote: TriageNoteDto;
 }

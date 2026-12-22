@@ -276,9 +276,6 @@ export class DomainGuardrailService {
       summary.relations = normalizeIssueRelations(summary.id, rawIssue.relations, summaryById);
     }
 
-    const rawDescriptionTextile = String(rawIssue.description || '');
-    const descRendered = await this.codec.renderTextileToSafeHtml(rawDescriptionTextile);
-
     const attachments = Array.isArray(rawIssue.attachments)
       ? rawIssue.attachments.map((att) => ({
           id: Number(att.id),
@@ -291,12 +288,15 @@ export class DomainGuardrailService {
         }))
       : [];
 
+    const rawDescriptionTextile = String(rawIssue.description || '');
+    const descRendered = await this.codec.renderTextileToSafeHtml(rawDescriptionTextile, { attachments });
+
     const rawJournals = Array.isArray(rawIssue.journals) ? rawIssue.journals : [];
     const journals = await Promise.all(
       rawJournals.map(async (j) => {
         const rawNotes = String(j.notes || '');
         const rendered = rawNotes.trim()
-          ? await this.codec.renderTextileToSafeHtml(rawNotes)
+          ? await this.codec.renderTextileToSafeHtml(rawNotes, { attachments })
           : { renderedHtml: '' };
         const propertyChanges = Array.isArray(j.details)
           ? j.details.map((d) => ({
@@ -334,7 +334,9 @@ export class DomainGuardrailService {
       try {
         const wp = await this.client.getWikiPage(targetWikiTitle);
         if (wp) {
-          const wikiRender = await this.codec.renderTextileToSafeHtml(wp.rawTextile);
+          const wikiRender = await this.codec.renderTextileToSafeHtml(wp.rawTextile, {
+            attachments: wp.attachments || [],
+          });
           linkedWiki = {
             ...wp,
             renderedHtml: wikiRender.renderedHtml,

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { sanitizeAttachmentFilename } from './scutech-redmine-client.js';
 
 const ALLOWED_KROKI_TYPES = new Set(['mermaid', 'plantuml', 'graphviz', 'dot', 'ditaa']);
 // Null-prototype dictionary prevents prototype-chain lookups (`toString`, `constructor`, `__proto__`)
@@ -25,6 +26,48 @@ const SAFE_COLOR_NAMES = new Set([
   'navy',
   'brown',
 ]);
+
+const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
+const SAFE_INLINE_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/gif',
+  'image/webp',
+  'image/bmp',
+  'image/avif',
+]);
+const SAFE_INLINE_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif)$/i;
+const ANY_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg|svgz)$/i;
+const SVG_EXT_RE = /\.svgz?$/i;
+
+const MAX_COLLAPSE_DEPTH = 4;
+const MAX_LIST_DEPTH = 6;
+
+// Matches post-Phase-2 escaped URL body: preserves `&amp;` query params while terminating before
+// `\u0000` opaque sentinels, whitespace, `<`, raw `&` (e.g. `&quot;`, `&#39;`, `&lt;`, `&gt;`), quotes, and CJK punctuation.
+const ESCAPED_URL_BODY_SRC = '(?:[^\\s\\u0000<&"\'，。；：！？（）【】《》、\\u3000]|&amp;)+';
+const FULL_SAFE_URL_RE = new RegExp(`^https?:\\/\\/${ESCAPED_URL_BODY_SRC}$`);
+const TEXTILE_EXT_LINK_RE = new RegExp(`&quot;((?:(?!&quot;)[^\\n])+)&quot;:(https?:\\/\\/${ESCAPED_URL_BODY_SRC})`, 'g');
+const BARE_URL_RE = new RegExp(`(?<![\\w/])(https?:\\/\\/${ESCAPED_URL_BODY_SRC})`, 'g');
+
+const COLLAPSE_OPEN_RE = /^[ \t]*\{\{collapse(?:\(([^}\n]{0,120})\))?[ \t]*$/;
+const COLLAPSE_CLOSE_RE = /^[ \t]*\}\}[ \t]*$/;
+const MULTILINE_MACRO_OPEN_RE = /^[ \t]*\{\{[A-Za-z_]\w*(?:\(|(?=\s|$))/;
+const HEADING_BLOCK_RE = /^h([1-6])(?:\([^)\n]{0,60}\)|\{[^}\n]{0,120}\}|\[[^\]\n]{0,30}\]|&lt;|&gt;|=|-)*\.\s+(.+)$/;
+const HR_BLOCK_RE = /^-{3,4}$/;
+const BQ_BLOCK_RE = /^bq(?:\([^)\n]{0,60}\)|\{[^}\n]{0,120}\}|&lt;|&gt;|=)*\.\s+(.+)$/;
+const MAIL_QUOTE_RE = /^&gt;(?: (.*)|$)/;
+const LIST_BLOCK_RE = /^([*#]+)\s+(.+)$/;
+const P_PREFIX_RE = /^p(?:&lt;|&gt;|=)?\.\s+/;
+
+const INLINE_BOLD_RE = /(?<![A-Za-z0-9_*])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?![A-Za-z0-9_*])/g;
+const INLINE_EM_RE =
+  /(?<=^|[\s([{"'（【「《，。；：、>;])(?<!_)_([^\s_](?:[^_\n]*?[^\s_])?)_(?!_)(?=$|[\s.,;:!?)\]}"'）】」》，。；：、<&])/g;
+const INLINE_DEL_RE =
+  /(?<=^|[\s([{"'（【「《，。；：、>;])(?<!-)-([^\s-](?:[^-\n]*?[^\s-])?)-(?!-)(?=$|[\s.,;:!?)\]}"'）】」》，。；：、<&])/g;
+const INLINE_INS_RE =
+  /(?<=^|[\s([{"'（【「《，。；：、>;])(?<!\+)\+([^\s+](?:[^+\n]*?[^\s+])?)\+(?!\+)(?=$|[\s.,;:!?)\]}"'）】」》，。；：、<&])/g;
 
 export function escapeHtml(str) {
   return String(str ?? '')
@@ -76,7 +119,7 @@ export class OpaqueRegions {
 
   hide(text) {
     const idx = this.entries.length;
-    const token = `\u0000OPAQUE_${this.nonce}_${idx}\u0000`;
+    const token = `\u0000OPAQUE${this.nonce}X${idx}\u0000`;
     this.entries.push({ token, text: String(text) });
     return token;
   }
@@ -112,6 +155,311 @@ function splitMarkdownTableRow(line) {
     .replace(/\|$/, '')
     .split('|')
     .map((c) => c.trim());
+}
+
+function isNewerAttachment(candidate, existing) {
+  const cTime = String(candidate.createdOnUtc || '');
+  const eTime = String(existing.createdOnUtc || '');
+  if (cTime && eTime && cTime !== eTime) {
+    return cTime > eTime;
+  }
+  return Number(candidate.id) >= Number(existing.id);
+}
+
+function buildAttachmentLookup(attachments) {
+  const exactMap = new Map();
+  const lowerMap = new Map();
+  if (!Array.isArray(attachments)) {
+    return { exactMap, lowerMap };
+  }
+  for (const att of attachments) {
+    const id = Number(att?.id);
+    const filename = typeof att?.filename === 'string' ? att.filename.trim() : '';
+    if (!Number.isInteger(id) || id <= 0 || !filename) continue;
+    const normalized = {
+      id,
+      filename,
+      contentType: String(att.contentType || att.content_type || ''),
+      createdOnUtc: String(att.createdOnUtc || att.created_on || ''),
+    };
+    const prevExact = exactMap.get(filename);
+    if (!prevExact || isNewerAttachment(normalized, prevExact)) {
+      exactMap.set(filename, normalized);
+    }
+    const lowerKey = filename.toLowerCase();
+    const prevLower = lowerMap.get(lowerKey);
+    if (!prevLower || isNewerAttachment(normalized, prevLower)) {
+      lowerMap.set(lowerKey, normalized);
+    }
+  }
+  return { exactMap, lowerMap };
+}
+
+function findAttachment(lookup, escapedTarget) {
+  if (!lookup || lookup.exactMap.size === 0) return null;
+  const unescaped = unescapeHtmlEntities(escapedTarget);
+  const direct = lookup.exactMap.get(unescaped) || lookup.lowerMap.get(unescaped.toLowerCase());
+  if (direct) return direct;
+  if (unescaped.includes('%')) {
+    try {
+      const decoded = decodeURIComponent(unescaped);
+      return lookup.exactMap.get(decoded) || lookup.lowerMap.get(decoded.toLowerCase()) || null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function isSafeInlineRasterAttachment(att) {
+  const filename = String(att?.filename || '').trim();
+  const mime = String(att?.contentType || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  if (SVG_EXT_RE.test(filename) || mime === 'image/svg+xml') {
+    return false;
+  }
+  if (SAFE_INLINE_IMAGE_MIMES.has(mime)) {
+    return true;
+  }
+  return (!mime || mime === 'application/octet-stream') && SAFE_INLINE_IMAGE_EXT_RE.test(filename);
+}
+
+function parseTextileImageToken(rawInner, attachmentLookup) {
+  if (!rawInner || rawInner.includes('\u0000') || rawInner.includes('\n') || rawInner.includes('!')) {
+    return null;
+  }
+  let body = rawInner;
+  // 1. Optional alignment modifier (escaped `<`/`>`/`=`)
+  body = body.replace(/^(?:&lt;|&gt;|=)/, '');
+  // 2. Optional Textile style/class modifier + Redmine clipboard plugin optional `.` and spaces
+  body = body.replace(/^(?:\{[^}\n]{1,120}\}|\([^)\n]{1,60}\))\.?[ \t]*/, '');
+  if (!body) return null;
+
+  // 3. Optional trailing `(alt text)` (already post-Phase-2 escaped; never double-escape)
+  let escapedTarget = body;
+  let capturedEscapedAlt = '';
+  const altMatch = /^([^\s][\s\S]*?)\(([^)\n]{1,200})\)$/.exec(body);
+  if (altMatch && !/\s$/.test(altMatch[1])) {
+    escapedTarget = altMatch[1];
+    capturedEscapedAlt = altMatch[2];
+  }
+
+  if (!escapedTarget || /^\s|\s$/.test(escapedTarget)) {
+    return null;
+  }
+
+  const matchedAtt = findAttachment(attachmentLookup, escapedTarget);
+  if (matchedAtt) {
+    const id = matchedAtt.id;
+    const safeName = escapeHtml(sanitizeAttachmentFilename(matchedAtt.filename));
+    const safeAlt = capturedEscapedAlt || safeName;
+    if (isSafeInlineRasterAttachment(matchedAtt)) {
+      return {
+        kind: 'raster',
+        innerHtml: `<a class="redmine-inline-img-link" href="/api/redmine/attachments/${id}" download="${safeName}" title="下载原图：${safeName}"><img class="redmine-inline-img" src="/api/redmine/attachments/${id}" alt="${safeAlt}" loading="lazy" /></a>`,
+      };
+    }
+    return {
+      kind: 'inline',
+      html: `<a class="redmine-attachment-ref" href="/api/redmine/attachments/${id}" download="${safeName}">${safeAlt}</a>`,
+    };
+  }
+
+  if (FULL_SAFE_URL_RE.test(escapedTarget) && /^https?:\/\/[^/?#]/i.test(escapedTarget)) {
+    return {
+      kind: 'inline',
+      html: `<a href="${escapedTarget}" class="redmine-ext-link" target="_blank" rel="noopener noreferrer">${capturedEscapedAlt || escapedTarget}</a>`,
+    };
+  }
+
+  const unescapedTarget = unescapeHtmlEntities(escapedTarget);
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(unescapedTarget) && ANY_IMAGE_EXT_RE.test(unescapedTarget)) {
+    return {
+      kind: 'inline',
+      html: `<span class="redmine-missing-img">图片附件未找到：${escapedTarget}</span>`,
+    };
+  }
+
+  return null;
+}
+
+function tryParseStandaloneRasterImageLine(trimmed, attachmentLookup) {
+  if (
+    trimmed.length < 3 ||
+    !trimmed.startsWith('!') ||
+    !trimmed.endsWith('!') ||
+    trimmed.indexOf('!', 1) !== trimmed.length - 1
+  ) {
+    return null;
+  }
+  const parsed = parseTextileImageToken(trimmed.slice(1, -1), attachmentLookup);
+  if (parsed && parsed.kind === 'raster') {
+    return `<figure class="redmine-inline-figure">${parsed.innerHtml}</figure>`;
+  }
+  return null;
+}
+
+function replaceTextileImages(escapedLine, attachmentLookup, htmlHolders) {
+  if (!escapedLine.includes('!')) return escapedLine;
+  let out = '';
+  let i = 0;
+  const len = escapedLine.length;
+  while (i < len) {
+    const openIdx = escapedLine.indexOf('!', i);
+    if (openIdx === -1) {
+      out += escapedLine.slice(i);
+      break;
+    }
+    if (openIdx > i) {
+      out += escapedLine.slice(i, openIdx);
+    }
+    if (openIdx > 0 && /[A-Za-z0-9_]/.test(escapedLine[openIdx - 1])) {
+      out += '!';
+      i = openIdx + 1;
+      continue;
+    }
+    const closeIdx = escapedLine.indexOf('!', openIdx + 1);
+    if (closeIdx === -1) {
+      out += escapedLine.slice(openIdx);
+      break;
+    }
+    if (closeIdx + 1 < len && /[A-Za-z0-9_]/.test(escapedLine[closeIdx + 1])) {
+      out += escapedLine.slice(openIdx, closeIdx);
+      i = closeIdx;
+      continue;
+    }
+    const parsed = parseTextileImageToken(escapedLine.slice(openIdx + 1, closeIdx), attachmentLookup);
+    if (!parsed) {
+      // Resume at `closeIdx` so a preceding `!` never swallows the opening `!` of a subsequent `!img.png!`
+      out += escapedLine.slice(openIdx, closeIdx);
+      i = closeIdx;
+      continue;
+    }
+    if (parsed.kind === 'raster') {
+      out += htmlHolders.hide(`<span class="redmine-inline-img-wrap">${parsed.innerHtml}</span>`);
+    } else {
+      out += htmlHolders.hide(parsed.html);
+    }
+    i = closeIdx + 1;
+  }
+  return out;
+}
+
+function trimTrailingUrlPunctuation(escapedUrl) {
+  let end = escapedUrl.length;
+  while (end > 0) {
+    const ch = escapedUrl[end - 1];
+    if (ch === ';' && escapedUrl.slice(0, end).endsWith('&amp;')) {
+      break;
+    }
+    if (/[.,;:!?\]]/.test(ch)) {
+      end -= 1;
+      continue;
+    }
+    if (ch === ')') {
+      const slice = escapedUrl.slice(0, end);
+      let opens = 0;
+      let closes = 0;
+      for (let k = 0; k < slice.length; k += 1) {
+        if (slice[k] === '(') opens += 1;
+        else if (slice[k] === ')') closes += 1;
+      }
+      if (closes > opens) {
+        end -= 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return {
+    url: escapedUrl.slice(0, end),
+    suffix: escapedUrl.slice(end),
+  };
+}
+
+function splitTableRowCells(rowInner) {
+  const cells = [];
+  let start = 0;
+  let inWiki = false;
+  let inCode = false;
+  let closeCodeAt = -1;
+  const len = rowInner.length;
+
+  for (let i = 0; i < len; i += 1) {
+    if (inWiki) {
+      if (rowInner[i] === ']' && rowInner[i + 1] === ']') {
+        inWiki = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inCode) {
+      if (i === closeCodeAt) {
+        inCode = false;
+        closeCodeAt = -1;
+      }
+      continue;
+    }
+
+    if (rowInner[i] === '[' && rowInner[i + 1] === '[' && rowInner.indexOf(']]', i + 2) !== -1) {
+      inWiki = true;
+      i += 1;
+      continue;
+    }
+
+    if (rowInner[i] === '@' && (i === 0 || !/[\w\\]/.test(rowInner[i - 1]))) {
+      const nextAt = rowInner.indexOf('@', i + 1);
+      if (nextAt > i + 1 && (nextAt + 1 >= len || !/\w/.test(rowInner[nextAt + 1]))) {
+        inCode = true;
+        closeCodeAt = nextAt;
+        continue;
+      }
+    }
+
+    if (rowInner[i] === '|') {
+      cells.push(rowInner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  cells.push(rowInner.slice(start));
+  return cells;
+}
+
+function findClosingCollapseIndex(lines, startIdx) {
+  if (!COLLAPSE_OPEN_RE.test(lines[startIdx])) return -1;
+  let nest = 1;
+  for (let end = startIdx + 1; end < lines.length; end += 1) {
+    const cur = lines[end];
+    if (COLLAPSE_CLOSE_RE.test(cur)) {
+      nest -= 1;
+      if (nest === 0) return end;
+    } else if (MULTILINE_MACRO_OPEN_RE.test(cur) && !cur.includes('}}')) {
+      nest += 1;
+    }
+  }
+  return -1;
+}
+
+function isTableLine(trimmed) {
+  return trimmed.length >= 2 && trimmed.startsWith('|') && trimmed.endsWith('|');
+}
+
+function isBlockBoundaryLine(lines, idx, attachmentLookup, blockOpaqueTokens, depth) {
+  const line = lines[idx];
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  if (blockOpaqueTokens.has(trimmed)) return true;
+  if (depth < MAX_COLLAPSE_DEPTH && findClosingCollapseIndex(lines, idx) !== -1) return true;
+  if (HEADING_BLOCK_RE.test(trimmed)) return true;
+  if (HR_BLOCK_RE.test(trimmed)) return true;
+  if (BQ_BLOCK_RE.test(trimmed)) return true;
+  if (MAIL_QUOTE_RE.test(trimmed)) return true;
+  if (isTableLine(trimmed)) return true;
+  if (LIST_BLOCK_RE.test(trimmed)) return true;
+  if (tryParseStandaloneRasterImageLine(trimmed, attachmentLookup) !== null) return true;
+  return false;
 }
 
 /**
@@ -380,12 +728,22 @@ export class TextileMacroCodec {
 
   /**
    * Renders Scutech Redmine Textile into sanitized, XSS-safe HTML:
-   * - Freeze `<pre><code>` and `<pre>` FIRST so literal `{{kroki(...)}}` code examples never trigger outbound Kroki requests!
-   * - Render active `{{kroki(type/svg)}}` blocks exclusively via `<img src="data:image/svg+xml;base64,...">`.
+   * - Phase 1: Freeze `<pre><code>`, `<pre>`, `{{kroki(...)}}`, then single-line `<code>` blocks FIRST
+   *   (tracking Phase-1 block tokens separately from inline tokens).
+   * - Phase 2: Escape ALL remaining raw HTML characters (`<`, `>`, `&`, `"`, `'`) to guarantee zero XSS.
+   * - Phase 3: Parse block constructs (`{{collapse}}`, headings, rules, blockquotes, tables, nested lists,
+   *   standalone raster images, and soft-break paragraphs) BEFORE inline formatting.
+   * - Phase 4: Format inline constructs (`@term@`, `%{color}%`, Textile images, `[[Wiki]]`, links, `#issue`,
+   *   CJK-safe emphasis) while rejecting `\u0000` opaque sentinels in all attribute captures.
+   *
+   * @param {string} rawTextile
+   * @param {{ attachments?: Array<{ id: number, filename: string, contentType?: string, createdOnUtc?: string }> }} [options]
    */
-  async renderTextileToSafeHtml(rawTextile) {
-    const clean = OpaqueRegions.sanitizeInput(rawTextile).replace(/\r\n/g, '\n');
+  async renderTextileToSafeHtml(rawTextile, options = {}) {
+    const clean = OpaqueRegions.sanitizeInput(rawTextile).replace(/\r\n?/g, '\n');
     const htmlHolders = new OpaqueRegions();
+    const blockOpaqueTokens = new Set();
+    const attachmentLookup = buildAttachmentLookup(options.attachments);
     /** @type {import('../types.js').KrokiFallbackBlockDto[]} */
     const krokiFallbackBlocks = [];
     let krokiIndex = 0;
@@ -396,14 +754,23 @@ export class TextileMacroCodec {
       (_m, lang, inner) => {
         const normalizedInner = unescapeHtmlEntities(inner);
         const clsAttr = lang ? ` class="lang-${escapeHtml(lang)}"` : '';
-        return htmlHolders.hide(`<pre class="redmine-code-block"><code${clsAttr}>${escapeHtml(normalizedInner.trim())}</code></pre>`);
+        const tok = htmlHolders.hide(
+          `<pre class="redmine-code-block"><code${clsAttr}>${escapeHtml(normalizedInner.trim())}</code></pre>`
+        );
+        blockOpaqueTokens.add(tok);
+        return tok;
       }
     );
-    stage = stage.replace(/<pre>([\s\S]*?)<\/pre>/gi, (_m, inner) =>
-      htmlHolders.hide(`<pre class="redmine-code-block"><code>${escapeHtml(unescapeHtmlEntities(inner).trim())}</code></pre>`)
-    );
+    stage = stage.replace(/<pre>([\s\S]*?)<\/pre>/gi, (_m, inner) => {
+      const tok = htmlHolders.hide(
+        `<pre class="redmine-code-block"><code>${escapeHtml(unescapeHtmlEntities(inner).trim())}</code></pre>`
+      );
+      blockOpaqueTokens.add(tok);
+      return tok;
+    });
 
     // 2. Extract multi-line `{{kroki(type)` or `{{kroki(type/svg)` macros outside `<pre>` blocks
+    //    BEFORE single-line `<code>` freezing so diagram HTML labels (`<code>foo</code>`) stay intact!
     const krokiBlocks = [];
     stage = stage.replace(
       /\{\{kroki\(\s*([A-Za-z0-9_-]+)(?:\/[A-Za-z0-9_-]+)?\s*\)[ \t]*\n([\s\S]*?)\n[ \t]*\}\}/g,
@@ -423,24 +790,22 @@ export class TextileMacroCodec {
       krokiBlocks.map(async (blk) => {
         const dataUri = await this._fetchKrokiDataUri(blk.diagramType, blk.source);
         if (dataUri) {
-          return {
-            placeholder: blk.placeholder,
-            html: htmlHolders.hide(
-              `<figure class="redmine-kroki-figure"><img class="redmine-kroki-img" src="${dataUri}" alt="${escapeHtml(blk.diagramType)} 图表" loading="lazy" /></figure>`
-            ),
-          };
+          const tok = htmlHolders.hide(
+            `<figure class="redmine-kroki-figure"><img class="redmine-kroki-img" src="${dataUri}" alt="${escapeHtml(blk.diagramType)} 图表" loading="lazy" /></figure>`
+          );
+          blockOpaqueTokens.add(tok);
+          return { placeholder: blk.placeholder, html: tok };
         }
         krokiFallbackBlocks.push({
           index: blk.idx,
           diagramType: blk.diagramType,
           source: blk.source,
         });
-        return {
-          placeholder: blk.placeholder,
-          html: htmlHolders.hide(
-            `<div class="redmine-kroki-fallback" data-diagram-type="${escapeHtml(blk.diagramType)}"><div class="redmine-kroki-fallback-bar">流程图源码（${escapeHtml(blk.diagramType)}）</div><pre><code>${escapeHtml(blk.source)}</code></pre></div>`
-          ),
-        };
+        const tok = htmlHolders.hide(
+          `<div class="redmine-kroki-fallback" data-diagram-type="${escapeHtml(blk.diagramType)}"><div class="redmine-kroki-fallback-bar">流程图源码（${escapeHtml(blk.diagramType)}）</div><pre><code>${escapeHtml(blk.source)}</code></pre></div>`
+        );
+        blockOpaqueTokens.add(tok);
+        return { placeholder: blk.placeholder, html: tok };
       })
     );
 
@@ -448,143 +813,297 @@ export class TextileMacroCodec {
       stage = stage.replace(item.placeholder, () => item.html);
     }
 
+    // 2b. Freeze attribute-free single-line inline `<code>...</code>` AFTER Kroki extraction (NOT in `blockOpaqueTokens`)
+    stage = stage.replace(/<code>([^\n]*?)<\/code>/gi, (_m, inner) => {
+      const normalizedInner = unescapeHtmlEntities(inner);
+      return htmlHolders.hide(`<code class="redmine-term">${escapeHtml(normalizedInner)}</code>`);
+    });
+
     // 3. Escape ALL remaining raw HTML characters (`<`, `>`, `&`, `"`, `'`) to guarantee zero XSS
     stage = escapeHtml(stage);
 
-    // 4. Inline formatting on escaped text
-    stage = stage.replace(/(?<![\w\\])@([^@\n]+)@(?!\w)/g, (_m, term) =>
-      htmlHolders.hide(`<code class="redmine-term">${term}</code>`)
-    );
+    // 4. Inline formatter (operates on post-Phase-2 escaped text; never double-escapes post-Phase-2 captures)
+    const formatInline = (escapedLine) => {
+      if (!escapedLine) return '';
+      let s = escapedLine;
 
-    stage = stage.replace(/%\{color:([#A-Za-z0-9]+)\}([^%\n]+)%/g, (_m, rawColor, label) => {
-      const lower = rawColor.toLowerCase();
-      const isSafeNamed = SAFE_COLOR_NAMES.has(lower);
-      const isSafeHex = /^#[0-9a-f]{3,6}$/i.test(rawColor);
-      if (!isSafeNamed && !isSafeHex) {
-        return label;
-      }
-      return htmlHolders.hide(
-        `<span class="redmine-semantic-tag" data-color="${escapeHtml(lower)}">${label}</span>`
+      // 4.1 `@term@`
+      s = s.replace(/(?<![\w\\])@([^@\n]+)@(?!\w)/g, (_m, term) =>
+        htmlHolders.hide(`<code class="redmine-term">${term}</code>`)
       );
-    });
 
-    // Unescape entities before `encodeURIComponent` so `[[Foo&Bar]]` encodes `&` once (`Foo%26Bar`), not `%26amp%3B`
-    stage = stage.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_m, escapedTarget, escapedLabel) => {
-      const rawTarget = unescapeHtmlEntities(escapedTarget);
-      const display = escapedLabel || escapedTarget;
-      const encodedHref = escapeHtml(encodeURIComponent(rawTarget));
-      return htmlHolders.hide(
-        `<a href="#wiki:${encodedHref}" class="redmine-wiki-link" data-wiki-page="${escapedTarget}">${display}</a>`
+      // 4.2 `%{color:xxx}label%`
+      s = s.replace(/%\{color:([#A-Za-z0-9]+)\}([^%\n]+)%/g, (_m, rawColor, label) => {
+        const lower = rawColor.toLowerCase();
+        const isSafeNamed = SAFE_COLOR_NAMES.has(lower);
+        const isSafeHex = SAFE_HEX_COLOR_RE.test(rawColor);
+        if (!isSafeNamed && !isSafeHex) {
+          return label;
+        }
+        return htmlHolders.hide(
+          `<span class="redmine-semantic-tag" data-color="${escapeHtml(lower)}">${label}</span>`
+        );
+      });
+
+      // 4.3 Textile inline images via O(N) cursor scanner
+      s = replaceTextileImages(s, attachmentLookup, htmlHolders);
+
+      // 4.4 `[[target|label]]` (target excludes `\u0000` and `\n`; unescape once before encodeURIComponent)
+      s = s.replace(/\[\[([^\]|\u0000\n]+)(?:\|([^\]\n]+))?\]\]/g, (_m, escapedTarget, escapedLabel) => {
+        const rawTarget = unescapeHtmlEntities(escapedTarget);
+        const display = escapedLabel || escapedTarget;
+        const encodedHref = escapeHtml(encodeURIComponent(rawTarget));
+        return htmlHolders.hide(
+          `<a href="#wiki:${encodedHref}" class="redmine-wiki-link" data-wiki-page="${escapedTarget}">${display}</a>`
+        );
+      });
+
+      // 4.5 Textile external links `"label":https://...`
+      s = s.replace(TEXTILE_EXT_LINK_RE, (match, label, rawUrl) => {
+        const { url, suffix } = trimTrailingUrlPunctuation(rawUrl);
+        if (!/^https?:\/\/[^/?#]/i.test(url)) return match;
+        return (
+          htmlHolders.hide(
+            `<a href="${url}" class="redmine-ext-link" target="_blank" rel="noopener noreferrer">${label}</a>`
+          ) + suffix
+        );
+      });
+
+      // 4.6 Bare URLs `https?://...`
+      s = s.replace(BARE_URL_RE, (match, rawUrl) => {
+        const { url, suffix } = trimTrailingUrlPunctuation(rawUrl);
+        if (!/^https?:\/\/[^/?#]/i.test(url)) return match;
+        return (
+          htmlHolders.hide(
+            `<a href="${url}" class="redmine-ext-link" target="_blank" rel="noopener noreferrer">${url}</a>`
+          ) + suffix
+        );
+      });
+
+      // 4.7 Issue references `#12345`
+      s = s.replace(/(?<![!&\w])#(\d{2,7})\b/g, (_m, idStr) =>
+        htmlHolders.hide(
+          `<a href="#issue:${idStr}" class="redmine-issue-ref" data-issue-id="${idStr}">#${idStr}</a>`
+        )
       );
-    });
 
-    // Stop external link URL match before any HTML entity (`&quot;`, `&#39;`, `&lt;`, `&gt;`) or whitespace
-    stage = stage.replace(/&quot;([^&]+)&quot;:(https?:\/\/[^\s<&"']+)/g, (_m, label, url) =>
-      htmlHolders.hide(
-        `<a href="${escapeHtml(url)}" class="redmine-ext-link" target="_blank" rel="noopener noreferrer">${label}</a>`
-      )
-    );
+      // 4.8 CJK-safe emphasis with self-delimiter guards
+      s = s.replace(INLINE_BOLD_RE, '<strong>$1</strong>');
+      s = s.replace(INLINE_EM_RE, '<em>$1</em>');
+      s = s.replace(INLINE_DEL_RE, '<del>$1</del>');
+      s = s.replace(INLINE_INS_RE, '<ins>$1</ins>');
 
-    stage = stage.replace(/(?<![!&\w])#(\d{2,7})\b/g, (_m, idStr) =>
-      htmlHolders.hide(
-        `<a href="#issue:${idStr}" class="redmine-issue-ref" data-issue-id="${idStr}">#${idStr}</a>`
-      )
-    );
+      return s;
+    };
 
-    stage = stage.replace(/(?<![\w*])\*([^*\n]+)\*(?![\w*])/g, '<strong>$1</strong>');
+    // 5. Recursive block-level parser (runs BEFORE `formatInline`)
+    const renderBlocks = (lines, depth = 0) => {
+      const outBlocks = [];
+      let idx = 0;
 
-    // 5. Block-level Textile constructs
-    const lines = stage.split('\n');
-    const outBlocks = [];
-    let idx = 0;
+      while (idx < lines.length) {
+        const line = lines[idx];
+        const trimmed = line.trim();
+        if (!trimmed) {
+          idx += 1;
+          continue;
+        }
 
-    while (idx < lines.length) {
-      const line = lines[idx];
-      const trimmed = line.trim();
-      if (!trimmed) {
-        idx += 1;
-        continue;
-      }
-
-      if (/^\u0000OPAQUE_[0-9a-f]{32}_\d+\u0000$/.test(trimmed)) {
-        outBlocks.push(trimmed);
-        idx += 1;
-        continue;
-      }
-
-      const hMatch = /^h([1-4])\.\s+(.+)$/.exec(trimmed);
-      if (hMatch) {
-        const lvl = hMatch[1];
-        outBlocks.push(`<h${lvl} class="redmine-h${lvl}">${hMatch[2]}</h${lvl}>`);
-        idx += 1;
-        continue;
-      }
-
-      if (/^-{3,4}$/.test(trimmed)) {
-        outBlocks.push('<hr class="redmine-hr" />');
-        idx += 1;
-        continue;
-      }
-
-      const bqMatch = /^bq\.\s+(.+)$/.exec(trimmed);
-      if (bqMatch) {
-        outBlocks.push(`<blockquote class="redmine-bq">${bqMatch[1]}</blockquote>`);
-        idx += 1;
-        continue;
-      }
-
-      if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
-        const tableRows = [];
-        while (idx < lines.length && lines[idx].trim().startsWith('|') && lines[idx].trim().endsWith('|')) {
-          const rowRaw = lines[idx].trim().slice(1, -1).split('|');
-          const isHeaderRow = rowRaw.every((c) => c.trim().startsWith('_.'));
-          if (isHeaderRow) {
-            const ths = rowRaw.map((c) => `<th>${c.trim().replace(/^_\.\s*/, '')}</th>`).join('');
-            tableRows.push(`<thead><tr>${ths}</tr></thead>`);
-          } else {
-            const tds = rowRaw.map((c) => `<td>${c.trim()}</td>`).join('');
-            tableRows.push(`<tr>${tds}</tr>`);
+        // Step 1: Closed `{{collapse(...) ... }}`
+        if (depth < MAX_COLLAPSE_DEPTH) {
+          const closeIdx = findClosingCollapseIndex(lines, idx);
+          if (closeIdx !== -1) {
+            const openMatch = COLLAPSE_OPEN_RE.exec(lines[idx]);
+            const summaryTitle = openMatch?.[1]?.trim() || '展开详情';
+            const bodyHtml = renderBlocks(lines.slice(idx + 1, closeIdx), depth + 1);
+            outBlocks.push(
+              `<details class="redmine-collapse"><summary class="redmine-collapse-summary">${summaryTitle}</summary><div class="redmine-collapse-body">${bodyHtml}</div></details>`
+            );
+            idx = closeIdx + 1;
+            continue;
           }
+        }
+
+        // Step 2: Standalone Phase-1 block opaque placeholder (`<pre>`, `{{kroki}}`)
+        if (blockOpaqueTokens.has(trimmed)) {
+          outBlocks.push(trimmed);
+          idx += 1;
+          continue;
+        }
+
+        // Step 3: Headings `h1.`–`h6.`
+        const hMatch = HEADING_BLOCK_RE.exec(trimmed);
+        if (hMatch) {
+          const lvl = hMatch[1];
+          outBlocks.push(`<h${lvl} class="redmine-h${lvl}">${formatInline(hMatch[2])}</h${lvl}>`);
+          idx += 1;
+          continue;
+        }
+
+        // Step 4: Horizontal rule
+        if (HR_BLOCK_RE.test(trimmed)) {
+          outBlocks.push('<hr class="redmine-hr" />');
+          idx += 1;
+          continue;
+        }
+
+        // Step 5a: Textile `bq.` blockquote (absorbs continuation lines until block boundary)
+        const bqMatch = BQ_BLOCK_RE.exec(trimmed);
+        if (bqMatch) {
+          const bqLines = [formatInline(bqMatch[1])];
+          idx += 1;
+          while (idx < lines.length && !isBlockBoundaryLine(lines, idx, attachmentLookup, blockOpaqueTokens, depth)) {
+            bqLines.push(formatInline(lines[idx].trim()));
+            idx += 1;
+          }
+          outBlocks.push(`<blockquote class="redmine-bq">${bqLines.join('<br />')}</blockquote>`);
+          continue;
+        }
+
+        // Step 5b: Mail-style `> ` blockquote
+        if (MAIL_QUOTE_RE.test(trimmed)) {
+          const quoteLines = [];
+          while (idx < lines.length) {
+            const qm = MAIL_QUOTE_RE.exec(lines[idx].trim());
+            if (!qm) break;
+            quoteLines.push(formatInline(qm[1] ?? ''));
+            idx += 1;
+          }
+          outBlocks.push(`<blockquote class="redmine-bq">${quoteLines.join('<br />')}</blockquote>`);
+          continue;
+        }
+
+        // Step 6: Tables with pipe-aware `splitTableRowCells`
+        if (isTableLine(trimmed)) {
+          const headRows = [];
+          const bodyRows = [];
+          let inHead = true;
+          while (idx < lines.length && isTableLine(lines[idx].trim())) {
+            const rawCells = splitTableRowCells(lines[idx].trim().slice(1, -1));
+            const isHeaderRow = rawCells.length > 0 && rawCells.every((c) => /^_\.(?:\s|$)/.test(c.trim()));
+            if (isHeaderRow && inHead && bodyRows.length === 0) {
+              const ths = rawCells
+                .map((c) => `<th>${formatInline(c.trim().replace(/^_\.\s*/, ''))}</th>`)
+                .join('');
+              headRows.push(`<tr>${ths}</tr>`);
+            } else {
+              inHead = false;
+              const tds = rawCells
+                .map((c) => {
+                  const ct = c.trim();
+                  if (/^_\.(?:\s|$)/.test(ct)) {
+                    return `<th>${formatInline(ct.replace(/^_\.\s*/, ''))}</th>`;
+                  }
+                  const alignMatch = /^(&lt;|&gt;|=)\.(?:\s+|$)([\s\S]*)$/.exec(ct);
+                  if (alignMatch) {
+                    const cls =
+                      alignMatch[1] === '&lt;'
+                        ? ' class="redmine-align-left"'
+                        : alignMatch[1] === '&gt;'
+                          ? ' class="redmine-align-right"'
+                          : ' class="redmine-align-center"';
+                    return `<td${cls}>${formatInline(alignMatch[2])}</td>`;
+                  }
+                  return `<td>${formatInline(ct)}</td>`;
+                })
+                .join('');
+              bodyRows.push(`<tr>${tds}</tr>`);
+            }
+            idx += 1;
+          }
+          const headHtml = headRows.length > 0 ? `<thead>${headRows.join('')}</thead>` : '';
+          const bodyHtml = bodyRows.length > 0 ? `<tbody>${bodyRows.join('')}</tbody>` : '';
+          outBlocks.push(
+            `<div class="redmine-table-wrap"><table class="redmine-table">${headHtml}${bodyHtml}</table></div>`
+          );
+          continue;
+        }
+
+        // Step 7: Multi-level nested lists (`*` / `#`) using `markerLen` stack for strict HTML5 validity
+        if (LIST_BLOCK_RE.test(trimmed)) {
+          const parts = [];
+          /** @type {Array<{ tag: 'ul' | 'ol', liOpen: boolean, markerLen: number }>} */
+          const stack = [];
+          const tagOf = (ch) => (ch === '*' ? 'ul' : 'ol');
+
+          while (idx < lines.length) {
+            const lm = LIST_BLOCK_RE.exec(lines[idx].trim());
+            if (!lm) break;
+            const rawMarkers = lm[1].slice(0, MAX_LIST_DEPTH);
+            const itemText = lm[2];
+
+            let common = 0;
+            while (
+              common < stack.length &&
+              stack[common].markerLen <= rawMarkers.length &&
+              stack[common].tag === tagOf(rawMarkers[stack[common].markerLen - 1])
+            ) {
+              common += 1;
+            }
+
+            while (stack.length > common) {
+              const popped = stack.pop();
+              if (popped.liOpen) parts.push('</li>');
+              parts.push(`</${popped.tag}>`);
+            }
+
+            const topLen = stack.length > 0 ? stack[stack.length - 1].markerLen : 0;
+            if (rawMarkers.length > topLen) {
+              const nextTag = tagOf(rawMarkers[rawMarkers.length - 1]);
+              stack.push({ tag: nextTag, liOpen: false, markerLen: rawMarkers.length });
+              parts.push(`<${nextTag} class="redmine-${nextTag}">`);
+            } else if (stack.length > 0 && stack[stack.length - 1].liOpen) {
+              parts.push('</li>');
+              stack[stack.length - 1].liOpen = false;
+            }
+
+            parts.push(`<li>${formatInline(itemText)}`);
+            stack[stack.length - 1].liOpen = true;
+            idx += 1;
+          }
+
+          while (stack.length > 0) {
+            const popped = stack.pop();
+            if (popped.liOpen) parts.push('</li>');
+            parts.push(`</${popped.tag}>`);
+          }
+          outBlocks.push(parts.join(''));
+          continue;
+        }
+
+        // Step 8: Standalone raster image line -> `<figure class="redmine-inline-figure">`
+        const standaloneFigure = tryParseStandaloneRasterImageLine(trimmed, attachmentLookup);
+        if (standaloneFigure !== null) {
+          outBlocks.push(standaloneFigure);
+          idx += 1;
+          continue;
+        }
+
+        // Step 9: Paragraphs with `<br />` soft breaks (always consumes starting line first)
+        const firstLine = trimmed.replace(P_PREFIX_RE, '');
+        const pLines = [formatInline(firstLine)];
+        idx += 1;
+        while (idx < lines.length && !isBlockBoundaryLine(lines, idx, attachmentLookup, blockOpaqueTokens, depth)) {
+          pLines.push(formatInline(lines[idx].trim()));
           idx += 1;
         }
-        outBlocks.push(`<div class="redmine-table-wrap"><table class="redmine-table">${tableRows.join('')}</table></div>`);
-        continue;
+        outBlocks.push(`<p class="redmine-p">${pLines.join('<br />')}</p>`);
       }
 
-      if (/^\*+\s+/.test(trimmed)) {
-        const items = [];
-        while (idx < lines.length && /^\*+\s+/.test(lines[idx].trim())) {
-          items.push(`<li>${lines[idx].trim().replace(/^\*+\s+/, '')}</li>`);
-          idx += 1;
-        }
-        outBlocks.push(`<ul class="redmine-ul">${items.join('')}</ul>`);
-        continue;
-      }
+      return outBlocks.join('\n');
+    };
 
-      if (/^#+\s+/.test(trimmed)) {
-        const items = [];
-        while (idx < lines.length && /^#+\s+/.test(lines[idx].trim())) {
-          items.push(`<li>${lines[idx].trim().replace(/^#+\s+/, '')}</li>`);
-          idx += 1;
-        }
-        outBlocks.push(`<ol class="redmine-ol">${items.join('')}</ol>`);
-        continue;
-      }
-
-      outBlocks.push(`<p class="redmine-p">${trimmed}</p>`);
-      idx += 1;
-    }
-
-    const renderedHtml = htmlHolders.restore(outBlocks.join('\n'));
+    const blocksHtml = renderBlocks(stage.split('\n'), 0);
+    const renderedHtml = htmlHolders.restore(blocksHtml);
     return {
       renderedHtml,
       krokiFallbackBlocks,
     };
   }
 
-  async previewMarkdown(markdown, { appendAiNote = false } = {}) {
+  async previewMarkdown(markdown, { appendAiNote = false, attachments = [] } = {}) {
     const textile = this.markdownToTextile(markdown, { appendAiNote });
-    const { renderedHtml, krokiFallbackBlocks } = await this.renderTextileToSafeHtml(textile);
+    const { renderedHtml, krokiFallbackBlocks } = await this.renderTextileToSafeHtml(textile, { attachments });
     return {
       textile,
       renderedHtml,

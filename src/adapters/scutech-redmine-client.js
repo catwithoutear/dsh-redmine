@@ -921,15 +921,27 @@ export class ScutechRedmineClient {
     if (!cleanTitle) return null;
     const encodedTitle = encodeURIComponent(cleanTitle);
     const encodedProj = encodeURIComponent(projectKey);
-    const { data } = await this.requestJson(`projects/${encodedProj}/wiki/${encodedTitle}.json`);
+    const { data } = await this.requestJson(`projects/${encodedProj}/wiki/${encodedTitle}.json?include=attachments`);
     const wp = data?.wiki_page;
     if (!wp) return null;
+    const attachments = Array.isArray(wp.attachments)
+      ? wp.attachments.map((att) => ({
+          id: Number(att.id),
+          filename: String(att.filename || ''),
+          filesize: Number(att.filesize || 0),
+          contentType: String(att.content_type || 'application/octet-stream'),
+          createdOnUtc: String(att.created_on || ''),
+          authorName: String(att.author?.name || ''),
+          proxyDownloadUrl: `/api/redmine/attachments/${Number(att.id)}`,
+        }))
+      : [];
     return {
       pageTitle: String(wp.title || cleanTitle),
       version: Number(wp.version || 1),
       updatedOnUtc: String(wp.updated_on || ''),
       authorName: String(wp.author?.name || ''),
       rawTextile: String(wp.text || ''),
+      attachments,
     };
   }
 

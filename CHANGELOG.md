@@ -2,6 +2,35 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.1.6] - 2026-12-22
+
+### New features
+- Added Redmine inline raster attachment image rendering across issue descriptions, journal comments, and linked Wiki pages (`!filename.png!`, `!{width: 1550px}.filename.png!`, `!{width: 80%}img.png(alt)!`), resolving attachments case-insensitively (latest-wins on duplicate filenames, entity/URL-encoded name support) via the authenticated same-origin proxy `/api/redmine/attachments/:id` with `download` links (omitting `target="_blank"` for Electron desktop compatibility), strict SVG/SVGZ downgrade to download links, external image URL downgrade to safe links, and graceful missing-attachment badges.
+- Added broader Redmine Textile syntax support in the zero-dependency `TextileMacroCodec`: `h1.`–`h6.` headings (with safe block-modifier stripping), multi-level nested `*` / `#` lists with strict HTML5 validity, `bq.` multi-line and `>` mail-style blockquotes, pipe-aware tables (`thead`/`tbody`, `_.` header cells, `<.`/`>.`/`=.` alignment, protecting `[[Page|Label]]`, `@cmd | grep@`, emails, and Git SSH URLs), nested `{{collapse(...)}}` collapsible `<details>` blocks, single-line `<code>` round-trip rendering, bare `https?://` auto-linking (preserving `&amp;` query parameters and excluding CJK punctuation), and CJK-safe `_italic_`, `-del-`, `+ins+` emphasis with self-delimiter guards.
+- Added complete Dark & Light WCAG 2.1 AA prose typography styles (`.rm-prose` and all 35 `.redmine-*` classes) in `web/styles/tokens.css`, mounted uniformly across issue descriptions, linked Wiki pages, journal comments, and comment previews (supporting both `--rm-bg-surface` and `.rm-card` `--rm-bg-elevated` backgrounds with zero horizontal overflow in the 480px detail drawer).
+
+### Fixed bugs
+- **工单正文内的 Redmine 截图语法（如 `!{width: 1550px}.clipboard-...png!`）以纯文本源码裸露，无法内联显示图片**
+  - **现象**：在详情抽屉查看包含粘贴板截图的 Redmine 工单时，正文直接显示 `!{width: 1550px}.clipboard-202608041745-vxlth.png!` 原文，只能翻到底部「附件列表」逐个手动下载查看。
+  - **原因**：`TextileMacroCodec.renderTextileToSafeHtml` 缺少 Textile 内嵌图片语法解析逻辑，且 `DomainGuardrailService._hydrateRawDetail` 在映射 `attachments` 之前即调用渲染器且未向描述、评论与 Wiki 传递附件列表（`getWikiPage` 亦未附带 `?include=attachments`）。
+  - **影响版本**：`<= v0.1.5`。已在 `DomainGuardrailService` 与 `ScutechRedmineClient.getWikiPage` 中打通附件列表透传，并在 `TextileMacroCodec` 新增 O(N) 光标图片扫描器与独立位图 `<figure>` 升级逻辑（仅对安全位图输出同源代理 `<img>`，继续保持 `GET /api/redmine/attachments/:id` 的 `attachment + nosniff + CSP: sandbox` 响应头不变）。
+- **无序列表内的中文加粗条目（`* *预期结果*` / `* *实际结果*`）被误吞，导致圆点消失、加粗失效且末尾残留 `*`**
+  - **现象**：工单中 `* *Bug 现象概述*` 正常显示为带圆点粗体，而紧随其后的 `* *预期结果* ：...`、`* *实际结果* ：...` 却丢失列表圆点、未加粗并在末尾残留孤立 `*`。
+  - **原因**：旧版 `renderTextileToSafeHtml` 在块级列表解析之前先执行了全局行内加粗替换 `/(?<![\w*])\*([^*\n]+)\*(?![\w*])/g`；汉字不匹配 ASCII `\w`，导致行首 `* *` 被误替换为 `<strong> </strong>`，破坏列表前缀并留下孤立闭合 `*`。
+  - **影响版本**：`<= v0.1.5`。已将渲染管线重构为“预冻结 `<pre>` / `{{kroki}}` / 单行 `<code>` → 全量 `escapeHtml` → 先块级解析 → 后行内渲染”两阶段结构，移除 `OpaqueRegions` 令牌中的 `_` 避免破坏斜体包裹行内元素，并在所有属性捕获入口拦截 `\u0000` 哨兵杜绝属性逃逸。
+- **详情正文、Wiki、评论与预览缺乏 `.rm-prose` / `.redmine-*` 排版样式导致退化为浏览器默认样式**
+  - **现象**：工单详情中的 `<h2>` 标题字号过大、段落与列表无合理间距、表格与代码块及 `%{color}%` 语义标签均无样式；Wiki、历史评论与评论预览容器未挂载 `.rm-prose`。
+  - **原因**：`web/styles/tokens.css` 仅定义了 `.redmine-kroki-img` 一条样式规则，未定义 `.rm-prose` 与其余 `.redmine-*` 类；`web/views/workbench.js` 仅在描述容器上添加了 `rm-prose`。
+  - **影响版本**：`<= v0.1.5`。已在 `web/views/workbench.js` 为全部 4 处展示面统一挂载 `.rm-prose`，并在 `web/styles/tokens.css` 补全深浅双主题、双底色兼容的 `.rm-prose` / `.redmine-*` 样式后重建 `client.js`。
+
+### Other changes and upgrade steps
+- Rebuilt zero-dependency DSH client bundle (`client.js`) via `npm run build:client` (`"dependencies": {}` preserved).
+- Added comprehensive regression test `T-31` (`test/adversarial-regressions.test.js`) covering real Scutech bug-ticket reproduction, duplicate/entity/URL-encoded/SVG/SVGZ/external/missing attachment handling, `\u0000` opaque-sentinel anti-breakout, `{{kroki}}` with inline `<code>` labels, italic wrapping opaque tokens, `markerLen` nested lists, pipe-safe tables (wiki/code/emails/Git SSH/`@mention`), nested/unclosed `{{collapse}}`, URL punctuation & empty-host guards, and end-to-end `DomainGuardrailService.getIssueDetail` attachment propagation.
+- Extended headless Chromium E2E suite `test/browser/workbench-e2e.mjs` (`npm run test:e2e`) with real PNG attachment proxy decoding (`naturalWidth === 1`), styled `h2`/`<details>`/`<table>`/bold CJK list assertions, and Light/Dark theme zero-overflow checks (36/36 actions, 0 browser errors, 0 unexpected 5xx).
+- Verified all 5 local gates (`npm run check:dsh`, `npm run probe:self-test`, `npm test` 30/30 pass, `npm pack --dry-run --ignore-scripts` 32 files, `git diff --check`) plus 3 rounds of design review and 2 rounds of code review (`READY_WITH_NOTES`).
+- Concrete upgrade command:
+  `dsh plugin --profile web add ./dsh-redmine-0.1.6.tgz`（Desktop profile 可在插件管理中安装 `./dsh-redmine-0.1.6.tgz` 或使用 `dsh plugin --profile desktop add ./dsh-redmine-0.1.6.tgz`）
+
 ## [0.1.5] - 2026-12-22
 
 ### New features

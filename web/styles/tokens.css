@@ -573,6 +573,311 @@
   border-radius: var(--rm-radius-sm);
 }
 
+/* Redmine Textile Prose Typography (Dark & Light AA, Surface & Elevated-Card Safe) */
+.rm-prose {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--rm-text-primary);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.rm-prose > :first-child {
+  margin-top: 0;
+}
+
+.rm-prose > :last-child {
+  margin-bottom: 0;
+}
+
+.rm-prose .redmine-h1,
+.rm-prose .redmine-h2,
+.rm-prose .redmine-h3,
+.rm-prose .redmine-h4,
+.rm-prose .redmine-h5,
+.rm-prose .redmine-h6 {
+  color: var(--rm-text-primary);
+  font-weight: 600;
+  line-height: 1.35;
+  margin: 14px 0 8px 0;
+}
+
+.rm-prose .redmine-h1 {
+  font-size: 17px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--rm-border-subtle);
+}
+
+.rm-prose .redmine-h2 {
+  font-size: 15px;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--rm-border-subtle);
+}
+
+.rm-prose .redmine-h3 {
+  font-size: 14px;
+}
+
+.rm-prose .redmine-h4 {
+  font-size: 13px;
+}
+
+.rm-prose .redmine-h5 {
+  font-size: 12.5px;
+  color: var(--rm-text-secondary);
+}
+
+.rm-prose .redmine-h6 {
+  font-size: 12px;
+  color: var(--rm-text-secondary);
+}
+
+.rm-prose .redmine-p {
+  margin: 0 0 8px 0;
+}
+
+.rm-prose .redmine-ul,
+.rm-prose .redmine-ol {
+  margin: 4px 0 10px 0;
+  padding-left: 20px;
+}
+
+.rm-prose .redmine-ul .redmine-ul,
+.rm-prose .redmine-ul .redmine-ol,
+.rm-prose .redmine-ol .redmine-ul,
+.rm-prose .redmine-ol .redmine-ol {
+  margin: 2px 0;
+}
+
+.rm-prose .redmine-ul li,
+.rm-prose .redmine-ol li {
+  margin: 2px 0;
+}
+
+.rm-prose .redmine-hr {
+  border: 0;
+  border-top: 1px solid var(--rm-border-subtle);
+  margin: 12px 0;
+}
+
+.rm-prose .redmine-bq {
+  margin: 8px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--rm-border-input);
+  background: var(--rm-bg-canvas);
+  color: var(--rm-text-secondary);
+  border-radius: 0 var(--rm-radius-sm) var(--rm-radius-sm) 0;
+}
+
+.rm-prose .redmine-code-block {
+  margin: 8px 0;
+  padding: 10px 12px;
+  background: var(--rm-bg-canvas);
+  border: 1px solid var(--rm-border-subtle);
+  border-radius: var(--rm-radius-sm);
+  overflow-x: auto;
+  font-family: var(--rm-font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--rm-text-primary);
+}
+
+.rm-prose .redmine-code-block code {
+  font-family: inherit;
+  white-space: pre;
+}
+
+.rm-prose .redmine-term {
+  font-family: var(--rm-font-mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  background: var(--rm-bg-canvas);
+  border: 1px solid var(--rm-border-subtle);
+  border-radius: 4px;
+  color: var(--rm-text-primary);
+}
+
+.rm-prose .redmine-table-wrap {
+  margin: 8px 0;
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.rm-prose .redmine-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  background: var(--rm-bg-canvas);
+  border: 1px solid var(--rm-border-subtle);
+}
+
+.rm-prose .redmine-table th,
+.rm-prose .redmine-table td {
+  padding: 6px 9px;
+  border: 1px solid var(--rm-border-subtle);
+  text-align: left;
+  vertical-align: top;
+}
+
+.rm-prose .redmine-table th {
+  background: var(--rm-bg-elevated);
+  color: var(--rm-text-secondary);
+  font-weight: 600;
+}
+
+.rm-prose .redmine-table .redmine-align-left {
+  text-align: left;
+}
+
+.rm-prose .redmine-table .redmine-align-center {
+  text-align: center;
+}
+
+.rm-prose .redmine-table .redmine-align-right {
+  text-align: right;
+}
+
+.rm-prose .redmine-ext-link,
+.rm-prose .redmine-wiki-link,
+.rm-prose .redmine-issue-ref,
+.rm-prose .redmine-attachment-ref {
+  color: var(--rm-accent-primary);
+  text-decoration: none;
+}
+
+.rm-prose .redmine-ext-link:hover,
+.rm-prose .redmine-wiki-link:hover,
+.rm-prose .redmine-issue-ref:hover,
+.rm-prose .redmine-attachment-ref:hover {
+  text-decoration: underline;
+}
+
+.rm-prose .redmine-semantic-tag {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-weight: 500;
+  color: var(--rm-text-primary);
+  background: var(--rm-status-todo-bg);
+}
+
+.rm-prose .redmine-semantic-tag[data-color="red"] {
+  color: var(--rm-danger-text);
+  background: var(--rm-danger-bg);
+}
+
+.rm-prose .redmine-semantic-tag[data-color="green"],
+.rm-prose .redmine-semantic-tag[data-color="teal"] {
+  color: var(--rm-status-done);
+  background: var(--rm-status-done-bg);
+}
+
+.rm-prose .redmine-semantic-tag[data-color="orange"],
+.rm-prose .redmine-semantic-tag[data-color="yellow"],
+.rm-prose .redmine-semantic-tag[data-color="brown"] {
+  color: var(--rm-warning-text);
+  background: var(--rm-warning-bg);
+}
+
+.rm-prose .redmine-semantic-tag[data-color="purple"] {
+  color: var(--rm-status-review);
+  background: var(--rm-status-review-bg);
+}
+
+.rm-prose .redmine-semantic-tag[data-color="blue"],
+.rm-prose .redmine-semantic-tag[data-color="navy"] {
+  color: var(--rm-status-doing);
+  background: var(--rm-status-doing-bg);
+}
+
+.rm-prose .redmine-semantic-tag[data-color="gray"],
+.rm-prose .redmine-semantic-tag[data-color="grey"] {
+  color: var(--rm-text-secondary);
+  background: var(--rm-status-todo-bg);
+}
+
+.rm-prose .redmine-inline-figure,
+.rm-prose .redmine-kroki-figure {
+  margin: 8px 0;
+}
+
+.rm-prose .redmine-inline-img-wrap {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.rm-prose .redmine-inline-img-link {
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+}
+
+.rm-prose .redmine-inline-img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  border: 1px solid var(--rm-border-subtle);
+  border-radius: var(--rm-radius-sm);
+  background: var(--rm-bg-canvas);
+}
+
+.rm-prose .redmine-missing-img {
+  display: inline-block;
+  padding: 2px 7px;
+  font-size: 12px;
+  color: var(--rm-text-muted);
+  background: var(--rm-bg-canvas);
+  border: 1px dashed var(--rm-border-input);
+  border-radius: var(--rm-radius-sm);
+}
+
+.rm-prose .redmine-collapse {
+  margin: 8px 0;
+  border: 1px solid var(--rm-border-subtle);
+  border-radius: var(--rm-radius-sm);
+  background: var(--rm-bg-canvas);
+}
+
+.rm-prose .redmine-collapse-summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--rm-text-secondary);
+  user-select: none;
+}
+
+.rm-prose .redmine-collapse-body {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--rm-border-subtle);
+}
+
+.rm-prose .redmine-kroki-fallback {
+  margin: 8px 0;
+  border: 1px solid var(--rm-border-subtle);
+  border-radius: var(--rm-radius-sm);
+  background: var(--rm-bg-canvas);
+  overflow: hidden;
+}
+
+.rm-prose .redmine-kroki-fallback-bar {
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--rm-text-secondary);
+  background: var(--rm-bg-elevated);
+  border-bottom: 1px solid var(--rm-border-subtle);
+}
+
+.rm-prose .redmine-kroki-fallback pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-family: var(--rm-font-mono);
+  font-size: 12px;
+}
+
 @media (any-pointer: coarse) {
   .rm-btn,
   .rm-input,
