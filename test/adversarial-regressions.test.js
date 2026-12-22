@@ -1418,4 +1418,137 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
     wb.dispose();
     assert.equal(docListeners.get('click')?.size, 0, 'dispose() must remove document outside-click listener');
   });
+
+  await t.test('T-30: Cordis v4 effect() cleanup prevents webServer/tools/projection leaks on hot-reload and guards ctx.agents/sessions proxy throws', async () => {
+    const plugin = await import('../src/index.js');
+    assert.deepEqual(plugin.inject, [], 'Top-level inject must not misuse Cordis v4 object map with { required: false }');
+
+    const registeredRoutes = [];
+    const registeredTools = [];
+    let projectionDisposed = 0;
+    let disposed = false;
+
+    const services = {
+      agents: { get: (id) => (id === 'active-s1' ? { id, cwd: '/tmp/ws-s1' } : undefined) },
+      workingDirectory: { get: (a) => a.cwd },
+      settings: { configure: () => () => {} },
+      sessionProjections: {
+        register: async () => ({
+          dispose: () => {
+            projectionDisposed += 1;
+          },
+        }),
+      },
+      tools: {
+        register: (spec) => {
+          registeredTools.push(spec);
+          return () => {
+            const idx = registeredTools.indexOf(spec);
+            if (idx >= 0) registeredTools.splice(idx, 1);
+          };
+        },
+      },
+      webServer: {
+        register: (spec) => {
+          registeredRoutes.push(spec);
+          return () => {
+            const idx = registeredRoutes.indexOf(spec);
+            if (idx >= 0) registeredRoutes.splice(idx, 1);
+          };
+        },
+      },
+    };
+
+    const effectCleanups = [];
+    const makeStrictCordisCtx = (injectedNames = []) => {
+      const injectedSet = new Set(injectedNames);
+      const base = {
+        fiber: { id: 1 },
+        get: (name) => (disposed ? undefined : services[name]),
+        effect: (fn) => {
+          const res = fn();
+          if (res && typeof res.then === 'function') {
+            res.then((cleanupFn) => {
+              if (typeof cleanupFn === 'function') effectCleanups.push(cleanupFn);
+            });
+          } else if (typeof res === 'function') {
+            effectCleanups.push(res);
+          }
+          return () => {};
+        },
+        inject: (deps, cb) => {
+          const scope = makeStrictCordisCtx(deps);
+          cb(scope);
+          return () => {};
+        },
+        // Cordis v4 has NO 'dispose' event listener; purposefully no-op to prove effect() drives cleanup!
+        on: () => () => {},
+      };
+      return new Proxy(base, {
+        get(target, prop, receiver) {
+          if (prop in target) return Reflect.get(target, prop, receiver);
+          if (typeof prop === 'string') {
+            if (injectedSet.has(prop)) {
+              if (disposed) throw new Error(`cannot get required service "${prop}" in inactive context`);
+              return services[prop];
+            }
+            if (prop === 'agents' || prop === 'sessions' || prop === 'workingDirectory') {
+              throw new Error(`cannot get property "${prop}" without inject`);
+            }
+          }
+          return undefined;
+        },
+      });
+    };
+
+    const rootCtx = makeStrictCordisCtx([]);
+    await plugin.apply(rootCtx, { baseUrl: 'http://127.0.0.1:19998/redmine/', apiKey: 'secret_t30' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(registeredRoutes.length, 2, 'webServer prefix routes must register');
+    assert.equal(registeredTools.length, 5, '5 agent tools must register');
+
+    const invokeBinding = async (sid) => {
+      let statusCode = 0;
+      const chunks = [];
+      await registeredRoutes[0].handler(
+        {
+          method: 'GET',
+          url: `/api/redmine/sessions/${sid}/binding`,
+          headers: { host: '127.0.0.1:3000' },
+          socket: { remoteAddress: '127.0.0.1' },
+          dshAuthenticated: true,
+        },
+        {
+          writableEnded: false,
+          setHeader() {},
+          writeHead(code) { statusCode = code; },
+          end(buf) {
+            if (buf) chunks.push(Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf)));
+            this.writableEnded = true;
+          },
+        },
+        { id: 'peer' }
+      );
+      return { statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+    };
+
+    // Active session resolves workspaceRoot cleanly via ctx.get(...) without throwing proxy inject error
+    const activeRes = await invokeBinding('active-s1');
+    assert.equal(activeRes.statusCode, 200);
+    assert.equal(activeRes.body.projection.hasWorkspace, true);
+
+    // Idle session must NOT throw `cannot get property "sessions" without inject`
+    const idleRes = await invokeBinding('idle-s2');
+    assert.equal(idleRes.statusCode, 200);
+    assert.equal(idleRes.body.projection.hasWorkspace, false);
+
+    // Simulate Cordis v4 unload: mark inactive and run effect() disposers ONLY (never ctx.on('dispose'))
+    disposed = true;
+    for (const fn of effectCleanups.reverse()) {
+      await fn();
+    }
+    assert.equal(registeredRoutes.length, 0, 'All webServer routes must unregister via scope.effect() on unload');
+    assert.equal(registeredTools.length, 0, 'All agent tools must unregister via scope.effect() on unload');
+    assert.equal(projectionDisposed, 1, 'sessionProjections handle must dispose via scope.effect() on unload');
+  });
 });
