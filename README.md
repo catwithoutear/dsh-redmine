@@ -20,10 +20,12 @@ A zero-runtime-dependency DeepSeek Harness (`0.3.x`) plugin integrating a standa
 
 ### 1. 界面入口
 
-| 入口 | 路径 / 模块 | 用途 |
+| 入口 | 位置 / 路径 | 用途 |
 | :--- | :--- | :--- |
-| **独立工作台** | `/redmine-workbench` | 队列分诊、工单详情与本地排查笔记、状态流转、任务层级树、提测子任务创建与每日工时提交 |
-| **会话伴随栏** | `web/views/companion-bar.js` | 随 DSH 会话展示当前绑定单据、关联任务与计时状态（基于 `redmineSession` 投影） |
+| **左侧栏与主工作台** | DSH 左侧栏 **Redmine**（`sidebar.panellist` + `main` 槽位） | 在 DSH Desktop 与 Web 内直接打开完整工作台，支持队列分诊、详情与本地排查笔记、状态流转、任务层级树、提测子任务与每日工时 |
+| **会话内页签与伴随栏** | 会话视图行 **Redmine** 页签（`conversation.view` 槽位） | 与当前会话 `sessionId` 自动联动，顶部展示会话关联任务伴随栏与计时器，下方直接操作工作台 |
+| **原生设置页** | DSH **设置 → Redmine 工作台**（`settings.section` 槽位） | 可视化配置 `baseUrl`、`apiKey`（掩码输入）、默认项目、测试负责人、Kroki、TLS 与每日工时定额，全部实时生效并支持「测试连接」 |
+| **独立网页入口** | `/redmine-workbench/`（无尾斜杠自动 `302` 重定向） | 浏览器直访的独立工作台入口 |
 
 ### 2. Agent 工具
 
@@ -80,7 +82,7 @@ dsh plugin --profile web add ./dsh-redmine-0.1.0.tgz
 
 ### 配置项
 
-配置按 `ctx.config`（DSH 插件配置）→ 进程环境变量（`process.env`，参见 [.env.example](.env.example)）顺序读取：
+安装后无需重启 DSH，可在 **设置 → Redmine 工作台** 直接可视化配置并点击「测试连接」验证；未配置 `apiKey` 时插件同样正常激活并在工作台引导前往设置。配置按 **设置页（`ctx.config` volatile 字段）→ 进程环境变量（`process.env`，参见 [.env.example](.env.example)）** 顺序读取：
 
 | `ctx.config` 键 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -108,9 +110,10 @@ dsh plugin --profile web add ./dsh-redmine-0.1.0.tgz
 仅在源码检出目录运行：
 
 ```bash
-npm run check:dsh                    # 静态门禁（private:true、零依赖、有界 engines.dsh、前端零硬编码颜色/原生 select）
+npm run build:client                 # 纯 Node 零依赖从 web/ 与 src/client-entry.js 构建 client.js
+npm run check:dsh                    # 静态门禁（private:true、零依赖、有界 engines.dsh、client.js 新鲜度、前端零硬编码颜色/原生 select）
 npm run probe:self-test              # 脱敏只读探针离线自检
-npm test                             # 全量 node:test 测试套件（T-01 ~ T-23，共 22 项）
+npm test                             # 全量 node:test 测试套件（T-01 ~ T-25，共 24 项）
 npm pack --dry-run --ignore-scripts  # 核对发行归档文件白名单（仅含 runtime 必需文件）
 git diff --check                     # 空白字符与行尾检查
 ```

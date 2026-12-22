@@ -88,6 +88,9 @@ export class DomainGuardrailService {
     ]);
 
     return {
+      configured: true,
+      configSource: this.client.config.configSource || 'settings',
+      baseUrl: this.client.config.baseUrl,
       currentUser,
       openVersions: versionInfo.openVersions,
       archivedVersionsCount: versionInfo.archivedVersionsCount,

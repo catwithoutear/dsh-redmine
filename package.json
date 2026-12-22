@@ -1,6 +1,6 @@
 {
   "name": "dsh-redmine",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Scutech Redmine (DBackup / dbackup2) dual-mode workbench, protocol guardrails, and conversational agent tools for DeepSeek Harness 0.3.x",
   "repository": {
@@ -15,10 +15,16 @@
       "types": "./src/types.d.ts",
       "default": "./src/index.js"
     },
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./web/*": "./web/*"
   },
   "files": [
     "cordis.patch.yml",
+    "client.js",
+    "icon.svg",
+    "locale/**",
     "src/**",
     "web/**",
     "scripts/**",
@@ -27,9 +33,21 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
     }
   },
   "scripts": {
+    "build:client": "node scripts/build-client.mjs",
     "test": "node --test test/*.test.js",
     "probe": "node scripts/probe-scutech-instance.mjs",
     "probe:self-test": "node scripts/probe-scutech-instance.mjs --self-test",
