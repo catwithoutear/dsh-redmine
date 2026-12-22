@@ -40,10 +40,14 @@ export class DomainGuardrailService {
     this.triageNotes = deps.triageNoteStore || new TriageNoteStore();
 
     this._recentHoursCache = null; // { expiresAt, map: Map<number, number> }
+    this._inFlightHoursPromise = null;
+    this._hoursCacheEpoch = 0;
   }
 
   invalidateHoursCache() {
+    this._hoursCacheEpoch += 1;
     this._recentHoursCache = null;
+    this._inFlightHoursPromise = null;
   }
 
   async _getRecentMyHoursMap() {
@@ -51,24 +55,44 @@ export class DomainGuardrailService {
     if (this._recentHoursCache && this._recentHoursCache.expiresAt > now) {
       return this._recentHoursCache.map;
     }
+    if (this._inFlightHoursPromise) {
+      return await this._inFlightHoursPromise;
+    }
+
+    const startEpoch = this._hoursCacheEpoch;
     const toYmd = formatShanghaiDate(now);
     const fromYmd = formatShanghaiDate(now - 28 * 86_400_000);
-    const map = new Map();
-    try {
-      const entries = await this.client.listMyTimeEntries(fromYmd, toYmd);
-      for (const e of entries) {
-        if (e.issueId > 0) {
-          map.set(e.issueId, Number(((map.get(e.issueId) || 0) + e.hours).toFixed(2)));
+    const inflight = (async () => {
+      const map = new Map();
+      let fetchFailed = false;
+      try {
+        const entries = await this.client.listMyTimeEntries(fromYmd, toYmd);
+        for (const e of entries) {
+          if (e.issueId > 0) {
+            map.set(e.issueId, Number(((map.get(e.issueId) || 0) + e.hours).toFixed(2)));
+          }
         }
+      } catch {
+        // Non-fatal on list summary if time_entries endpoint temporarily degrades; do NOT cache degraded empty map
+        fetchFailed = true;
       }
-    } catch {
-      // Non-fatal on list summary if time_entries endpoint temporarily degrades
+      if (!fetchFailed && this._hoursCacheEpoch === startEpoch) {
+        this._recentHoursCache = {
+          expiresAt: this.nowFn() + this.client.config.cacheTtlMs,
+          map,
+        };
+      }
+      return map;
+    })();
+
+    this._inFlightHoursPromise = inflight;
+    try {
+      return await inflight;
+    } finally {
+      if (this._inFlightHoursPromise === inflight) {
+        this._inFlightHoursPromise = null;
+      }
     }
-    this._recentHoursCache = {
-      expiresAt: now + Math.min(30_000, this.client.config.cacheTtlMs),
-      map,
-    };
-    return map;
   }
 
   async getBootstrap({ activeDay, includeClosedVersions = false } = {}) {
@@ -122,7 +146,13 @@ export class DomainGuardrailService {
    * Lists sprint issues, filters unindexed `cf_*` in memory, derives single-source `trackerCounts` & `sprintProgress` (`INV-2`),
    * and optionally constructs the bounded `parent_id` spanning forest (`INV-5`).
    */
-  async listIssues({ versionId = 'all', scope = 'sole', q = '', includeHierarchy = false } = {}) {
+  async listIssues({
+    versionId = 'all',
+    scope = 'sole',
+    q = '',
+    includeHierarchy = false,
+    includeClosed = true,
+  } = {}) {
     if (!VALID_SCOPES.has(scope)) {
       throw new DomainValidationError(`非法经办范围参数: ${scope}`, {
         statusCode: 400,
@@ -132,7 +162,12 @@ export class DomainGuardrailService {
 
     const [currentUser, pool, myHoursByIssue] = await Promise.all([
       this.client.getCurrentUser(),
-      this.client.fetchSprintIssuePool({ versionId, scope }),
+      this.client.fetchSprintIssuePool({
+        versionId,
+        scope,
+        includeClosed: Boolean(includeClosed),
+        includeRelations: Boolean(includeHierarchy),
+      }),
       this._getRecentMyHoursMap(),
     ]);
 

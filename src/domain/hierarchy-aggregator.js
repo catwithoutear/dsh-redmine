@@ -206,8 +206,10 @@ export class HierarchyAggregator {
       }
     }
 
+    const needExternalHydration = Boolean(buildHierarchy || expandChildrenForIds.length > 0);
+
     // 1. If building hierarchy or expanding specific issues, walk upward up to `maxDepth` hops for missing ancestors
-    if (buildHierarchy || expandChildrenForIds.length > 0) {
+    if (needExternalHydration) {
       const queriedAncestorIds = new Set();
       const maxAncestorHops = Math.max(1, this.maxDepth - 1);
       for (let hop = 0; hop < maxAncestorHops; hop += 1) {
@@ -266,50 +268,54 @@ export class HierarchyAggregator {
       }
     }
 
-    // 3. Collect all external relation target IDs and unreturned parent IDs to hydrate status/subject or mark `isAccessible: false`
+    // 3. Collect external relation target IDs and unreturned parent IDs ONLY when hierarchy/subtree hydration is requested
     const missingReferencedIds = new Set();
-    for (const raw of rawById.values()) {
-      const pid = typeof raw.parent?.id === 'number' ? raw.parent.id : null;
-      if (pid && !rawById.has(pid)) {
-        missingReferencedIds.add(pid);
+    if (needExternalHydration) {
+      for (const raw of rawById.values()) {
+        const pid = typeof raw.parent?.id === 'number' ? raw.parent.id : null;
+        if (pid && !rawById.has(pid)) {
+          missingReferencedIds.add(pid);
+        }
+        if (Array.isArray(raw.relations)) {
+          for (const rel of raw.relations) {
+            const a = Number(rel?.issue_id);
+            const b = Number(rel?.issue_to_id);
+            if (Number.isInteger(a) && a > 0 && !rawById.has(a)) missingReferencedIds.add(a);
+            if (Number.isInteger(b) && b > 0 && !rawById.has(b)) missingReferencedIds.add(b);
+          }
+        }
       }
-      if (Array.isArray(raw.relations)) {
-        for (const rel of raw.relations) {
-          const a = Number(rel?.issue_id);
-          const b = Number(rel?.issue_to_id);
-          if (Number.isInteger(a) && a > 0 && !rawById.has(a)) missingReferencedIds.add(a);
-          if (Number.isInteger(b) && b > 0 && !rawById.has(b)) missingReferencedIds.add(b);
+
+      if (missingReferencedIds.size > 0) {
+        const hydratedRefs = await this.client.fetchIssuesByIds([...missingReferencedIds]);
+        for (const item of hydratedRefs) {
+          rawById.set(Number(item.id), item);
         }
       }
     }
 
-    if (missingReferencedIds.size > 0) {
-      const hydratedRefs = await this.client.fetchIssuesByIds([...missingReferencedIds]);
-      for (const item of hydratedRefs) {
-        rawById.set(Number(item.id), item);
-      }
-    }
-
-    // 4. Build initial `summaryById` (creating `isAccessible: false` stubs for any still-missing IDs!)
+    // 4. Build initial `summaryById` (creating `isAccessible: false` stubs for still-missing IDs when hydrating hierarchy)
     /** @type {Map<number, import('../types.js').RedmineIssueSummaryDto>} */
     const summaryById = new Map();
     for (const [id, raw] of rawById.entries()) {
       summaryById.set(id, this.client.mapRawIssueToSummary(raw, currentUserId, myHoursByIssue));
     }
-    for (const refId of missingReferencedIds) {
-      if (!summaryById.has(refId)) {
-        summaryById.set(
-          refId,
-          createInaccessibleIssueSummary(refId, this.client.config.defaultProjectId)
-        );
+    if (needExternalHydration) {
+      for (const refId of missingReferencedIds) {
+        if (!summaryById.has(refId)) {
+          summaryById.set(
+            refId,
+            createInaccessibleIssueSummary(refId, this.client.config.defaultProjectId)
+          );
+        }
       }
-    }
 
-    // 5. Normalize directional relations on every accessible summary
-    for (const [id, raw] of rawById.entries()) {
-      const summary = summaryById.get(id);
-      if (summary) {
-        summary.relations = normalizeIssueRelations(id, raw.relations, summaryById);
+      // 5. Normalize directional relations deterministically only when external targets were hydrated
+      for (const [id, raw] of rawById.entries()) {
+        const summary = summaryById.get(id);
+        if (summary) {
+          summary.relations = normalizeIssueRelations(id, raw.relations, summaryById);
+        }
       }
     }
 

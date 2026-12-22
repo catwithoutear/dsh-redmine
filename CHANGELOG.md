@@ -2,6 +2,33 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.1.3] - 2026-12-22
+
+### New features
+- Added a toolbar **包含已关闭** (`includeClosed`) toggle in the DBackup Redmine Workbench: under **目标版本：全部活跃迭代** (`versionId=all`), active-only filtering (`status_id=open`) is enabled by default to exclude archived closed history while preserving all active statuses and unversioned open issues; switching to a specific sprint automatically includes closed issues for full sprint progress, and users can override at any time.
+- Added optional `includeClosed` (`0` / `1`, defaults to `1` for backward compatibility) query parameter to `GET /api/redmine/issues`.
+- Added immediate optimistic toolbar active state + lightweight loading indicator (`加载中...`), instant local debounced search (120ms, Enter triggers full server search including `description`), and progressive rendering (**50 cards/column** in Kanban, **100 rows** in List) with **加载更多（剩余 N 条）** buttons while keeping header badges exact.
+
+### Fixed bugs
+- **工作台顶栏切换范围、版本或展开下拉框反应极慢甚至数秒无反馈**
+  - **现象**：在「目标版本：全部活跃迭代」下点击「仅我独担 / 含多人协作 / 全项目」、展开版本下拉框或搜索时，界面长时间无高亮反馈且明显卡顿，单据数容易打满 1000 条上限。
+  - **原因**：(1) `ScutechRedmineClient.fetchSprintIssuePool` 在 `versionId=all` 时固定 `status_id=*&include=relations` 且 `paginateAll` 串行翻页 10 次；(2) `HierarchyAggregator.hydrateIssuesAndForest` 在看板/列表模式（`buildHierarchy: false`）仍无条件遍历全部单据的 `parent`/`relations` 并发起无缓存的串行 `fetchIssuesByIds`；(3) `RedmineWorkbenchView` 切换筛选未先更新按钮/加载态，缺少 `AbortController` 取消与序号防乱序，`看板 ↔ 列表` 也多余回源；(4) 每次 `render()` 全量覆写 `mountEl.innerHTML` 重建上千张卡片并重绑上千个事件监听器。
+  - **影响版本**：`<= v0.1.2`。已实现受控并发翻页（`concurrency=4`、数值 `id` 去重、精确截断与 fail-fast）、看板/列表零外部关联补全与确定性 `relations: []`、`:rel -> :lite` 复用 + in-flight 合并 + `_cacheEpoch` 写穿防污染、按 ID TTL 缓存、前端 `AbortController` + 请求序号保护、持久化分区 DOM 壳（常驻搜索框与版本触发按钮）、单次事件委托以及看板/列表分批加载。
+- **`RedmineWorkbenchView` 存在重复 `dispose()` 导致卸载清理逻辑被覆盖**
+  - **现象**：工作台面板卸载或会话切换时，前一份 `dispose()` 定义中的清理逻辑会被类体末尾的重复 `dispose()` 静默覆盖。
+  - **原因**：`web/views/workbench.js` 在类内定义了两处同名 `dispose()`。
+  - **影响版本**：`<= v0.1.2`。已合并为唯一 `dispose()`，统一释放全局/委托监听、搜索防抖定时器、在途 `AbortController` 与 `OverlayStackController`。
+- **列表刷新失败或成功时可能污染或冲掉操作横幅，以及下拉菜单在窄顶栏下存在裁切风险**
+  - **现象**：状态流转、409 冲突或工时提交写入 `bannerMessage` 后紧跟 `reloadIssues()`，列表请求状态与操作提示混用同一字段；`.rm-toolbar-row` 的 `overflow-x: auto` 隐式触发 `overflow-y: auto`，增加绝对定位 `.rm-listbox` 被裁切的风险。
+  - **原因**：未区分列表加载错误与业务操作横幅，且顶栏行启用了横向滚动裁切。
+  - **影响版本**：`<= v0.1.2`。已将列表加载错误独立为 `loadErrorMessage`，并将 `.rm-toolbar-row` 改为 `flex-wrap: wrap; overflow: visible;`。
+
+### Other changes and upgrade steps
+- Rebuilt zero-dependency DSH client bundle (`client.js`) and added regression tests `T-26` (P0 concurrent pagination, zero-hydration kanban, `:rel -> :lite` deterministic relations, `_cacheEpoch` & in-flight coalescing, `fetchIssuesByIds` TTL cache) and `T-27` (single `dispose()`, `AbortController` stale-response drop, banner preservation, local vs Enter search, progressive render caps).
+- Verified all 5 local gates (`npm run check:dsh`, `npm run probe:self-test`, `npm test` 26/26 pass, `npm pack --dry-run --ignore-scripts`, `git diff --check`) plus headless browser dogfooding (1000-issue mock, 1280×800 dropdown non-clipping, Light/Dark theme, `Escape` stack focus restoration, zero console/page errors).
+- Concrete upgrade command:
+  `dsh plugin --profile web add ./dsh-redmine-0.1.3.tgz`（Desktop profile 可在插件管理中安装 `./dsh-redmine-0.1.3.tgz` 或使用 `dsh plugin --profile desktop add ./dsh-redmine-0.1.3.tgz`）
+
 ## [0.1.2] - 2026-12-22
 
 ### New features

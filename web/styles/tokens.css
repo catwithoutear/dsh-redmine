@@ -153,8 +153,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  flex-wrap: nowrap;
-  overflow-x: auto;
+  flex-wrap: wrap;
+  overflow: visible;
 }
 
 .rm-group {
@@ -273,6 +273,40 @@
   min-width: 0;
   padding: 14px 16px;
   overflow: auto;
+  transition: opacity 120ms ease;
+}
+
+.rm-main-stage[data-loading="true"] {
+  opacity: 0.72;
+}
+
+.rm-loading-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--rm-accent-primary);
+  background: var(--rm-accent-primary-bg);
+  white-space: nowrap;
+}
+
+.rm-load-more-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.rm-banner-bar {
+  padding: 8px 16px;
+  background: var(--rm-accent-primary-bg);
+  color: var(--rm-text-primary);
+  font-size: 13px;
+}
+
+.rm-banner-bar[data-tone="danger"] {
+  background: var(--rm-danger-bg);
+  color: var(--rm-danger-text);
 }
 
 /* Single-Row 4-Column Kanban */
@@ -370,6 +404,10 @@
   color: var(--rm-text-secondary);
   font-weight: 600;
   background: var(--rm-bg-elevated);
+}
+
+.rm-table tbody tr[data-selected="true"] {
+  background: var(--rm-bg-selected);
 }
 
 /* Detail Panel: Modal overlay below 1120px, side-by-side split pane at >= 1120px */

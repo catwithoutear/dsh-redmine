@@ -11,7 +11,10 @@ export class RedmineWorkbenchApiClient {
         : fetchImpl;
   }
 
-  async _request(pathAndQuery, { method = 'GET', jsonBody = undefined, binaryBody = undefined, headers = {} } = {}) {
+  async _request(
+    pathAndQuery,
+    { method = 'GET', jsonBody = undefined, binaryBody = undefined, headers = {}, signal = undefined } = {}
+  ) {
     const isWrite = method !== 'GET' && method !== 'HEAD';
     const reqHeaders = {
       Accept: 'application/json',
@@ -34,6 +37,7 @@ export class RedmineWorkbenchApiClient {
       headers: reqHeaders,
       body,
       credentials: 'same-origin',
+      ...(signal ? { signal } : {}),
     });
 
     const data = await res.json().catch(() => ({}));
@@ -54,14 +58,22 @@ export class RedmineWorkbenchApiClient {
     return this._request(`/bootstrap${qs ? `?${qs}` : ''}`);
   }
 
-  listIssues({ versionId = 'all', scope = 'sole', q = '', includeHierarchy = false } = {}) {
+  listIssues({
+    versionId = 'all',
+    scope = 'sole',
+    q = '',
+    includeHierarchy = false,
+    includeClosed = true,
+    signal = undefined,
+  } = {}) {
     const sp = new URLSearchParams({
       versionId: String(versionId),
       scope,
       includeHierarchy: includeHierarchy ? '1' : '0',
+      includeClosed: includeClosed ? '1' : '0',
     });
     if (q) sp.set('q', q);
-    return this._request(`/issues?${sp.toString()}`);
+    return this._request(`/issues?${sp.toString()}`, { signal });
   }
 
   getIssueDetail(issueId, { wikiPage, sessionId, includeSubtree = true } = {}) {

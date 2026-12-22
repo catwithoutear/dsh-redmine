@@ -55,11 +55,17 @@ export class ScutechRedmineClient {
     this._cachedCurrentUser = null;
     this._cachedVersions = null;
     this._sprintPoolCache = new Map(); // cacheKey -> { expiresAt, value }
+    this._inFlightPools = new Map(); // cacheKey -> Promise
+    this._issueByIdCache = new Map(); // numericIssueId -> { expiresAt, raw }
+    this._cacheEpoch = 0;
     this._knownUserNames = new Map(); // numericUserId -> displayName
   }
 
   invalidateCaches() {
+    this._cacheEpoch += 1;
     this._sprintPoolCache.clear();
+    this._inFlightPools.clear();
+    this._issueByIdCache.clear();
     this._cachedVersions = null;
   }
 
@@ -338,46 +344,138 @@ export class ScutechRedmineClient {
   }
 
   /**
-   * Loops with `limit=100` up to `total_count`, stopping early on empty page and flagging truncation if `maxPages` reached.
+   * Paginates with `limit=100` up to `total_count`.
+   * Fetches page 0 first; when `total_count` is returned and page 0 is full, fetches pages `1..targetPages-1`
+   * with bounded concurrency (`concurrency = 4`), fail-fast error stop, numeric-id deduplication, and exact truncation detection.
+   * Falls back cleanly to sequential pagination when `total_count` is absent or upstream caps page size below `pageSize`.
    */
-  async paginateAll(relativePathAndQuery, arrayKey, { pageSize = 100, maxPages = 10 } = {}) {
-    const items = [];
-    let offset = 0;
-    let page = 0;
-    let totalCount = 0;
-    let truncated = false;
-
+  async paginateAll(relativePathAndQuery, arrayKey, { pageSize = 100, maxPages = 10, concurrency = 4 } = {}) {
     const baseRel = String(relativePathAndQuery).replace(/^\/+/, '');
     const sep = baseRel.includes('?') ? '&' : '?';
 
-    while (page < maxPages) {
-      const pagedQuery = `${baseRel}${sep}limit=${pageSize}&offset=${offset}`;
-      const { data } = await this.requestJson(pagedQuery);
-      const batch = Array.isArray(data?.[arrayKey]) ? data[arrayKey] : [];
-      if (typeof data?.total_count === 'number') {
-        totalCount = data.total_count;
-      } else if (page === 0) {
-        totalCount = batch.length;
+    const items = [];
+    const seenIds = new Set();
+    const appendDeduped = (batch) => {
+      for (const item of batch) {
+        const id = item && typeof item.id === 'number' ? item.id : null;
+        if (id !== null) {
+          if (seenIds.has(id)) continue;
+          seenIds.add(id);
+        }
+        items.push(item);
+      }
+    };
+
+    const page0Res = await this.requestJson(`${baseRel}${sep}limit=${pageSize}&offset=0`);
+    const batch0 = Array.isArray(page0Res.data?.[arrayKey]) ? page0Res.data[arrayKey] : [];
+    const hasTotalCount = typeof page0Res.data?.total_count === 'number';
+    let latestTotalCount = hasTotalCount ? page0Res.data.total_count : batch0.length;
+
+    if (batch0.length === 0) {
+      return { items: [], totalCount: latestTotalCount, truncated: false, pagesFetched: 1 };
+    }
+
+    appendDeduped(batch0);
+    let rawFetchedCount = batch0.length;
+
+    if (maxPages <= 1) {
+      const truncated = hasTotalCount && batch0.length === pageSize && latestTotalCount > rawFetchedCount;
+      return { items, totalCount: Math.max(latestTotalCount, items.length), truncated, pagesFetched: 1 };
+    }
+
+    if (hasTotalCount && rawFetchedCount >= latestTotalCount) {
+      return { items, totalCount: Math.max(latestTotalCount, items.length), truncated: false, pagesFetched: 1 };
+    }
+
+    // Concurrent path: total_count is known and upstream honored the full requested pageSize on page 0
+    if (hasTotalCount && batch0.length === pageSize && latestTotalCount > rawFetchedCount) {
+      const targetPages = Math.min(maxPages, Math.ceil(latestTotalCount / pageSize));
+      const remainingOffsets = [];
+      for (let p = 1; p < targetPages; p += 1) {
+        remainingOffsets.push(p * pageSize);
       }
 
+      const pageBatches = new Array(remainingOffsets.length);
+      let cursor = 0;
+      let firstError = null;
+      const workerCount = Math.min(Math.max(1, concurrency), remainingOffsets.length);
+
+      const worker = async () => {
+        while (!firstError) {
+          const idx = cursor;
+          if (idx >= remainingOffsets.length) return;
+          cursor += 1;
+          const reqOffset = remainingOffsets[idx];
+          try {
+            const { data } = await this.requestJson(`${baseRel}${sep}limit=${pageSize}&offset=${reqOffset}`);
+            if (typeof data?.total_count === 'number') {
+              latestTotalCount = data.total_count;
+            }
+            pageBatches[idx] = Array.isArray(data?.[arrayKey]) ? data[arrayKey] : [];
+          } catch (err) {
+            if (!firstError) firstError = err;
+            return;
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      if (firstError) throw firstError;
+
+      let sawShortOrEmptyPage = false;
+      for (const batch of pageBatches) {
+        if (!Array.isArray(batch) || batch.length === 0) {
+          sawShortOrEmptyPage = true;
+          break;
+        }
+        rawFetchedCount += batch.length;
+        appendDeduped(batch);
+        if (batch.length < pageSize) {
+          sawShortOrEmptyPage = true;
+          break;
+        }
+      }
+
+      const truncated = targetPages >= maxPages && !sawShortOrEmptyPage && latestTotalCount > rawFetchedCount;
+      return {
+        items,
+        totalCount: Math.max(latestTotalCount, items.length),
+        truncated,
+        pagesFetched: 1 + remainingOffsets.length,
+      };
+    }
+
+    // Sequential fallback when total_count is absent or upstream capped pageSize below requested limit
+    let offset = batch0.length;
+    let page = 1;
+    let truncated = false;
+    while (page < maxPages) {
+      const { data } = await this.requestJson(`${baseRel}${sep}limit=${pageSize}&offset=${offset}`);
+      const batch = Array.isArray(data?.[arrayKey]) ? data[arrayKey] : [];
+      if (typeof data?.total_count === 'number') {
+        latestTotalCount = data.total_count;
+      }
       if (batch.length === 0) {
         break;
       }
-
-      items.push(...batch);
+      appendDeduped(batch);
+      rawFetchedCount += batch.length;
       offset += batch.length;
       page += 1;
 
-      if (offset >= totalCount) {
+      if (hasTotalCount && offset >= latestTotalCount) {
         break;
       }
-      if (page >= maxPages && offset < totalCount) {
-        truncated = true;
+      if (!hasTotalCount && batch.length < pageSize) {
+        break;
+      }
+      if (page >= maxPages && (!hasTotalCount || offset < latestTotalCount)) {
+        truncated = hasTotalCount ? latestTotalCount > rawFetchedCount : true;
         break;
       }
     }
 
-    return { items, totalCount: Math.max(totalCount, items.length), truncated, pagesFetched: page };
+    return { items, totalCount: Math.max(latestTotalCount, items.length), truncated, pagesFetched: page };
   }
 
   /**
@@ -541,20 +639,48 @@ export class ScutechRedmineClient {
   }
 
   /**
-   * Fetches and caches the full sprint issue pool (`limit=100` up to `10` pages / `1000` issues).
+   * Fetches and caches the sprint issue pool (`limit=100` up to `10` pages / `1000` issues).
+   * Supports optional `includeClosed` (`false` -> `status_id=open`), `includeRelations` (`false` skips `include=relations`),
+   * `:rel -> :lite` cache reuse, in-flight coalescing, and `_cacheEpoch` write-invalidation safety.
    */
-  async fetchSprintIssuePool({ versionId = 'all', scope = 'sole', forceRefresh = false } = {}) {
-    const cacheKey = `${this.config.defaultProjectId}:${versionId}:${scope}`;
+  async fetchSprintIssuePool({
+    versionId = 'all',
+    scope = 'sole',
+    includeClosed = true,
+    includeRelations = false,
+    forceRefresh = false,
+  } = {}) {
+    const statusMode = includeClosed ? 'all' : 'open';
+    const baseKey = `${this.config.defaultProjectId}:${versionId}:${scope}:${statusMode}`;
+    const cacheKey = `${baseKey}:${includeRelations ? 'rel' : 'lite'}`;
+    const relCacheKey = `${baseKey}:rel`;
     const now = this.nowFn();
-    const cached = this._sprintPoolCache.get(cacheKey);
-    if (cached && cached.expiresAt > now && !forceRefresh) {
-      return cached.value;
+
+    if (!forceRefresh) {
+      const cached = this._sprintPoolCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return cached.value;
+      }
+      if (!includeRelations) {
+        const relCached = this._sprintPoolCache.get(relCacheKey);
+        if (relCached && relCached.expiresAt > now) {
+          return relCached.value;
+        }
+      }
+      const inFlight = this._inFlightPools.get(cacheKey) || (!includeRelations ? this._inFlightPools.get(relCacheKey) : null);
+      if (inFlight) {
+        return await inFlight;
+      }
     }
 
+    const startEpoch = this._cacheEpoch;
     const params = new URLSearchParams();
     params.set('project_id', String(this.config.defaultProjectId));
-    params.set('status_id', '*');
-    params.set('include', 'relations');
+    params.set('status_id', includeClosed ? '*' : 'open');
+    params.set('sort', 'updated_on:desc');
+    if (includeRelations) {
+      params.set('include', 'relations');
+    }
 
     if (versionId && versionId !== 'all') {
       params.set('fixed_version_id', String(versionId));
@@ -565,47 +691,118 @@ export class ScutechRedmineClient {
       params.set('assigned_to_id', 'me');
     }
 
-    const { items, totalCount, truncated } = await this.paginateAll(
-      `issues.json?${params.toString()}`,
-      'issues',
-      { pageSize: 100, maxPages: 10 }
-    );
+    const inflightPromise = (async () => {
+      const { items, totalCount, truncated } = await this.paginateAll(
+        `issues.json?${params.toString()}`,
+        'issues',
+        { pageSize: 100, maxPages: 10 }
+      );
 
-    for (const raw of items) {
-      if (raw.author) this.rememberUser(raw.author);
-      if (raw.assigned_to) this.rememberUser(raw.assigned_to);
+      for (const raw of items) {
+        if (raw.author) this.rememberUser(raw.author);
+        if (raw.assigned_to) this.rememberUser(raw.assigned_to);
+      }
+
+      const result = {
+        rawIssues: items,
+        totalUpstreamCount: totalCount,
+        poolTruncated: truncated,
+      };
+      if (this._cacheEpoch === startEpoch) {
+        this._sprintPoolCache.set(cacheKey, {
+          expiresAt: this.nowFn() + this.config.cacheTtlMs,
+          value: result,
+        });
+      }
+      return result;
+    })();
+
+    this._inFlightPools.set(cacheKey, inflightPromise);
+    try {
+      return await inflightPromise;
+    } finally {
+      if (this._inFlightPools.get(cacheKey) === inflightPromise) {
+        this._inFlightPools.delete(cacheKey);
+      }
     }
-
-    const result = {
-      rawIssues: items,
-      totalUpstreamCount: totalCount,
-      poolTruncated: truncated,
-    };
-    this._sprintPoolCache.set(cacheKey, {
-      expiresAt: now + this.config.cacheTtlMs,
-      value: result,
-    });
-    return result;
   }
 
   /**
    * Batch-hydrates specific issue IDs in chunks of `80` with `status_id=*&include=relations`
    * (does NOT pass `include=children`, which Scutech Redmine silently ignores on `GET /issues.json`).
+   * Uses a bounded TTL per-ID cache (2000 entries, cleared on `invalidateCaches()`) and bounded concurrency (`<= 4`).
    */
   async fetchIssuesByIds(issueIds) {
     const uniqueIds = [...new Set(issueIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))];
     if (uniqueIds.length === 0) return [];
 
+    const now = this.nowFn();
+    const startEpoch = this._cacheEpoch;
     const results = [];
-    for (let i = 0; i < uniqueIds.length; i += 80) {
-      const chunk = uniqueIds.slice(i, i + 80);
-      const query = `issues.json?issue_id=${chunk.join(',')}&status_id=*&include=relations`;
-      const { items } = await this.paginateAll(query, 'issues', { pageSize: 100, maxPages: 3 });
+    const missingIds = [];
+
+    for (const id of uniqueIds) {
+      const cached = this._issueByIdCache.get(id);
+      if (cached && cached.expiresAt > now) {
+        results.push(cached.raw);
+      } else {
+        if (cached) this._issueByIdCache.delete(id);
+        missingIds.push(id);
+      }
+    }
+
+    if (missingIds.length === 0) {
+      return results;
+    }
+
+    const chunks = [];
+    for (let i = 0; i < missingIds.length; i += 80) {
+      chunks.push(missingIds.slice(i, i + 80));
+    }
+
+    const chunkResults = new Array(chunks.length);
+    let cursor = 0;
+    let firstError = null;
+    const workerCount = Math.min(4, chunks.length);
+
+    const worker = async () => {
+      while (!firstError) {
+        const idx = cursor;
+        if (idx >= chunks.length) return;
+        cursor += 1;
+        const chunk = chunks[idx];
+        const query = `issues.json?issue_id=${chunk.join(',')}&status_id=*&include=relations`;
+        try {
+          const { items } = await this.paginateAll(query, 'issues', { pageSize: 100, maxPages: 3 });
+          chunkResults[idx] = items;
+        } catch (err) {
+          if (!firstError) firstError = err;
+          return;
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    if (firstError) throw firstError;
+
+    const maxCacheEntries = 2000;
+    const expiresAt = this.nowFn() + this.config.cacheTtlMs;
+    for (const items of chunkResults) {
+      if (!Array.isArray(items)) continue;
       for (const raw of items) {
         if (raw.author) this.rememberUser(raw.author);
         if (raw.assigned_to) this.rememberUser(raw.assigned_to);
+        const rid = Number(raw.id);
+        if (this._cacheEpoch === startEpoch && Number.isInteger(rid) && rid > 0) {
+          this._issueByIdCache.set(rid, { expiresAt, raw });
+          while (this._issueByIdCache.size > maxCacheEntries) {
+            const oldestKey = this._issueByIdCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            this._issueByIdCache.delete(oldestKey);
+          }
+        }
+        results.push(raw);
       }
-      results.push(...items);
     }
     return results;
   }
@@ -679,12 +876,15 @@ export class ScutechRedmineClient {
 
   async createIssue(issuePayload) {
     this.invalidateCaches();
-    const { data } = await this.requestJson('issues.json', {
-      method: 'POST',
-      jsonBody: { issue: issuePayload },
-    });
-    this.invalidateCaches();
-    return data?.issue;
+    try {
+      const { data } = await this.requestJson('issues.json', {
+        method: 'POST',
+        jsonBody: { issue: issuePayload },
+      });
+      return data?.issue;
+    } finally {
+      this.invalidateCaches();
+    }
   }
 
   /**
@@ -725,33 +925,36 @@ export class ScutechRedmineClient {
 
   async createTimeEntry({ issueId, spentOn, hours, activityId, comments = '' }) {
     this.invalidateCaches();
-    const { data } = await this.requestJson('time_entries.json', {
-      method: 'POST',
-      jsonBody: {
-        time_entry: {
-          issue_id: Number(issueId),
-          spent_on: String(spentOn),
-          hours: Number(hours),
-          activity_id: Number(activityId),
-          comments: String(comments || ''),
+    try {
+      const { data } = await this.requestJson('time_entries.json', {
+        method: 'POST',
+        jsonBody: {
+          time_entry: {
+            issue_id: Number(issueId),
+            spent_on: String(spentOn),
+            hours: Number(hours),
+            activity_id: Number(activityId),
+            comments: String(comments || ''),
+          },
         },
-      },
-    });
-    this.invalidateCaches();
-    const te = data?.time_entry;
-    if (!te || typeof te.id !== 'number') {
-      throw new RedmineHttpError('创建工时后未返回有效 time_entry.id', {
-        statusCode: 502,
-        code: 'INVALID_UPSTREAM_PAYLOAD',
       });
+      const te = data?.time_entry;
+      if (!te || typeof te.id !== 'number') {
+        throw new RedmineHttpError('创建工时后未返回有效 time_entry.id', {
+          statusCode: 502,
+          code: 'INVALID_UPSTREAM_PAYLOAD',
+        });
+      }
+      return {
+        id: te.id,
+        spentOn: String(te.spent_on || spentOn),
+        issueId: Number(te.issue?.id || issueId),
+        hours: Number(te.hours ?? hours),
+        activityId: Number(te.activity?.id ?? activityId),
+      };
+    } finally {
+      this.invalidateCaches();
     }
-    return {
-      id: te.id,
-      spentOn: String(te.spent_on || spentOn),
-      issueId: Number(te.issue?.id || issueId),
-      hours: Number(te.hours ?? hours),
-      activityId: Number(te.activity?.id ?? activityId),
-    };
   }
 
   /**
