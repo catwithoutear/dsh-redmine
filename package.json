@@ -1,6 +1,6 @@
 {
   "name": "dsh-redmine",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "Scutech Redmine (DBackup / dbackup2) dual-mode workbench, protocol guardrails, and conversational agent tools for DeepSeek Harness 0.3.x",
   "repository": {

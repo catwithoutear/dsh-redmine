@@ -15,6 +15,7 @@ const CLIENT_EXTRA_CSS = `
   display: flex;
   flex-direction: column;
   height: 100%;
+  max-height: 100vh;
   min-height: 0;
   width: 100%;
   overflow: hidden;
@@ -22,9 +23,10 @@ const CLIENT_EXTRA_CSS = `
   color: var(--rm-text-primary);
 }
 .rm-dsh-host-frame .rm-root {
+  height: 100%;
   min-height: 0;
   flex: 1 1 auto;
-  overflow: auto;
+  overflow: hidden;
 }
 .rm-settings-wrap {
   max-width: 720px;
@@ -366,8 +368,11 @@ function makeClientPlugin(React) {
       'div',
       { className: 'rm-dsh-host-frame', 'data-theme': detectHostTheme(), 'data-dsh-redmine-panel': '1' },
       h(StyleSheet),
-      h('div', { ref: companionRef }),
-      h('div', { ref: workbenchRef, style: { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column' } })
+      h('div', { ref: companionRef, style: { flexShrink: 0 } }),
+      h('div', {
+        ref: workbenchRef,
+        style: { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' },
+      })
     );
   }
 

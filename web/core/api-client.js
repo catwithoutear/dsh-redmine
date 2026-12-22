@@ -64,6 +64,8 @@ export class RedmineWorkbenchApiClient {
     q = '',
     includeHierarchy = false,
     includeClosed = true,
+    statusIds = [],
+    statusColumn = '',
     signal = undefined,
   } = {}) {
     const sp = new URLSearchParams({
@@ -73,14 +75,20 @@ export class RedmineWorkbenchApiClient {
       includeClosed: includeClosed ? '1' : '0',
     });
     if (q) sp.set('q', q);
+    if (Array.isArray(statusIds) && statusIds.length > 0) {
+      sp.set('statusIds', statusIds.map(Number).filter((n) => Number.isInteger(n) && n > 0).join(','));
+    }
+    if (statusColumn) {
+      sp.set('statusColumn', String(statusColumn));
+    }
     return this._request(`/issues?${sp.toString()}`, { signal });
   }
 
-  getIssueDetail(issueId, { wikiPage, sessionId, includeSubtree = true } = {}) {
+  getIssueDetail(issueId, { wikiPage, sessionId, includeSubtree = false, signal = undefined } = {}) {
     const sp = new URLSearchParams({ includeSubtree: includeSubtree ? '1' : '0' });
     if (wikiPage) sp.set('wikiPage', wikiPage);
     if (sessionId) sp.set('sessionId', sessionId);
-    return this._request(`/issues/${encodeURIComponent(issueId)}?${sp.toString()}`);
+    return this._request(`/issues/${encodeURIComponent(issueId)}?${sp.toString()}`, { signal });
   }
 
   updateIssue(issueId, payload) {

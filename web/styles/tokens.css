@@ -90,9 +90,11 @@
   font-family: var(--rm-font-sans);
   color: var(--rm-text-primary);
   background: var(--rm-bg-canvas);
-  min-height: 100vh;
+  height: 100vh;
+  min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   box-sizing: border-box;
 }
 
@@ -146,6 +148,7 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .rm-toolbar-row {
@@ -259,6 +262,46 @@
   background: var(--rm-bg-selected);
 }
 
+.rm-listbox-divider {
+  height: 1px;
+  background: var(--rm-border-subtle);
+  margin: 4px 2px;
+}
+
+.rm-listbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rm-status-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 3px;
+  border: 1px solid var(--rm-border-input);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+  color: transparent;
+  background: var(--rm-bg-canvas);
+}
+
+.rm-listbox-option[aria-selected="true"] .rm-status-check {
+  border-color: var(--rm-accent-primary);
+  background: var(--rm-accent-primary);
+  color: var(--rm-text-on-accent);
+}
+
+.rm-status-sub {
+  font-size: 11px;
+  color: var(--rm-text-muted);
+}
+
 /* Main Workspace & 1120px Adaptive Split-Pane Detail Panel */
 .rm-workspace {
   flex: 1;
@@ -271,6 +314,7 @@
 .rm-main-stage {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   padding: 14px 16px;
   overflow: auto;
   transition: opacity 120ms ease;
@@ -345,6 +389,23 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.rm-card[data-action="open-detail"] {
+  cursor: pointer;
+}
+
+.rm-card[data-action="open-detail"]:hover {
+  background: var(--rm-bg-hover);
+  border-color: var(--rm-border-input);
+}
+
+.rm-table tbody tr[data-action="open-detail"] {
+  cursor: pointer;
+}
+
+.rm-table tbody tr[data-action="open-detail"]:hover {
+  background: var(--rm-bg-hover);
 }
 
 .rm-card[data-selected="true"] {
@@ -439,6 +500,9 @@
   .rm-detail-panel {
     position: static;
     width: 480px;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
     flex-shrink: 0;
     box-shadow: none;
   }
@@ -446,6 +510,7 @@
 
 .rm-tabs {
   display: flex;
+  flex-shrink: 0;
   border-bottom: 1px solid var(--rm-border-subtle);
   padding: 0 12px;
   gap: 4px;

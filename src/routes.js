@@ -156,12 +156,29 @@ export function createRedmineHttpHandler({
       const includeClosedParam = sp.get('includeClosed');
       const includeClosed =
         includeClosedParam === null ? true : includeClosedParam !== '0' && includeClosedParam !== 'false';
+      const rawStatusIds = sp.get('statusIds');
+      let statusIds = [];
+      if (rawStatusIds !== null && rawStatusIds.trim() !== '') {
+        const tokens = rawStatusIds.split(',').map((t) => t.trim());
+        for (const tok of tokens) {
+          if (!/^[1-9]\d*$/.test(tok)) {
+            throw new DomainValidationError(`非法 statusIds 参数: ${rawStatusIds}`, {
+              statusCode: 400,
+              code: 'INVALID_PARAMS',
+            });
+          }
+          statusIds.push(Number(tok));
+        }
+      }
+      const statusColumn = (sp.get('statusColumn') || '').trim();
       const dto = await guardrails.listIssues({
         versionId,
         scope,
         q,
         includeHierarchy,
         includeClosed,
+        statusIds,
+        statusColumn,
       });
       sendJson(res, 200, dto, secrets);
       return true;
@@ -290,6 +307,7 @@ export function createRedmineHttpHandler({
     if (bindingMatch) {
       const sid = decodeURIComponent(bindingMatch[1]);
       if (method === 'GET') {
+        projections.resolveSessionRecord(sid) || projections.ensureSession(sid);
         const projection = projections.getProjection(sid);
         sendJson(res, 200, { projection }, secrets);
         return true;

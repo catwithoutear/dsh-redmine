@@ -107,7 +107,8 @@ export function normalizeIssueRelations(selfId, rawRelations, summaryById) {
     const targetSummary = summaryById.get(targetId);
     const isAccessible = Boolean(targetSummary && targetSummary.isAccessible);
     const isResolved = isAccessible
-      ? isIssueStatusResolvedOrClosed(targetSummary.status.id, targetSummary.status.name)
+      ? Boolean(targetSummary.status.isClosed) ||
+        isIssueStatusResolvedOrClosed(targetSummary.status.id, targetSummary.status.name)
       : false;
 
     normalized.push({
@@ -439,7 +440,11 @@ export class HierarchyAggregator {
 
       const myOwnHours = summary.mySprintSpentHours;
       let mySubtreeHours = myOwnHours;
-      let done = summary.isAccessible && isIssueStatusResolvedOrClosed(summary.status.id, summary.status.name) ? 1 : 0;
+      let done =
+        summary.isAccessible &&
+        (Boolean(summary.status.isClosed) || isIssueStatusResolvedOrClosed(summary.status.id, summary.status.name))
+          ? 1
+          : 0;
       let totalAccessible = summary.isAccessible ? 1 : 0;
       let inaccessibleCount = summary.isAccessible ? 0 : 1;
 

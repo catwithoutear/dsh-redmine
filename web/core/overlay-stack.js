@@ -139,10 +139,21 @@ export class OverlayStackController {
     }
   }
 
-  _handleViewportChange() {
+  _handleViewportChange(event) {
     for (let i = this.stack.length - 1; i >= 0; i -= 1) {
       const item = this.stack[i];
       if (item.dismissOnViewportChange) {
+        if (event && event.type === 'scroll' && event.target && event.target !== this.win && event.target !== this.doc) {
+          const liveContainer = item.resolveContainer ? item.resolveContainer() : null;
+          if (liveContainer && typeof liveContainer.contains === 'function' && liveContainer.contains(event.target)) {
+            continue;
+          }
+          // Ignore scroll events from unrelated sibling scrollers (e.g., main kanban stage clamping scrollTop after filtering)
+          // that do not contain the dropdown's anchor trigger element.
+          if (item.triggerEl && typeof event.target.contains === 'function' && !event.target.contains(item.triggerEl)) {
+            continue;
+          }
+        }
         this.stack.splice(i, 1);
         if (typeof item.onClose === 'function') {
           item.onClose();

@@ -65,6 +65,33 @@ export const SCUTECH_STATUS_CATALOG = Object.freeze([
   },
 ]);
 
+export const EXTENDED_STATUS_SEMANTICS = Object.freeze([
+  {
+    name: 'Testable',
+    displayLabelZh: '待测试',
+    columnKey: 'review',
+    isClosed: false,
+    isOnHold: false,
+    aliases: ['testable', '可提测', '待测试', '可测试'],
+  },
+  {
+    name: 'Verified',
+    displayLabelZh: '已验证',
+    columnKey: 'review',
+    isClosed: false,
+    isOnHold: false,
+    aliases: ['verified', '已验证', '验证通过'],
+  },
+  {
+    name: 'Mergable',
+    displayLabelZh: '待合入',
+    columnKey: 'review',
+    isClosed: false,
+    isOnHold: false,
+    aliases: ['mergable', 'mergeable', '可合入', '待合入', '可合并'],
+  },
+]);
+
 const STATUS_BY_ID = new Map(SCUTECH_STATUS_CATALOG.map((s) => [s.id, s]));
 const STATUS_BY_ALIAS = new Map();
 for (const entry of SCUTECH_STATUS_CATALOG) {
@@ -75,36 +102,73 @@ for (const entry of SCUTECH_STATUS_CATALOG) {
   }
 }
 
-export function getStatusMetadataById(id, fallbackName = '') {
+const EXTENDED_STATUS_BY_NAME = new Map();
+for (const entry of EXTENDED_STATUS_SEMANTICS) {
+  EXTENDED_STATUS_BY_NAME.set(entry.name.toLowerCase(), entry);
+  EXTENDED_STATUS_BY_NAME.set(entry.displayLabelZh.toLowerCase(), entry);
+  for (const alias of entry.aliases) {
+    EXTENDED_STATUS_BY_NAME.set(alias.toLowerCase(), entry);
+  }
+}
+
+export function toPublicStatusDto(meta) {
+  return {
+    id: Number(meta.id),
+    name: String(meta.name || ''),
+    displayLabelZh: String(meta.displayLabelZh || meta.name || ''),
+    columnKey: meta.columnKey || 'todo',
+    isClosed: Boolean(meta.isClosed),
+    isOnHold: Boolean(meta.isOnHold),
+  };
+}
+
+export function getStatusMetadataById(id, fallbackName = '', opts = {}) {
   const numericId = Number(id);
+  const hasExplicitClosed = typeof opts?.isClosed === 'boolean';
   const found = STATUS_BY_ID.get(numericId);
   if (found) {
+    const isClosed = hasExplicitClosed ? opts.isClosed : found.isClosed;
     return {
       id: found.id,
       name: fallbackName || found.name,
       displayLabelZh: found.displayLabelZh,
-      columnKey: found.columnKey,
-      isClosed: found.isClosed,
+      columnKey: isClosed ? 'done' : found.columnKey,
+      isClosed,
       isOnHold: found.isOnHold,
     };
   }
-  const byName = fallbackName ? STATUS_BY_ALIAS.get(String(fallbackName).trim().toLowerCase()) : null;
+  const normalizedName = fallbackName ? String(fallbackName).trim().toLowerCase() : '';
+  const byName = normalizedName ? STATUS_BY_ALIAS.get(normalizedName) : null;
   if (byName) {
+    const isClosed = hasExplicitClosed ? opts.isClosed : byName.isClosed;
     return {
       id: Number.isFinite(numericId) && numericId > 0 ? numericId : byName.id,
       name: fallbackName || byName.name,
       displayLabelZh: byName.displayLabelZh,
-      columnKey: byName.columnKey,
-      isClosed: byName.isClosed,
+      columnKey: isClosed ? 'done' : byName.columnKey,
+      isClosed,
       isOnHold: byName.isOnHold,
     };
   }
+  const byExtended = normalizedName ? EXTENDED_STATUS_BY_NAME.get(normalizedName) : null;
+  if (byExtended) {
+    const isClosed = hasExplicitClosed ? opts.isClosed : byExtended.isClosed;
+    return {
+      id: Number.isFinite(numericId) && numericId > 0 ? numericId : 0,
+      name: fallbackName || byExtended.name,
+      displayLabelZh: byExtended.displayLabelZh,
+      columnKey: isClosed ? 'done' : byExtended.columnKey,
+      isClosed,
+      isOnHold: byExtended.isOnHold,
+    };
+  }
+  const isClosed = hasExplicitClosed ? opts.isClosed : false;
   return {
     id: Number.isFinite(numericId) ? numericId : 0,
     name: fallbackName || `Status #${id}`,
     displayLabelZh: fallbackName || `状态 #${id}`,
-    columnKey: 'todo',
-    isClosed: false,
+    columnKey: isClosed ? 'done' : 'todo',
+    isClosed,
     isOnHold: false,
   };
 }

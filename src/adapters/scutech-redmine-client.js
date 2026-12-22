@@ -3,10 +3,12 @@ import https from 'node:https';
 import {
   CUSTOM_FIELD_CATALOG,
   DBACKUP2_TRACKERS,
+  SCUTECH_STATUS_CATALOG,
   getActivityNameById,
   getStatusMetadataById,
   isIssueStatusResolvedOrClosed,
   scrubSecretFromText,
+  toPublicStatusDto,
 } from '../constants.js';
 
 export class RedmineHttpError extends Error {
@@ -54,6 +56,7 @@ export class ScutechRedmineClient {
 
     this._cachedCurrentUser = null;
     this._cachedVersions = null;
+    this._cachedStatuses = null; // { expiresAt, value: StatusDto[], byId: Map<number, StatusDto> }
     this._sprintPoolCache = new Map(); // cacheKey -> { expiresAt, value }
     this._inFlightPools = new Map(); // cacheKey -> Promise
     this._issueByIdCache = new Map(); // numericIssueId -> { expiresAt, raw }
@@ -61,12 +64,15 @@ export class ScutechRedmineClient {
     this._knownUserNames = new Map(); // numericUserId -> displayName
   }
 
-  invalidateCaches() {
+  invalidateCaches({ includeMetadata = false } = {}) {
     this._cacheEpoch += 1;
     this._sprintPoolCache.clear();
     this._inFlightPools.clear();
     this._issueByIdCache.clear();
     this._cachedVersions = null;
+    if (includeMetadata) {
+      this._cachedStatuses = null;
+    }
   }
 
   rememberUser(userObj) {
@@ -524,6 +530,72 @@ export class ScutechRedmineClient {
   }
 
   /**
+   * Dynamically fetches live Redmine issue statuses (`GET issue_statuses.json`), normalizing each
+   * with semantic `columnKey` and upstream `is_closed`. Gracefully falls back to `SCUTECH_STATUS_CATALOG`
+   * if upstream returns 403/404 or fails.
+   */
+  async getIssueStatuses({ forceRefresh = false } = {}) {
+    const now = this.nowFn();
+    if (this._cachedStatuses && this._cachedStatuses.expiresAt > now && !forceRefresh) {
+      return this._cachedStatuses.value;
+    }
+    try {
+      const { data } = await this.requestJson('issue_statuses.json');
+      const rawStatuses = Array.isArray(data?.issue_statuses) ? data.issue_statuses : null;
+      if (rawStatuses && rawStatuses.length > 0) {
+        const seen = new Set();
+        const normalized = [];
+        const byId = new Map();
+        for (const s of rawStatuses) {
+          const sid = Number(s?.id);
+          if (!Number.isInteger(sid) || sid <= 0 || seen.has(sid)) continue;
+          seen.add(sid);
+          const dto = toPublicStatusDto(
+            getStatusMetadataById(sid, String(s?.name || ''), {
+              isClosed: typeof s?.is_closed === 'boolean' ? s.is_closed : undefined,
+            })
+          );
+          normalized.push(dto);
+          byId.set(sid, dto);
+        }
+        if (normalized.length > 0) {
+          this._cachedStatuses = {
+            expiresAt: this.nowFn() + this.config.cacheTtlMs,
+            value: normalized,
+            byId,
+          };
+          return normalized;
+        }
+      }
+    } catch {
+      // Graceful fallback to verified static catalog
+    }
+    const fallback = SCUTECH_STATUS_CATALOG.map(toPublicStatusDto);
+    this._cachedStatuses = {
+      expiresAt: this.nowFn() + this.config.cacheTtlMs,
+      value: fallback,
+      byId: new Map(fallback.map((dto) => [dto.id, dto])),
+    };
+    return fallback;
+  }
+
+  /**
+   * Resolves raw issue status metadata using explicit `rawStatus.is_closed` when present,
+   * falling back to cached upstream `issue_statuses.json` metadata before static semantics.
+   */
+  resolveStatusMetadata(rawStatus) {
+    const sid = Number(rawStatus?.id);
+    const cached = this._cachedStatuses?.byId?.get(sid);
+    const isClosed =
+      typeof rawStatus?.is_closed === 'boolean'
+        ? rawStatus.is_closed
+        : cached
+          ? cached.isClosed
+          : undefined;
+    return getStatusMetadataById(rawStatus?.id, rawStatus?.name, { isClosed });
+  }
+
+  /**
    * Normalizes raw Redmine `custom_fields` array by numeric `cf.id` (immune to trailing spaces like `cf_146` `"Reopened 原因 "`).
    */
   normalizeCustomFields(rawCustomFields) {
@@ -603,7 +675,7 @@ export class ScutechRedmineClient {
   mapRawIssueToSummary(rawIssue, currentUserId, myHoursByIssue = new Map()) {
     const customFields = this.normalizeCustomFields(rawIssue.custom_fields);
     const assignees = this.buildAssigneesList(rawIssue, customFields, currentUserId);
-    const statusMeta = getStatusMetadataById(rawIssue.status?.id, rawIssue.status?.name);
+    const statusMeta = this.resolveStatusMetadata(rawIssue.status);
 
     return {
       id: Number(rawIssue.id),

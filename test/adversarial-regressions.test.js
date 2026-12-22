@@ -988,4 +988,434 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
     pendingResolvers[3].reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
     await r4;
   });
+
+  await t.test('T-28: 8-status semantics without fake IDs, dynamic issue_statuses discovery & isClosed propagation, and strict statusIds/statusColumn filtering', async () => {
+    const { getStatusMetadataById, resolveStatusAlias } = await import('../src/constants.js');
+    const { createRedminePluginRuntime } = await import('../src/index.js');
+
+    // 1. Extended statuses map to 'review' by name while resolveStatusAlias never returns fake numeric IDs
+    assert.equal(resolveStatusAlias('Testable'), null);
+    assert.equal(resolveStatusAlias('Mergable'), null);
+    assert.equal(resolveStatusAlias('Verified'), null);
+    for (const [id, name, expectedZh] of [
+      [11, 'Testable', '待测试'],
+      [12, 'Verified', '已验证'],
+      [13, 'Mergable', '待合入'],
+      [14, 'Mergeable', '待合入'],
+    ]) {
+      const meta = getStatusMetadataById(id, name);
+      assert.equal(meta.id, id);
+      assert.equal(meta.columnKey, 'review');
+      assert.equal(meta.displayLabelZh, expectedZh);
+      assert.equal(meta.isClosed, false);
+    }
+
+    // 2. Dynamic issue_statuses.json discovery, invalid/dup filtering, custom is_closed propagation into mapRawIssueToSummary & doneCount
+    let failStatuses = false;
+    const mockIssues = [
+      { id: 1, project: { id: 13 }, tracker: { id: 6, name: 'Task' }, status: { id: 1, name: 'New' }, subject: 'S1' },
+      { id: 2, project: { id: 13 }, tracker: { id: 6, name: 'Task' }, status: { id: 11, name: 'Testable' }, subject: 'S2' },
+      { id: 3, project: { id: 13 }, tracker: { id: 6, name: 'Task' }, status: { id: 13, name: 'Mergable' }, subject: 'S3' },
+      { id: 4, project: { id: 13 }, tracker: { id: 6, name: 'Task' }, status: { id: 19, name: 'Rejected' }, subject: 'S4' }, // no is_closed on issue payload!
+    ];
+    let wokeSessionWorkspace = null;
+    const rt = createRedminePluginRuntime(
+      { baseUrl: 'http://127.0.0.1:19997/redmine/', apiKey: 'secret_t28_key' },
+      {
+        resolveSession: (sid) => (sid === 'wake-dsh-uuid' && wokeSessionWorkspace ? { workspaceRoot: wokeSessionWorkspace } : null),
+        fetchImpl: async (url, init = {}) => {
+          const u = new URL(String(url));
+          const json = (obj) => new Response(JSON.stringify(obj), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          if (init.method === 'PUT' && /\/issues\/\d+\.json$/.test(u.pathname)) {
+            return new Response(null, { status: 204 });
+          }
+          if (u.pathname.endsWith('/users/current.json')) {
+            return json({ user: { id: 7, login: 'dev', firstname: '工', lastname: '张' } });
+          }
+          if (u.pathname.endsWith('/projects/13/versions.json')) {
+            return json({ versions: [{ id: 101, name: 'Sprint 1', status: 'open' }], total_count: 1 });
+          }
+          if (u.pathname.endsWith('/projects/dbackup2.json')) {
+            return json({ project: { id: 13, trackers: [{ id: 6, name: 'Task' }] } });
+          }
+          if (u.pathname.endsWith('/issue_statuses.json')) {
+            if (failStatuses) return new Response('Forbidden', { status: 403 });
+            return json({
+              issue_statuses: [
+                { id: 1, name: 'New', is_closed: false },
+                { id: 1, name: 'DupNew', is_closed: false },
+                { id: -5, name: 'BadId', is_closed: false },
+                { id: 11, name: 'Testable', is_closed: false },
+                { id: 13, name: 'Mergable', is_closed: false },
+                { id: 19, name: 'Rejected', is_closed: true },
+              ],
+            });
+          }
+          if (u.pathname.endsWith('/time_entries.json')) {
+            return json({ time_entries: [], total_count: 0 });
+          }
+          if (u.pathname.endsWith('/issues.json')) {
+            return json({ issues: mockIssues, total_count: mockIssues.length, offset: 0, limit: 100 });
+          }
+          const detailMatch = /\/issues\/(\d+)\.json$/.exec(u.pathname);
+          if (detailMatch) {
+            const found = mockIssues.find((x) => x.id === Number(detailMatch[1]));
+            return json({ issue: found });
+          }
+          return json({});
+        },
+      }
+    );
+
+    const boot = await rt.guardrails.getBootstrap();
+    assert.equal(boot.statuses.length, 4, 'Invalid & duplicate status IDs must be filtered');
+    assert.equal('aliases' in boot.statuses[0], false, 'Public status DTO must not expose internal aliases');
+    const rejStatus = boot.statuses.find((s) => s.id === 19);
+    assert.equal(rejStatus.isClosed, true);
+    assert.equal(rejStatus.columnKey, 'done');
+
+    // mapRawIssueToSummary inherits cached isClosed=true for #4 (Rejected) -> done column, doneCount, AND hierarchy subtreeProgress.done
+    const fullList = await rt.guardrails.listIssues({ versionId: 'all', scope: 'all', includeClosed: true, includeHierarchy: true });
+    const iss4 = fullList.issues.find((x) => x.id === 4);
+    assert.equal(iss4.status.isClosed, true);
+    assert.equal(iss4.status.columnKey, 'done');
+    assert.equal(fullList.sprintProgress.doneCount, 1);
+    const root4 = fullList.hierarchyRoots.find((n) => n.issue.id === 4);
+    assert.equal(root4.subtreeProgress.done, 1, 'Hierarchy subtreeProgress.done must respect dynamic isClosed=true');
+
+    // Finding 2 regression: putIssue() must NOT wipe _cachedStatuses, so Rejected stays isClosed=true / columnKey='done' after writes
+    await rt.client.putIssue(1, { notes: 'comment triggers invalidateCaches' });
+    const listAfterWrite = await rt.guardrails.listIssues({ versionId: 'all', scope: 'all', includeClosed: true });
+    const iss4AfterWrite = listAfterWrite.issues.find((x) => x.id === 4);
+    assert.equal(iss4AfterWrite.status.isClosed, true, 'putIssue must not wipe dynamic status metadata');
+    assert.equal(iss4AfterWrite.status.columnKey, 'done');
+    assert.equal(listAfterWrite.sprintProgress.doneCount, 1);
+
+    // Finding 5 regression: server _matchesQuery must match English & Chinese status names (Mergable / 待测试)
+    const searchMergable = await rt.guardrails.listIssues({ versionId: 'all', scope: 'all', q: 'mergable' });
+    assert.deepEqual(searchMergable.issues.map((x) => x.id), [3]);
+    const searchTestableZh = await rt.guardrails.listIssues({ versionId: 'all', scope: 'all', q: '待测试' });
+    assert.deepEqual(searchTestableZh.issues.map((x) => x.id), [2]);
+
+    // statusColumn=review matches Testable & Mergable even after issue_statuses.json degrades to 403
+    failStatuses = true;
+    rt.client.invalidateCaches({ includeMetadata: true });
+    const fallbackBoot = await rt.guardrails.getBootstrap();
+    assert.equal(fallbackBoot.statuses.length, 6, '403 issue_statuses.json must fall back cleanly to 6-item catalog');
+    const reviewOnly = await rt.guardrails.listIssues({ versionId: 'all', scope: 'all', statusColumn: 'review' });
+    assert.deepEqual(reviewOnly.issues.map((x) => x.id).sort((a, b) => a - b), [2, 3]);
+
+    // Strict 400 validation via HTTP handler for malformed statusIds / statusColumn
+    const invokeGet = async (urlPath) => {
+      let statusCode = 0;
+      const chunks = [];
+      await rt.httpHandler(
+        { method: 'GET', url: urlPath, headers: { host: '127.0.0.1:3000' }, socket: { remoteAddress: '127.0.0.1' } },
+        {
+          writableEnded: false,
+          setHeader() {},
+          writeHead(code) { statusCode = code; },
+          end(buf) {
+            if (buf) chunks.push(Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf)));
+            this.writableEnded = true;
+          },
+        }
+      );
+      return { statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+    };
+    const badIds = await invokeGet('/api/redmine/issues?statusIds=2,abc');
+    assert.equal(badIds.statusCode, 400);
+    assert.equal(badIds.body.code, 'INVALID_PARAMS');
+    const badCol = await invokeGet('/api/redmine/issues?statusColumn=bogus');
+    assert.equal(badCol.statusCode, 400);
+    assert.equal(badCol.body.code, 'INVALID_PARAMS');
+    const okIds = await invokeGet('/api/redmine/issues?statusIds=11,13');
+    assert.equal(okIds.statusCode, 200);
+    assert.deepEqual(okIds.body.issues.map((x) => x.id).sort((a, b) => a - b), [2, 3]);
+
+    // Unregistered DSH sessionId on issue detail & session binding GET must NOT fail with 404 SESSION_NOT_FOUND!
+    const detailWithIdleSession = await invokeGet('/api/redmine/issues/2?includeSubtree=0&sessionId=idle-dsh-uuid-999');
+    assert.equal(detailWithIdleSession.statusCode, 200, 'Idle/unregistered DSH sessionId must not block issue detail with 404');
+    assert.equal(detailWithIdleSession.body.issue.id, 2);
+    assert.equal(detailWithIdleSession.body.issue.triageNote.storageMode, 'memory_fallback');
+
+    const bindingWithIdleSession = await invokeGet('/api/redmine/sessions/wake-dsh-uuid/binding');
+    assert.equal(bindingWithIdleSession.statusCode, 200, 'Companion bar GET binding must initialize cleanly for idle DSH session');
+    assert.equal(bindingWithIdleSession.body.projection.boundIssue, null);
+    assert.equal(bindingWithIdleSession.body.projection.hasWorkspace, false);
+
+    // Finding 3 regression: once idle session wakes up with a real workspaceRoot, resolveSessionRecord must upgrade it
+    wokeSessionWorkspace = '/tmp/dsh-woke-workspace';
+    assert.equal(
+      rt.projections.getWorkspaceRootForSession('wake-dsh-uuid'),
+      '/tmp/dsh-woke-workspace',
+      'Idle session cached with workspaceRoot:null must upgrade once host session wakes up'
+    );
+    const bindingAfterWake = await invokeGet('/api/redmine/sessions/wake-dsh-uuid/binding');
+    assert.equal(bindingAfterWake.body.projection.hasWorkspace, true);
+    rt.dispose();
+  });
+
+  await t.test('T-29: OverlayStack internal scroll guard, detail drawer loading/abort/error/retry focus preservation, and multi-select status filter state machine', async () => {
+    const { RedmineWorkbenchView } = await import('../web/views/workbench.js');
+
+    // 1. OverlayStackController ignores scroll originating inside listbox container, dismisses on outside scroll
+    const winListeners = new Map();
+    const fakeDoc = { activeElement: null, addEventListener: () => {}, removeEventListener: () => {} };
+    const fakeWin = {
+      addEventListener: (tName, fn) => winListeners.set(tName, fn),
+      removeEventListener: (tName) => winListeners.delete(tName),
+    };
+    const innerChild = { id: 'inner-opt' };
+    const anchorTrigger = { id: 'status-trigger-btn' };
+    const siblingScroller = {
+      id: 'main-stage-scroller',
+      contains: (el) => el === siblingScroller, // does NOT contain anchorTrigger
+    };
+    const ancestorScroller = {
+      id: 'ancestor-scroller',
+      contains: (el) => el === ancestorScroller || el === anchorTrigger,
+    };
+    const menuContainer = {
+      contains: (el) => {
+        if (el === fakeWin) {
+          throw new TypeError("Failed to execute 'contains' on 'Node': parameter 1 is not of type 'Node'.");
+        }
+        return el === menuContainer || el === innerChild;
+      },
+    };
+    const stack = new OverlayStackController(fakeDoc, fakeWin);
+    let closedCount = 0;
+    stack.push({
+      id: 'menu-status',
+      containerEl: menuContainer,
+      triggerEl: anchorTrigger,
+      dismissOnViewportChange: true,
+      onClose: () => { closedCount += 1; },
+    });
+    winListeners.get('scroll')({ type: 'scroll', target: menuContainer });
+    winListeners.get('scroll')({ type: 'scroll', target: innerChild });
+    winListeners.get('scroll')({ type: 'scroll', target: siblingScroller });
+    assert.equal(closedCount, 0, 'Scrolling inside listbox or unrelated sibling scroller must NOT dismiss overlay');
+    // Finding 1 regression: window.resize with target=window must NOT call Node.contains(window) and MUST dismiss overlay cleanly
+    winListeners.get('resize')({ type: 'resize', target: fakeWin });
+    assert.equal(closedCount, 1, 'window.resize must dismiss overlay without throwing TypeError');
+
+    stack.push({
+      id: 'menu-status',
+      containerEl: menuContainer,
+      triggerEl: anchorTrigger,
+      dismissOnViewportChange: true,
+      onClose: () => { closedCount += 1; },
+    });
+    winListeners.get('scroll')({ type: 'scroll', target: ancestorScroller });
+    assert.equal(closedCount, 2, 'Scrolling an ancestor of triggerEl must dismiss overlay');
+    stack.dispose();
+
+    // 2. Detail drawer: includeSubtree=false, immediate loading state, abort previous, error/retry preserving original trigger
+    const detailCalls = [];
+    const listCalls = [];
+    let detailResolvers = [];
+    let listAutoResolve = true;
+    const stubIssuesActive = [
+      { id: 101, subject: 'Alpha', tracker: { id: 6, name: 'Task' }, status: { id: 2, name: 'In progress', displayLabelZh: '进行中', columnKey: 'doing', isClosed: false, isOnHold: false }, assignees: [], customFields: { cf_56: '' }, mySprintSpentHours: 1, issueTotalSpentHours: 1 },
+      { id: 102, subject: 'Beta', tracker: { id: 6, name: 'Task' }, status: { id: 13, name: 'Mergable', displayLabelZh: '待合入', columnKey: 'review', isClosed: false, isOnHold: false }, assignees: [], customFields: { cf_56: '' }, mySprintSpentHours: 1, issueTotalSpentHours: 1 },
+    ];
+    const stubIssuesAll = [
+      ...stubIssuesActive,
+      { id: 103, subject: 'Gamma', tracker: { id: 6, name: 'Task' }, status: { id: 5, name: 'Closed', displayLabelZh: '已关闭', columnKey: 'done', isClosed: true, isOnHold: false }, assignees: [], customFields: { cf_56: '' }, mySprintSpentHours: 1, issueTotalSpentHours: 1 },
+    ];
+    const mockApi = {
+      getBootstrap: async () => ({
+        configured: true,
+        openVersions: [{ id: 101, name: 'Sprint 1', status: 'open' }],
+        archivedVersionsCount: 0,
+        trackers: [{ id: 6, name: 'Task' }],
+        statuses: [
+          { id: 2, name: 'In progress', displayLabelZh: '进行中', columnKey: 'doing', isClosed: false, isOnHold: false },
+          { id: 13, name: 'Mergable', displayLabelZh: '待合入', columnKey: 'review', isClosed: false, isOnHold: false },
+          { id: 5, name: 'Closed', displayLabelZh: '已关闭', columnKey: 'done', isClosed: true, isOnHold: false },
+        ],
+        activities: [],
+        containerIssues: [],
+        activeDaySummary: { spentOn: '2026-12-22', loggedHours: 0, quotaHours: 8, gapHours: 8, entries: [] },
+      }),
+      listIssues: async (opts) => {
+        listCalls.push(opts);
+        let items = opts.includeClosed ? stubIssuesAll : stubIssuesActive;
+        if (opts.statusColumn) items = items.filter((x) => x.status.columnKey === opts.statusColumn);
+        if (opts.statusIds?.length) items = items.filter((x) => opts.statusIds.includes(x.status.id));
+        return {
+          issues: items,
+          trackerCounts: { 0: items.length, 6: items.length },
+          sprintProgress: { doneCount: items.filter((x) => x.status.isClosed).length, totalCount: items.length },
+          hierarchyRoots: [],
+        };
+      },
+      getIssueDetail: (id, opts) => {
+        detailCalls.push({ id, opts });
+        if (!listAutoResolve) {
+          return new Promise((resolve, reject) => {
+            detailResolvers.push({ id, resolve, reject });
+          });
+        }
+        return Promise.resolve({ issue: { ...stubIssuesActive[0], id, allowedStatuses: [], journals: [], attachments: [], relations: [], triageNote: { storageMode: 'memory_fallback', contentMd: '' } } });
+      },
+    };
+
+    const docListeners = new Map();
+    const fakeMount = {
+      ownerDocument: {
+        activeElement: null,
+        addEventListener: (tName, fn) => {
+          if (!docListeners.has(tName)) docListeners.set(tName, new Set());
+          docListeners.get(tName).add(fn);
+        },
+        removeEventListener: (tName, fn) => docListeners.get(tName)?.delete(fn),
+      },
+      innerHTML: '',
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    const wb = new RedmineWorkbenchView({ mountEl: fakeMount, apiClient: mockApi });
+    await wb.init();
+    assert.equal(listCalls.length, 1);
+    assert.equal(listCalls[0].includeClosed, false);
+
+    // Detail loading, abort, error, and retry preserving original trigger
+    listAutoResolve = false;
+    const origTrigger = { name: 'card-101-btn', focus: () => {} };
+    const d1 = wb.openIssueDetail(101, origTrigger);
+    assert.equal(wb.state.detailLoading, true);
+    assert.equal(wb.state.detailIssueId, 101);
+    assert.equal(detailCalls[0].opts.includeSubtree, false, 'Workbench detail open must not request unused subtree');
+    assert.ok(wb._renderDetailPanel().includes('data-role="detail-panel"'), 'Loading state must render detail-panel aside');
+
+    // Click #102 while #101 in flight -> aborts #101
+    const origTrigger2 = { name: 'card-102-btn', focus: () => {} };
+    const d2 = wb.openIssueDetail(102, origTrigger2);
+    assert.equal(detailCalls[0].opts.signal.aborted, true, 'Rapid second detail click must abort previous detail fetch');
+    detailResolvers[0].reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    await d1;
+    // Fail #102 -> drawer renders retry panel without throwing
+    detailResolvers[1].reject(new Error('上游超时'));
+    await d2;
+    assert.equal(wb.state.detailLoading, false);
+    assert.equal(wb.state.detailError, '上游超时');
+    assert.ok(wb._renderDetailPanel().includes('data-action="retry-detail"'));
+    // Retry preserves origTrigger2!
+    const dRetry = wb.openIssueDetail(102, null, { preserveTrigger: true });
+    assert.equal(wb._detailTriggerEl, origTrigger2, 'retry-detail must preserve original card trigger');
+    detailResolvers[2].resolve({ issue: { ...stubIssuesActive[1], allowedStatuses: [], journals: [], attachments: [], relations: [], triageNote: { storageMode: 'memory_fallback', contentMd: '' } } });
+    await dRetry;
+    assert.equal(wb.state.activeDetail.id, 102);
+    wb.closeIssueDetail();
+
+    // 3. Multi-select status filter: active -> custom isolate (0 network) -> toggle closed (1 network) -> active -> hierarchy (includeClosed=false, no closed leak!)
+    const callsBeforeFilter = listCalls.length;
+    wb.state.statusFilterMode = 'custom';
+    wb.state.selectedStatusIds = new Set([13]);
+    await wb._applyStatusFilterChange();
+    assert.equal(listCalls.length, callsBeforeFilter, 'Filtering active Mergable status must make 0 network calls');
+    assert.deepEqual(wb.getFilteredIssues().map((x) => x.id), [102]);
+
+    // Local English status search matches Mergable
+    wb.state.statusFilterMode = 'active';
+    wb.state.selectedStatusIds.clear();
+    wb.state.searchQuery = 'mergable';
+    assert.deepEqual(wb.getFilteredIssues().map((x) => x.id), [102]);
+    wb.state.searchQuery = '';
+
+    // Switch to 'all' (needs closed) while !loadedIncludeClosed -> 1 network call with includeClosed=true
+    wb.state.statusFilterMode = 'all';
+    await wb._applyStatusFilterChange();
+    assert.equal(listCalls.length, callsBeforeFilter + 1);
+    assert.equal(listCalls[listCalls.length - 1].includeClosed, true);
+    assert.equal(wb.state.loadedIncludeClosed, true);
+
+    // Switch back to 'active' in kanban (0 network) then enter hierarchy -> MUST send includeClosed=false (no drift!)
+    wb.state.statusFilterMode = 'active';
+    await wb._applyStatusFilterChange();
+    assert.equal(listCalls.length, callsBeforeFilter + 1, 'Returning to active from loaded all pool makes 0 network calls');
+
+    wb.state.viewMode = 'hierarchy';
+    wb.state.statusFilterMode = 'review';
+    await wb.reloadIssues();
+    const hierCall = listCalls[listCalls.length - 1];
+    assert.equal(hierCall.includeClosed, false, 'Hierarchy under review/active must NOT leak includeClosed=true');
+    assert.equal(hierCall.statusColumn, 'review');
+    assert.equal(wb.state.serverStatusFilterKey, 'col:review');
+    assert.equal(wb.state.issues.length, 1);
+
+    // Leaving narrowed hierarchy back to kanban: even if restore fails leaving serverStatusFilterKey='col:review',
+    // switching status filter in kanban MUST reload full pool instead of locally filtering the truncated pool (Finding 4a)
+    wb.state.viewMode = 'kanban';
+    wb.state.statusFilterMode = 'active';
+    const callsBeforeStaleRecover = listCalls.length;
+    await wb._applyStatusFilterChange();
+    assert.equal(listCalls.length, callsBeforeStaleRecover + 1, 'Non-empty serverStatusFilterKey in kanban must force server reload');
+    assert.equal(wb.state.serverStatusFilterKey, '');
+    assert.equal(wb.state.issues.length, 2);
+    assert.equal(wb._getAvailableStatuses().length, 3, 'Persistent discovered status map must retain all 3 statuses');
+
+    // Finding 6a regression: opening detail with triggerEl=null (CompanionBar) must NOT retain previous card trigger
+    const companionBtn = { name: 'companion-open-btn', focus: () => {}, closest: () => null };
+    fakeMount.ownerDocument.activeElement = companionBtn;
+    listAutoResolve = true;
+    await wb.openIssueDetail(101, null);
+    assert.equal(wb._detailTriggerEl, companionBtn, 'CompanionBar open with null triggerEl captures activeElement outside drawer');
+    wb.closeIssueDetail();
+
+    // Finding 6b regression: ArrowDown / ArrowUp navigates custom role="listbox" options
+    let focusedOption = null;
+    const opt1 = { focus: () => { focusedOption = 'opt1'; } };
+    const opt2 = { focus: () => { focusedOption = 'opt2'; } };
+    const fakeMenuBox = { querySelectorAll: () => [opt1, opt2] };
+    opt1.getAttribute = () => null;
+    opt1.closest = (sel) => (sel === '[data-menu-box]' ? fakeMenuBox : null);
+    opt2.getAttribute = () => null;
+    opt2.closest = (sel) => (sel === '[data-menu-box]' ? fakeMenuBox : null);
+    let prevented = false;
+    wb._handleDelegatedKeyDown({ key: 'ArrowDown', target: opt1, preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(focusedOption, 'opt2');
+    wb._handleDelegatedKeyDown({ key: 'ArrowUp', target: opt2, preventDefault: () => {} });
+    assert.equal(focusedOption, 'opt1');
+
+    // Finding 4b regression: rapid async status toggles must NOT allow aborted older reload to steal focus back
+    let lastFocusedStatusId = null;
+    const origQuerySelector = fakeMount.querySelector;
+    fakeMount.querySelector = (sel) => {
+      const m = /data-status-id="(\d+)"/.exec(String(sel || ''));
+      if (m) return { focus: () => { lastFocusedStatusId = Number(m[1]); } };
+      return origQuerySelector ? origQuerySelector(sel) : null;
+    };
+    const origListIssues = mockApi.listIssues;
+    const asyncPending = [];
+    mockApi.listIssues = (opts) =>
+      new Promise((resolve, reject) => {
+        asyncPending.push({ opts, resolve, reject });
+      });
+    wb.state.openMenuId = 'status';
+    wb.state.viewMode = 'hierarchy';
+    const pFirst = wb._applyStatusFilterChange({ refocusStatusId: 13 });
+    assert.equal(lastFocusedStatusId, 13, 'Synchronous pre-fetch render must restore focus immediately');
+    const pSecond = wb._applyStatusFilterChange({ refocusStatusId: 5 });
+    assert.equal(lastFocusedStatusId, 5, 'Newer toggle must focus status 5 immediately');
+    // Abort first request -> must NOT overwrite focus back to 13!
+    asyncPending[0].reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    await pFirst;
+    assert.equal(lastFocusedStatusId, 5, 'Aborted older reload must NOT steal focus back to status 13');
+    asyncPending[1].resolve({ issues: stubIssuesActive, trackerCounts: { 0: 2, 6: 2 }, sprintProgress: { doneCount: 0, totalCount: 2 }, hierarchyRoots: [] });
+    await pSecond;
+    assert.equal(lastFocusedStatusId, 5, 'Active newer reload restores focus to status 5');
+    mockApi.listIssues = origListIssues;
+    fakeMount.querySelector = origQuerySelector;
+
+    wb.dispose();
+    assert.equal(docListeners.get('click')?.size, 0, 'dispose() must remove document outside-click listener');
+  });
 });
