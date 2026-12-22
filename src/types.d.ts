@@ -1,6 +1,7 @@
 // TypeScript contract definitions for dsh-redmine (v1.1 live-calibrated specification)
 
 export type WorkbenchThemeMode = 'auto' | 'light' | 'dark';
+export type AutoRefreshMinutes = 0 | 1 | 5 | 10 | 15;
 
 export interface RedminePluginConfig {
   baseUrl: string;
@@ -11,6 +12,9 @@ export interface RedminePluginConfig {
   allowInsecureTls?: boolean;
   krokiBaseUrl?: string;
   theme?: WorkbenchThemeMode;
+  autoRefreshMinutes?: AutoRefreshMinutes;
+  desktopNotifications?: boolean;
+  updateManifestUrl?: string;
   cacheTtlMs: number;
   dailyQuota: {
     monToThuHours: number;
@@ -22,7 +26,7 @@ export interface RedminePluginConfig {
 
 export type KnownScutechStatusId = 1 | 2 | 3 | 4 | 5 | 17 | (number & {});
 export type KanbanColumnKey = 'todo' | 'doing' | 'review' | 'done';
-export type AssigneeScope = 'sole' | 'collab' | 'all';
+export type AssigneeScope = 'sole' | 'collab' | 'watched' | 'reported' | 'all';
 export type TriageReadiness = 'needs-info' | 'diagnose-first' | 'plan-ready' | 'review-ready' | 'no-code';
 export type ChangeProposalFlag = 'yes' | 'no' | 'unknown';
 export type NormalizedRelationType =
@@ -78,6 +82,7 @@ export interface RedmineIssueSummaryDto {
   };
   priority: { id: number; name: string };
   version?: { id: number; name: string };
+  author?: { id: number; name: string; isMe: boolean };
   assignees: RedmineAssigneeDto[];
   parentId: number | null;
   customFields: IssueCustomFieldsDto;
@@ -207,8 +212,35 @@ export interface WeeklyBackfillSuggestionDto {
   reason: string;
 }
 
+export interface CredentialStorageStatusDto {
+  available: boolean;
+  writable: boolean;
+  hasStoredRecord: boolean;
+  recordKey: string;
+  error?: string;
+}
+
+export interface ActivityDigestItemDto {
+  id: number;
+  subject: string;
+  status: RedmineIssueSummaryDto['status'];
+  updatedOnUtc: string;
+  actorName: string;
+  summaryKind: 'status' | 'comment' | 'status_and_comment' | 'updated';
+  roleHint: 'assigned' | 'watched' | 'reported';
+}
+
+export interface ActivityDigestResponseDto {
+  serverTimeIso: string;
+  items: ActivityDigestItemDto[];
+}
+
 export interface BootstrapResponseDto {
   theme?: WorkbenchThemeMode;
+  autoRefreshMinutes?: AutoRefreshMinutes;
+  desktopNotifications?: boolean;
+  pluginVersion?: string;
+  credentialStorage?: CredentialStorageStatusDto;
   currentUser: { id: number; login: string; name: string };
   openVersions: Array<{ id: number; name: string; status: 'open'; dueDate?: string }>;
   archivedVersionsCount: number;

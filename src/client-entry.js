@@ -10,6 +10,23 @@
 const NS = 'dsh-redmine';
 const SETTINGS_NS = 'dsh-redmine';
 
+const BADGE_GLOBAL_CSS = `
+.rm-nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  background: var(--rm-accent-primary, var(--dsh-accent-primary, hsl(210 92% 66%)));
+  color: var(--rm-text-on-accent, var(--dsh-text-on-accent, hsl(222 30% 8%)));
+}
+`;
+
 const CLIENT_EXTRA_CSS = `
 .rm-dsh-host-frame {
   display: flex;
@@ -111,7 +128,19 @@ const DICTS = {
     fieldBaseUrl: 'Redmine 服务地址 (baseUrl)',
     helpBaseUrl: '留空时回退 REDMINE_BASE_URL 环境变量或默认 https://redmine.scutech.com/redmine/（自动保留 /redmine/ 子路径）。',
     fieldApiKey: 'Redmine API 密钥 (apiKey)',
-    helpApiKey: '仅驻留服务端内存，绝不向前端或日志明文回显。留空时回退读取 REDMINE_API_KEY 环境变量。',
+    helpApiKey: '优先保存至本机 DSH 凭据存储（~/.dsh/.credentials.yaml，0600 权限且跨 Desktop/Web 共享），绝不明文回显。留空时回退 REDMINE_API_KEY 环境变量。',
+    fieldAutoRefreshTitle: '新动态后台检测周期 (autoRefreshMinutes)',
+    helpAutoRefresh: '默认每 5 分钟轻量检测指派/关注/提报单据变更并在侧栏显示角标；窗口隐藏时自动暂停，断网自动退避。',
+    refreshOff: '关闭',
+    fieldDesktopNotif: '检测到新动态时发送系统桌面通知（单轮多条自动合并为 1 条）',
+    savedPrefs: '偏好设置已保存并即时生效。',
+    updateSectionTitle: '插件版本与在线更新',
+    updateCheck: '检查更新',
+    updateChecking: '正在检查更新...',
+    updateApply: '立即升级',
+    updateApplying: '正在升级并等待热重载...',
+    updateCopySwitch: '复制 Git 安装命令',
+    updateCopied: '已复制切换命令，可在 DSH 插件发现页添加索引或使用该命令安装。',
     fieldProjectId: '默认项目 ID (defaultProjectId)',
     fieldProjectKey: '默认项目标识 (defaultProjectKey)',
     fieldQaId: '默认测试负责人 ID (defaultQaAssigneeId)',
@@ -148,7 +177,19 @@ const DICTS = {
     fieldBaseUrl: 'Redmine Base URL (baseUrl)',
     helpBaseUrl: 'Leave blank to use REDMINE_BASE_URL or default https://redmine.scutech.com/redmine/.',
     fieldApiKey: 'Redmine API Key (apiKey)',
-    helpApiKey: 'Stored server-side only and never echoed. Leave blank to fall back to REDMINE_API_KEY.',
+    helpApiKey: 'Stored in local DSH credential store (~/.dsh/.credentials.yaml, mode 0600, shared across Desktop/Web) and never echoed. Falls back to REDMINE_API_KEY.',
+    fieldAutoRefreshTitle: 'Activity Auto-Refresh Interval (autoRefreshMinutes)',
+    helpAutoRefresh: 'Checks assigned/watched/reported updates in background with sidebar badge; pauses when hidden and backs off when offline.',
+    refreshOff: 'Off',
+    fieldDesktopNotif: 'Send aggregated desktop notification on new updates (requires permission)',
+    savedPrefs: 'Preferences saved and applied live.',
+    updateSectionTitle: 'Plugin Version & Online Updates',
+    updateCheck: 'Check for updates',
+    updateChecking: 'Checking...',
+    updateApply: 'Upgrade now',
+    updateApplying: 'Upgrading and waiting for reload...',
+    updateCopySwitch: 'Copy Git install spec',
+    updateCopied: 'Copied Git install spec.',
     fieldProjectId: 'Default Project ID (defaultProjectId)',
     fieldProjectKey: 'Default Project Key (defaultProjectKey)',
     fieldQaId: 'Default QA Assignee ID (defaultQaAssigneeId)',
@@ -196,6 +237,269 @@ function resolveEffectiveTheme(mode) {
 function parseNonNegativeNumber(raw, fallback) {
   const n = Number(raw);
   return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function normalizeAutoRefreshMinutes(raw) {
+  const n = Number(raw ?? 5);
+  return n === 0 || n === 1 || n === 5 || n === 10 || n === 15 ? n : 5;
+}
+
+function createActivityMonitor({ configBridge, onSelectPanel }) {
+  let state = Object.freeze({ unreadItems: [], unreadCount: 0 });
+  const listeners = new Set();
+  const seenByIssue = new Map(); // issueId -> updatedOnUtc string
+  let baselineDone = false;
+  let cursorIso = '';
+  let timerId = null;
+  let activeAbort = null;
+  let inFlight = false;
+  let lastAttemptAt = 0;
+  let lastIntervalMs = 0;
+  let backoffMs = 0;
+  let started = false;
+  let unsubConfig = null;
+  let onVisChange = null;
+
+  const emit = () => {
+    for (const fn of listeners) {
+      try {
+        fn();
+      } catch {
+        // ignore listener failure
+      }
+    }
+  };
+
+  const setUnread = (items) => {
+    state = Object.freeze({ unreadItems: items, unreadCount: items.length });
+    emit();
+  };
+
+  const getIntervalMs = () => {
+    const mins = normalizeAutoRefreshMinutes(configBridge?.getSnapshot?.()?.value?.autoRefreshMinutes);
+    return mins > 0 ? mins * 60_000 : 0;
+  };
+
+  const isDesktopNotifEnabled = () => Boolean(configBridge?.getSnapshot?.()?.value?.desktopNotifications);
+
+  const clearTimer = () => {
+    if (timerId !== null) {
+      if (typeof clearTimeout === 'function') clearTimeout(timerId);
+      timerId = null;
+    }
+  };
+
+  const abortInFlight = () => {
+    if (activeAbort) {
+      try {
+        activeAbort.abort();
+      } catch {
+        // ignore abort error
+      }
+      activeAbort = null;
+    }
+  };
+
+  const scheduleNext = (customDelayMs = null) => {
+    clearTimer();
+    if (!started || typeof setTimeout !== 'function') return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const baseMs = getIntervalMs();
+    if (baseMs <= 0) return;
+    const delay =
+      typeof customDelayMs === 'number' && Number.isFinite(customDelayMs)
+        ? Math.max(0, customDelayMs)
+        : backoffMs > 0
+          ? Math.min(30 * 60_000, backoffMs)
+          : baseMs;
+    timerId = setTimeout(() => {
+      timerId = null;
+      void pollOnce();
+    }, delay);
+  };
+
+  const pollOnce = async () => {
+    if (!started || inFlight) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const baseMs = getIntervalMs();
+    if (baseMs <= 0) return;
+    inFlight = true;
+    lastAttemptAt = Date.now();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    activeAbort = controller;
+    try {
+      const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+      const digest = await api.getActivityDigest({ since: cursorIso, signal: controller?.signal });
+      if (!started) return;
+      backoffMs = 0;
+      const items = Array.isArray(digest?.items) ? digest.items : [];
+      if (digest?.serverTimeIso) {
+        cursorIso = digest.serverTimeIso;
+      }
+      if (!baselineDone) {
+        baselineDone = true;
+        for (const it of items) {
+          seenByIssue.set(Number(it.id), String(it.updatedOnUtc || ''));
+        }
+        return;
+      }
+
+      const fresh = [];
+      for (const it of items) {
+        const id = Number(it.id);
+        const prevTs = seenByIssue.get(id) || '';
+        const nextTs = String(it.updatedOnUtc || '');
+        if (!prevTs || nextTs > prevTs) {
+          fresh.push(it);
+        }
+      }
+
+      if (fresh.length > 0) {
+        const mergedMap = new Map(state.unreadItems.map((x) => [Number(x.id), x]));
+        for (const it of fresh) {
+          mergedMap.set(Number(it.id), it);
+        }
+        const merged = [...mergedMap.values()].sort(
+          (a, b) => Date.parse(b.updatedOnUtc || 0) - Date.parse(a.updatedOnUtc || 0)
+        );
+        setUnread(merged);
+
+        if (
+          isDesktopNotifEnabled() &&
+          typeof Notification !== 'undefined' &&
+          Notification.permission === 'granted'
+        ) {
+          try {
+            const first = fresh[0];
+            const body =
+              fresh.length === 1
+                ? `#${first.id} ${first.subject}`
+                : `#${first.id} ${first.subject} 等 ${fresh.length} 条工单有新动态`;
+            const note = new Notification('Redmine 工作台有新动态', { body });
+            note.onclick = () => {
+              try {
+                window.focus?.();
+                onSelectPanel?.();
+              } catch {
+                // ignore
+              }
+            };
+          } catch {
+            // ignore notification errors in unsupported hosts
+          }
+        }
+      }
+    } catch (err) {
+      if (!started || err?.name === 'AbortError') return;
+      const base = Math.max(60_000, getIntervalMs() || 60_000);
+      backoffMs = backoffMs > 0 ? Math.min(30 * 60_000, backoffMs * 2) : base * 2;
+    } finally {
+      if (activeAbort === controller) {
+        activeAbort = null;
+      }
+      inFlight = false;
+      if (started) {
+        scheduleNext();
+      }
+    }
+  };
+
+  return {
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    getSnapshot: () => state,
+    markIssueRead(issueId) {
+      const id = Number(issueId);
+      const target = state.unreadItems.find((x) => Number(x.id) === id);
+      if (target?.updatedOnUtc) {
+        seenByIssue.set(id, String(target.updatedOnUtc));
+      }
+      const next = state.unreadItems.filter((x) => Number(x.id) !== id);
+      if (next.length !== state.unreadItems.length) {
+        setUnread(next);
+      }
+    },
+    markAllRead() {
+      for (const it of state.unreadItems) {
+        if (it?.updatedOnUtc) {
+          seenByIssue.set(Number(it.id), String(it.updatedOnUtc));
+        }
+      }
+      if (state.unreadItems.length > 0) {
+        setUnread([]);
+      }
+    },
+    recordOwnMutation(issueId, updatedOnUtc) {
+      const id = Number(issueId);
+      if (Number.isInteger(id) && id > 0 && updatedOnUtc) {
+        seenByIssue.set(id, String(updatedOnUtc));
+        const next = state.unreadItems.filter((x) => Number(x.id) !== id);
+        if (next.length !== state.unreadItems.length) {
+          setUnread(next);
+        }
+      }
+    },
+    start() {
+      if (started) return;
+      started = true;
+      lastIntervalMs = getIntervalMs();
+      if (configBridge && typeof configBridge.subscribe === 'function') {
+        unsubConfig = configBridge.subscribe(() => {
+          const nextMs = getIntervalMs();
+          if (nextMs !== lastIntervalMs) {
+            lastIntervalMs = nextMs;
+            backoffMs = 0;
+            clearTimer();
+            if (nextMs <= 0) {
+              abortInFlight();
+            } else if (!inFlight) {
+              scheduleNext();
+            }
+          }
+        });
+      }
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        onVisChange = () => {
+          if (document.hidden) {
+            clearTimer();
+            return;
+          }
+          const intervalMs = getIntervalMs();
+          if (intervalMs <= 0) return;
+          const requiredWait = backoffMs > 0 ? Math.min(30 * 60_000, backoffMs) : Math.max(60_000, intervalMs);
+          const elapsed = Date.now() - lastAttemptAt;
+          if (elapsed >= requiredWait) {
+            const jitter = Math.floor(Math.random() * 2000);
+            scheduleNext(jitter);
+          } else {
+            scheduleNext(requiredWait - elapsed);
+          }
+        };
+        document.addEventListener('visibilitychange', onVisChange);
+      }
+      if (typeof setTimeout === 'function' && lastIntervalMs > 0 && (typeof document === 'undefined' || !document.hidden)) {
+        timerId = setTimeout(() => {
+          timerId = null;
+          void pollOnce();
+        }, 3000);
+      }
+    },
+    dispose() {
+      started = false;
+      clearTimer();
+      abortInFlight();
+      if (unsubConfig) {
+        unsubConfig();
+        unsubConfig = null;
+      }
+      if (onVisChange && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisChange);
+        onVisChange = null;
+      }
+    },
+  };
 }
 
 function createConfigBridge() {
@@ -291,7 +595,7 @@ function makeClientPlugin(React) {
     return h('style', null, `${TOKENS_CSS}\n${CLIENT_EXTRA_CSS}`);
   }
 
-  function EmbeddedWorkbench({ ctx, sessionId, mainActive, configBridge, onOpenSettings }) {
+  function EmbeddedWorkbench({ ctx, sessionId, mainActive, configBridge, activityMonitor, onOpenSettings }) {
     const companionRef = React.useRef(null);
     const workbenchRef = React.useRef(null);
     const wbInstanceRef = React.useRef(null);
@@ -302,6 +606,10 @@ function makeClientPlugin(React) {
     const saveRevision = React.useSyncExternalStore(
       configBridge ? configBridge.subscribe : () => () => {},
       configBridge ? configBridge.getSaveRevision : () => 0
+    );
+    const activitySnap = React.useSyncExternalStore(
+      activityMonitor ? activityMonitor.subscribe : () => () => {},
+      activityMonitor ? activityMonitor.getSnapshot : () => ({ unreadItems: [], unreadCount: 0 })
     );
     const configuredTheme = normalizeClientThemeMode(configSnap?.value?.theme);
     const effectiveTheme = resolveEffectiveTheme(configuredTheme);
@@ -336,8 +644,14 @@ function makeClientPlugin(React) {
         themeOverride: mountThemeMode !== 'auto',
         themeManagedExternally: true,
         onOpenSettings,
+        onOwnIssueMutation: (issueId, updatedOnUtc) => activityMonitor?.recordOwnMutation(issueId, updatedOnUtc),
+        onMarkActivityRead: () => activityMonitor?.markAllRead(),
+        onMarkActivityIssueRead: (issueId) => activityMonitor?.markIssueRead(issueId),
       });
       wbInstanceRef.current = workbench;
+      if (activityMonitor) {
+        workbench.setActivityItems(activityMonitor.getSnapshot().unreadItems);
+      }
 
       let companion = null;
       if (sessionId && companionRef.current) {
@@ -390,6 +704,12 @@ function makeClientPlugin(React) {
     }, [configuredTheme]);
 
     React.useEffect(() => {
+      if (wbInstanceRef.current && typeof wbInstanceRef.current.setActivityItems === 'function') {
+        wbInstanceRef.current.setActivityItems(activitySnap?.unreadItems || []);
+      }
+    }, [activitySnap]);
+
+    React.useEffect(() => {
       if (!mainActive) return undefined;
       const onKey = (event) => {
         if (event.key !== 'Escape' || event.defaultPrevented) return;
@@ -439,36 +759,78 @@ function makeClientPlugin(React) {
     const [krokiBaseUrl, setKrokiBaseUrl] = React.useState(() => String(val.krokiBaseUrl ?? ''));
     const [allowInsecureTls, setAllowInsecureTls] = React.useState(() => Boolean(val.allowInsecureTls));
     const [themeMode, setThemeMode] = React.useState(() => normalizeClientThemeMode(val.theme));
+    const [autoRefreshMinutes, setAutoRefreshMinutes] = React.useState(() =>
+      normalizeAutoRefreshMinutes(val.autoRefreshMinutes)
+    );
+    const [desktopNotifications, setDesktopNotifications] = React.useState(() => Boolean(val.desktopNotifications));
     const [monToThu, setMonToThu] = React.useState(() => String(val.dailyQuota?.monToThuHours ?? 8));
     const [friday, setFriday] = React.useState(() => String(val.dailyQuota?.fridayHours ?? 6));
     const [weekend, setWeekend] = React.useState(() => String(val.dailyQuota?.weekendHours ?? 0));
+
+    const [credStorage, setCredStorage] = React.useState({
+      available: false,
+      writable: false,
+      hasStoredRecord: false,
+      recordKey: 'dsh-redmine/default',
+    });
+    const [pluginVersion, setPluginVersion] = React.useState('');
+    const [updateInfo, setUpdateInfo] = React.useState(null);
+    const [checkingUpdate, setCheckingUpdate] = React.useState(false);
+    const [applyingUpdate, setApplyingUpdate] = React.useState(false);
+    const [updateMsg, setUpdateMsg] = React.useState('');
+
+    const mountedRef = React.useRef(true);
+    React.useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+      };
+    }, []);
 
     const [saving, setSaving] = React.useState(false);
     const [saveMsg, setSaveMsg] = React.useState('');
     const [connStatus, setConnStatus] = React.useState('');
     const [testing, setTesting] = React.useState(false);
 
+    const loadCredentialStatus = React.useCallback(async () => {
+      try {
+        const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const status = await apiClient.getCredentialsStatus();
+        if (!mountedRef.current) return status;
+        if (status?.pluginVersion) setPluginVersion(String(status.pluginVersion));
+        if (status?.credentialStorage) {
+          setCredStorage(status.credentialStorage);
+          setHasStoredKey(Boolean(status.credentialStorage.hasStoredRecord || status.configSource === 'settings' || val.apiKey));
+        }
+        return status;
+      } catch {
+        return null;
+      }
+    }, [val.apiKey]);
+
     React.useEffect(() => {
       setBaseUrl(String(val.baseUrl ?? ''));
-      setHasStoredKey(Boolean(val.apiKey));
       setProjectId(String(val.defaultProjectId ?? 13));
       setProjectKey(String(val.defaultProjectKey ?? 'dbackup2'));
       setQaId(String(val.defaultQaAssigneeId ?? 0));
       setKrokiBaseUrl(String(val.krokiBaseUrl ?? ''));
       setAllowInsecureTls(Boolean(val.allowInsecureTls));
       setThemeMode(normalizeClientThemeMode(val.theme));
+      setAutoRefreshMinutes(normalizeAutoRefreshMinutes(val.autoRefreshMinutes));
+      setDesktopNotifications(Boolean(val.desktopNotifications));
       setMonToThu(String(val.dailyQuota?.monToThuHours ?? 8));
       setFriday(String(val.dailyQuota?.fridayHours ?? 6));
       setWeekend(String(val.dailyQuota?.weekendHours ?? 0));
     }, [
       val.baseUrl,
-      val.apiKey,
       val.defaultProjectId,
       val.defaultProjectKey,
       val.defaultQaAssigneeId,
       val.krokiBaseUrl,
       val.allowInsecureTls,
       val.theme,
+      val.autoRefreshMinutes,
+      val.desktopNotifications,
       val.dailyQuota?.monToThuHours,
       val.dailyQuota?.fridayHours,
       val.dailyQuota?.weekendHours,
@@ -480,13 +842,26 @@ function makeClientPlugin(React) {
       try {
         const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
         const boot = await apiClient.getBootstrap();
+        if (boot?.pluginVersion) setPluginVersion(String(boot.pluginVersion));
+        if (boot?.credentialStorage) {
+          setCredStorage(boot.credentialStorage);
+          setHasStoredKey(Boolean(boot.credentialStorage.hasStoredRecord || boot.configSource === 'settings'));
+        } else {
+          setHasStoredKey(Boolean(val.apiKey || boot?.configSource === 'settings'));
+        }
         if (boot.configured === false) {
           setConnStatus(boot.configMessage || '尚未配置 Redmine API 密钥。');
         } else {
           const userLabel = boot.currentUser?.name || boot.currentUser?.login || `ID ${boot.currentUser?.id || ''}`;
-          const srcLabel = boot.configSource === 'env' ? '环境变量' : '插件设置';
+          const srcMap = {
+            credentials: 'DSH 凭据存储 (~/.dsh/.credentials.yaml)',
+            'credentials-ref': 'DSH 凭据引用',
+            env: '环境变量',
+            settings: '旧版插件配置',
+          };
+          const srcLabel = srcMap[boot.configSource] || '插件设置';
           setConnStatus(
-            `连接正常：当前用户 ${userLabel}，活跃版本 ${boot.openVersions?.length ?? 0} 个，配置来源：${srcLabel}（${boot.baseUrl || ''}）`
+            `连接正常：当前用户 ${userLabel}，活跃版本 ${boot.openVersions?.length ?? 0} 个，凭据来源：${srcLabel}（${boot.baseUrl || ''}）`
           );
         }
       } catch (err) {
@@ -494,15 +869,16 @@ function makeClientPlugin(React) {
       } finally {
         setTesting(false);
       }
-    }, [t]);
+    }, [t, val.apiKey]);
 
     React.useEffect(() => {
-      runConnectionCheck();
-    }, [runConnectionCheck]);
+      void loadCredentialStatus();
+      void runConnectionCheck();
+    }, [loadCredentialStatus, runConnectionCheck]);
 
     const handleSave = async (event) => {
       if (event) event.preventDefault();
-      if (!writable || !form) return;
+      if (!writable && !credStorage.writable) return;
       setSaving(true);
       setSaveMsg('');
       try {
@@ -515,6 +891,8 @@ function makeClientPlugin(React) {
         const normProjectKey = projectKey.trim() || 'dbackup2';
         const normKroki = krokiBaseUrl.trim();
         const normTheme = normalizeClientThemeMode(themeMode);
+        const normRefresh = normalizeAutoRefreshMinutes(autoRefreshMinutes);
+        const normNotif = Boolean(desktopNotifications);
 
         const prevBaseUrl = String(val.baseUrl ?? '').trim();
         const prevPid = Math.max(1, parseInt(String(val.defaultProjectId ?? 13), 10) || 13);
@@ -526,9 +904,10 @@ function makeClientPlugin(React) {
         const prevFri = parseNonNegativeNumber(val.dailyQuota?.fridayHours ?? 6, 6);
         const prevWk = parseNonNegativeNumber(val.dailyQuota?.weekendHours ?? 0, 0);
 
-        const nonThemeChanged =
+        const hasNewApiKey = Boolean(apiKeyInput.trim());
+        const nonUiChanged =
           normBaseUrl !== prevBaseUrl ||
-          Boolean(apiKeyInput.trim()) ||
+          hasNewApiKey ||
           pidNum !== prevPid ||
           normProjectKey !== prevProjectKey ||
           qaNum !== prevQa ||
@@ -538,30 +917,62 @@ function makeClientPlugin(React) {
           fri !== prevFri ||
           wk !== prevWk;
 
-        await form.set('theme', normTheme);
-        if (nonThemeChanged) {
-          await form.set('baseUrl', normBaseUrl);
-          if (apiKeyInput.trim()) {
-            await form.set('apiKey', apiKeyInput.trim());
-            setApiKeyInput('');
-            setHasStoredKey(true);
+        if (writable && form) {
+          await form.set('theme', normTheme);
+          await form.set('autoRefreshMinutes', normRefresh);
+          await form.set('desktopNotifications', normNotif);
+        }
+
+        if (nonUiChanged) {
+          if (hasNewApiKey) {
+            const trimmedKey = apiKeyInput.trim();
+            const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+            let savedToHostCreds = false;
+            try {
+              const credRes = await apiClient.saveCredentials(trimmedKey);
+              savedToHostCreds = true;
+              if (credRes?.credentialStorage) {
+                setCredStorage(credRes.credentialStorage);
+              }
+              if (writable && form) {
+                if (typeof form.unset === 'function') {
+                  await form.unset('apiKey').catch(() => form.set('apiKey', ''));
+                } else {
+                  await form.set('apiKey', '');
+                }
+              }
+            } catch (credErr) {
+              if (credErr?.status === 503 && credErr?.payload?.code === 'CREDENTIALS_UNAVAILABLE' && writable && form) {
+                await form.set('apiKey', trimmedKey);
+              } else {
+                throw credErr;
+              }
+            }
+            if (savedToHostCreds || (writable && form)) {
+              setApiKeyInput('');
+              setHasStoredKey(true);
+            }
           }
-          await form.set('defaultProjectId', pidNum);
-          await form.set('defaultProjectKey', normProjectKey);
-          await form.set('defaultQaAssigneeId', qaNum);
-          await form.set('allowInsecureTls', Boolean(allowInsecureTls));
-          await form.set('krokiBaseUrl', normKroki);
-          await form.set('dailyQuota', {
-            monToThuHours: mth,
-            fridayHours: fri,
-            weekendHours: wk,
-            quotaOverrides: val.dailyQuota?.quotaOverrides || {},
-          });
+          if (writable && form) {
+            await form.set('baseUrl', normBaseUrl);
+            await form.set('defaultProjectId', pidNum);
+            await form.set('defaultProjectKey', normProjectKey);
+            await form.set('defaultQaAssigneeId', qaNum);
+            await form.set('allowInsecureTls', Boolean(allowInsecureTls));
+            await form.set('krokiBaseUrl', normKroki);
+            await form.set('dailyQuota', {
+              monToThuHours: mth,
+              fridayHours: fri,
+              weekendHours: wk,
+              quotaOverrides: val.dailyQuota?.quotaOverrides || {},
+            });
+          }
           setSaveMsg(t('saved'));
           configBridge.notifySaved();
+          await loadCredentialStatus();
           await runConnectionCheck();
         } else {
-          setSaveMsg(t('savedTheme'));
+          setSaveMsg(t('savedPrefs'));
         }
       } catch (err) {
         setSaveMsg(`${t('saveFailed')} ${err?.message || ''}`.trim());
@@ -571,19 +982,156 @@ function makeClientPlugin(React) {
     };
 
     const handleClearKey = async () => {
-      if (!writable || !form) return;
+      if (!writable && !credStorage.writable) return;
       setSaving(true);
       try {
-        await form.set('apiKey', '');
+        const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        try {
+          const credRes = await apiClient.clearCredentials();
+          if (credRes?.credentialStorage) {
+            setCredStorage(credRes.credentialStorage);
+          }
+        } catch (credErr) {
+          if (!(credErr?.status === 503 && credErr?.payload?.code === 'CREDENTIALS_UNAVAILABLE')) {
+            throw credErr;
+          }
+        }
+        if (writable && form) {
+          if (typeof form.unset === 'function') {
+            await form.unset('apiKey').catch(() => form.set('apiKey', ''));
+          } else {
+            await form.set('apiKey', '');
+          }
+        }
         setApiKeyInput('');
         setHasStoredKey(false);
-        setSaveMsg('已清空插件内保存的 API 密钥（如环境变量存在则自动回退）。');
+        setSaveMsg('已清空保存的 API 密钥（如环境变量存在则自动回退）。');
         configBridge.notifySaved();
+        await loadCredentialStatus();
         await runConnectionCheck();
       } catch (err) {
         setSaveMsg(`${t('saveFailed')} ${err?.message || ''}`.trim());
       } finally {
         setSaving(false);
+      }
+    };
+
+    const handleToggleDesktopNotif = async (checked) => {
+      if (checked && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+        try {
+          const perm = await Notification.requestPermission();
+          if (perm !== 'granted') {
+            setDesktopNotifications(false);
+            setSaveMsg('系统通知权限未授予，已保持仅应用内角标提醒。');
+            return;
+          }
+        } catch {
+          setDesktopNotifications(false);
+          return;
+        }
+      }
+      setDesktopNotifications(Boolean(checked));
+    };
+
+    const handleCheckUpdate = async () => {
+      setCheckingUpdate(true);
+      setUpdateMsg('');
+      try {
+        const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const info = await apiClient.checkPluginUpdate();
+        setUpdateInfo(info);
+        if (!info.updateAvailable) {
+          setUpdateMsg(`当前已是最新版本 v${info.currentVersion}。`);
+        } else {
+          setUpdateMsg(`发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}）。`);
+        }
+      } catch (err) {
+        setUpdateMsg(`检查更新失败：${err?.message || String(err)}`);
+      } finally {
+        setCheckingUpdate(false);
+      }
+    };
+
+    const handleApplyUpdate = async () => {
+      if (!updateInfo?.latestVersion) return;
+      setApplyingUpdate(true);
+      setUpdateMsg(t('updateApplying'));
+      const targetVersion = updateInfo.latestVersion;
+      const markUpgraded = (msg) => {
+        if (!mountedRef.current) return;
+        setPluginVersion(targetVersion);
+        setUpdateInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                currentVersion: targetVersion,
+                updateAvailable: false,
+                canSelfUpdate: false,
+              }
+            : null
+        );
+        setUpdateMsg(msg);
+      };
+      try {
+        let shouldPollReload = false;
+        try {
+          const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+          const res = await apiClient.applyPluginUpdate({ expectedVersion: targetVersion });
+          if (!mountedRef.current) return;
+          if (res.restartRequired) {
+            markUpgraded(`升级至 v${targetVersion} 已完成，需要重启 DSH 后生效。`);
+            return;
+          }
+          if (!res.updated) {
+            setUpdateMsg(res.error?.message || '升级未成功，已保留旧版本。');
+            return;
+          }
+          markUpgraded(`已成功热升级至 v${targetVersion}，请刷新页面以加载最新界面。`);
+          return;
+        } catch (err) {
+          if (!mountedRef.current) return;
+          // Only poll HMR reload when the request aborted/dropped or route briefly returned 404
+          if (!err?.status || err.status === 404) {
+            shouldPollReload = true;
+          } else {
+            setUpdateMsg(`升级失败：${err?.message || String(err)}`);
+            return;
+          }
+        }
+        if (shouldPollReload) {
+          const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+          for (let attempt = 0; attempt < 12; attempt += 1) {
+            await new Promise((r) => setTimeout(r, 1500));
+            if (!mountedRef.current) return;
+            try {
+              const status = await apiClient.getCredentialsStatus();
+              if (!mountedRef.current) return;
+              if (status?.pluginVersion === targetVersion) {
+                markUpgraded(`已成功热升级至 v${targetVersion}，请刷新页面以加载最新界面。`);
+                return;
+              }
+            } catch {
+              // keep polling during reload window
+            }
+          }
+          if (mountedRef.current) {
+            setUpdateMsg(`升级请求已发送，请刷新页面确认版本 v${targetVersion}。`);
+          }
+        }
+      } finally {
+        if (mountedRef.current) {
+          setApplyingUpdate(false);
+        }
+      }
+    };
+
+    const handleCopySwitchSpec = async () => {
+      if (!updateInfo?.switchSpec) return;
+      try {
+        await navigator.clipboard?.writeText(updateInfo.switchSpec);
+        setUpdateMsg(t('updateCopied'));
+      } catch {
+        setUpdateMsg(`Git 安装地址：${updateInfo.switchSpec}`);
       }
     };
 
@@ -658,7 +1206,7 @@ function makeClientPlugin(React) {
               className: 'rm-input',
               style: { flex: '1 1 260px' },
               value: apiKeyInput,
-              disabled: !writable || saving,
+              disabled: (!writable && !credStorage.writable) || saving,
               autoComplete: 'off',
               placeholder: hasStoredKey ? '已保存密钥（留空保持不变，输入新值可覆盖）' : '输入个人 Redmine API Access Key',
               onChange: (e) => setApiKeyInput(e.target.value),
@@ -666,7 +1214,7 @@ function makeClientPlugin(React) {
             hasStoredKey &&
               h(
                 'button',
-                { type: 'button', className: 'rm-btn', disabled: !writable || saving, onClick: handleClearKey },
+                { type: 'button', className: 'rm-btn', disabled: (!writable && !credStorage.writable) || saving, onClick: handleClearKey },
                 t('clearApiKey')
               )
           ),
@@ -764,6 +1312,47 @@ function makeClientPlugin(React) {
         h(
           'div',
           { className: 'rm-settings-field' },
+          h('span', { className: 'rm-settings-label' }, t('fieldAutoRefreshTitle')),
+          h(
+            'div',
+            { className: 'rm-settings-row', role: 'group', 'aria-label': t('fieldAutoRefreshTitle') },
+            [
+              [0, t('refreshOff')],
+              [1, '1 分钟'],
+              [5, '5 分钟'],
+              [10, '10 分钟'],
+              [15, '15 分钟'],
+            ].map(([mins, label]) =>
+              h(
+                'button',
+                {
+                  key: mins,
+                  type: 'button',
+                  className: `rm-btn${autoRefreshMinutes === mins ? ' rm-btn-active' : ''}`,
+                  'aria-pressed': String(autoRefreshMinutes === mins),
+                  disabled: !writable || saving,
+                  onClick: () => setAutoRefreshMinutes(mins),
+                },
+                label
+              )
+            )
+          ),
+          h('span', { className: 'rm-settings-help' }, t('helpAutoRefresh')),
+          h(
+            'label',
+            { className: 'rm-settings-row', style: { cursor: 'pointer', marginTop: '4px' } },
+            h('input', {
+              type: 'checkbox',
+              checked: desktopNotifications,
+              disabled: !writable || saving || autoRefreshMinutes === 0,
+              onChange: (e) => handleToggleDesktopNotif(e.target.checked),
+            }),
+            h('span', { className: 'rm-settings-help' }, t('fieldDesktopNotif'))
+          )
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-field' },
           h('span', { className: 'rm-settings-label' }, t('fieldQuotaTitle')),
           h(
             'div',
@@ -834,7 +1423,7 @@ function makeClientPlugin(React) {
           { className: 'rm-settings-row' },
           h(
             'button',
-            { type: 'submit', className: 'rm-btn rm-btn-primary', disabled: !writable || saving },
+            { type: 'submit', className: 'rm-btn rm-btn-primary', disabled: (!writable && !credStorage.writable) || saving },
             saving ? t('saving') : t('save')
           ),
           h(
@@ -844,6 +1433,76 @@ function makeClientPlugin(React) {
           )
         ),
         saveMsg && h('div', { className: 'rm-settings-status', role: 'status' }, saveMsg)
+      ),
+      h(
+        'div',
+        { className: 'rm-settings-card' },
+        h(
+          'div',
+          { className: 'rm-settings-row', style: { justifyContent: 'space-between' } },
+          h(
+            'div',
+            null,
+            h('h3', { style: { margin: 0, fontSize: '15px' } }, t('updateSectionTitle')),
+            h(
+              'span',
+              { className: 'rm-settings-help' },
+              pluginVersion ? `当前已安装版本：v${pluginVersion}` : '读取版本中...'
+            )
+          ),
+          h(
+            'div',
+            { className: 'rm-settings-row' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'rm-btn',
+                disabled: checkingUpdate || applyingUpdate,
+                onClick: handleCheckUpdate,
+              },
+              checkingUpdate ? t('updateChecking') : t('updateCheck')
+            ),
+            updateInfo?.canSelfUpdate &&
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rm-btn rm-btn-primary',
+                  disabled: applyingUpdate,
+                  onClick: handleApplyUpdate,
+                },
+                applyingUpdate ? t('updateApplying') : `${t('updateApply')} (v${updateInfo.latestVersion})`
+              ),
+            updateInfo?.updateAvailable &&
+              !updateInfo?.canSelfUpdate &&
+              updateInfo?.switchSpec &&
+              h(
+                'button',
+                { type: 'button', className: 'rm-btn', onClick: handleCopySwitchSpec },
+                t('updateCopySwitch')
+              )
+          )
+        ),
+        updateMsg && h('div', { className: 'rm-settings-status', role: 'status' }, updateMsg),
+        updateInfo?.release?.notes &&
+          h(
+            'pre',
+            {
+              className: 'rm-code',
+              style: {
+                margin: 0,
+                padding: '10px 12px',
+                borderRadius: '6px',
+                background: 'var(--rm-bg-canvas)',
+                border: '1px solid var(--rm-border-subtle)',
+                whiteSpace: 'pre-wrap',
+                maxHeight: '180px',
+                overflowY: 'auto',
+              },
+            },
+            updateInfo.release.notes
+          )
       )
     );
   }
@@ -855,10 +1514,35 @@ function makeClientPlugin(React) {
         const dispose = ctx.locale.register(NS, DICTS);
         return typeof dispose === 'function' ? dispose : undefined;
       });
+      ctx.effect(() => {
+        if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function') {
+          return undefined;
+        }
+        const styleEl = document.createElement('style');
+        styleEl.setAttribute('data-dsh-redmine-badge', '1');
+        styleEl.textContent = BADGE_GLOBAL_CSS;
+        document.head.appendChild(styleEl);
+        return () => {
+          styleEl.remove?.();
+        };
+      });
       const t = ctx.locale.bind(NS);
       const configBridge = createConfigBridge();
       ctx.inject(['configForms'], (child) => {
         child.effect(() => configBridge.connect(child.configForms.get(SETTINGS_NS)));
+      });
+
+      const activityMonitor = createActivityMonitor({
+        configBridge,
+        onSelectPanel: () => {
+          if (typeof ctx?.layout?.selectPanel === 'function') {
+            ctx.layout.selectPanel('dsh-redmine');
+          }
+        },
+      });
+      ctx.effect(() => {
+        activityMonitor.start();
+        return () => activityMonitor.dispose();
       });
 
       const openSettingsSection = () => {
@@ -888,6 +1572,13 @@ function makeClientPlugin(React) {
         return h(RedmineIcon, { size: props?.size || 18 });
       }
 
+      function SidebarBadge() {
+        const snap = React.useSyncExternalStore(activityMonitor.subscribe, activityMonitor.getSnapshot);
+        if (!snap || snap.unreadCount <= 0) return null;
+        const label = snap.unreadCount > 99 ? '99+' : String(snap.unreadCount);
+        return h('span', { className: 'rm-nav-badge', 'aria-hidden': 'true' }, label);
+      }
+
       function Main(props) {
         const sessionId =
           typeof props?.useSessions === 'function'
@@ -903,6 +1594,7 @@ function makeClientPlugin(React) {
           sessionId,
           mainActive: activePanel === 'dsh-redmine',
           configBridge,
+          activityMonitor,
           onOpenSettings: openSettingsSection,
         });
       }
@@ -913,6 +1605,7 @@ function makeClientPlugin(React) {
           sessionId: props?.sessionId || null,
           mainActive: false,
           configBridge,
+          activityMonitor,
           onOpenSettings: openSettingsSection,
         });
       }
@@ -920,6 +1613,7 @@ function makeClientPlugin(React) {
       const entries = [
         [{ name: 'settings.section', id: 'dsh-redmine', order: 70, label: () => t('settingsTitle') }, Settings],
         [{ name: 'sidebar.panellist', id: 'dsh-redmine', order: 70, label: () => t('title') }, Sidebar],
+        [{ name: 'sidebar.panellist.trailing', id: 'dsh-redmine', order: 70 }, SidebarBadge],
         [{ name: 'main', key: 'dsh-redmine' }, Main],
         [{ name: 'conversation.view', id: 'dsh-redmine', order: 60, label: () => t('title') }, Conversation],
       ];

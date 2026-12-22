@@ -721,18 +721,31 @@ async function main() {
     await runAgentBrowser(['click', '[data-action="pick-version"][data-version-id="all"]']);
     await runAgentBrowser(['wait', '250']);
 
-    // 1.2 Scope dropdown: toggle-menu (scope) -> set-scope (collab -> sole)
+    // 1.2 Scope dropdown: toggle-menu (scope) -> set-scope (watched -> reported -> collab -> sole)
     await runAgentBrowser(['click', '[data-region="scope-trigger"]']);
     await runAgentBrowser(['wait', '[data-menu-box="scope"]']);
-    await runAgentBrowser(['click', '[data-action="set-scope"][data-scope="collab"]']);
+    await runAgentBrowser(['click', '[data-action="set-scope"][data-scope="watched"]']);
     markAction('set-scope');
     await runAgentBrowser(['wait', '200']);
     const scopeClosedAfterPick = await evalJson(`!document.querySelector('[data-menu-box="scope"]')`);
     assert.equal(scopeClosedAfterPick, true, 'Scope dropdown must close after picking scope');
     await runAgentBrowser(['click', '[data-region="scope-trigger"]']);
     await runAgentBrowser(['wait', '[data-menu-box="scope"]']);
+    await runAgentBrowser(['click', '[data-action="set-scope"][data-scope="reported"]']);
+    await runAgentBrowser(['wait', '200']);
+    await runAgentBrowser(['click', '[data-region="scope-trigger"]']);
+    await runAgentBrowser(['wait', '[data-menu-box="scope"]']);
     await runAgentBrowser(['click', '[data-action="set-scope"][data-scope="sole"]']);
     await runAgentBrowser(['wait', '200']);
+
+    // 1.2b Activity digest API & upstream-independent credentials status endpoint
+    const digestRes = await fetch(`${hostOrigin}/api/redmine/activity-digest`);
+    assert.equal(digestRes.status, 200, 'GET /api/redmine/activity-digest must return 200');
+    const credStatusRes = await fetch(`${hostOrigin}/api/redmine/credentials`);
+    assert.equal(credStatusRes.status, 200, 'GET /api/redmine/credentials must return 200');
+    const credStatusBody = await credStatusRes.json();
+    assert.ok(typeof credStatusBody.pluginVersion === 'string' && credStatusBody.pluginVersion.length > 0);
+    assert.equal(typeof credStatusBody.credentialStorage?.available, 'boolean');
 
     // 1.3 Status multi-select dropdown: ArrowDown/Up, set-status-preset, toggle-status-option, window.resize close
     await runAgentBrowser(['click', '[data-region="status-trigger"]']);
@@ -1126,6 +1139,40 @@ async function main() {
     })()`);
     assert.equal(embeddedCheck.overflow, false, 'DSH embedded host frame must not cause outer viewport scroll');
     assert.ok(embeddedCheck.detailWidth >= 400 && embeddedCheck.detailHeight >= 400);
+    await runAgentBrowser(['press', 'Escape']);
+    await runAgentBrowser(['wait', '100']);
+
+    // 4.1b Exercise unread activity dropdown (open-activity-issue & mark-activity-read) on embedded workbench
+    await evalJson(`(() => {
+      window.__e2eWorkbench.setActivityItems([
+        { id: 160000, subject: 'E2E 动态 #160000', status: { id: 1, name: 'New', displayLabelZh: '新建', columnKey: 'todo' }, updatedOnUtc: '2026-12-22T02:00:00Z', actorName: '李测', summaryKind: 'comment', roleHint: 'assigned' },
+        { id: 160001, subject: 'E2E 动态 #160001', status: { id: 2, name: 'In progress', displayLabelZh: '进行中', columnKey: 'doing' }, updatedOnUtc: '2026-12-22T02:01:00Z', actorName: '李测', summaryKind: 'status', roleHint: 'watched' },
+      ]);
+      return true;
+    })()`);
+    await runAgentBrowser(['wait', '[data-region="activity-trigger"]']);
+    await runAgentBrowser(['click', '[data-region="activity-trigger"]']);
+    await runAgentBrowser(['wait', '[data-menu-box="activity"]']);
+    await runAgentBrowser(['click', '[data-action="open-activity-issue"][data-issue-id="160000"]']);
+    markAction('open-activity-issue');
+    await runAgentBrowser(['wait', '[data-role="detail-panel"]']);
+    await runAgentBrowser(['press', 'Escape']);
+    await runAgentBrowser(['wait', '100']);
+    await runAgentBrowser(['click', '[data-region="activity-trigger"]']);
+    await runAgentBrowser(['wait', '[data-menu-box="activity"]']);
+    const survivesStatsRefresh = await evalJson(`(() => {
+      window.__e2eWorkbench._renderToolbarStats();
+      return Boolean(document.querySelector('[data-menu-box="activity"]'));
+    })()`);
+    assert.equal(survivesStatsRefresh, true, 'Activity dropdown must stay open across toolbar-stats updates');
+    await runAgentBrowser(['click', '[data-action="mark-activity-read"]']);
+    markAction('mark-activity-read');
+    await runAgentBrowser(['wait', '80']);
+    const activityCleared = await evalJson(`(() => {
+      const wrap = document.querySelector('[data-dropdown="activity"]');
+      return Boolean(wrap && wrap.hidden && getComputedStyle(wrap).display === 'none');
+    })()`);
+    assert.equal(activityCleared, true, 'mark-activity-read must visually hide persistent activity dropdown (display: none)');
 
     // 4.2 Unconfigured state -> open-redmine-settings + retry-bootstrap recovery
     liveApiKey = '';

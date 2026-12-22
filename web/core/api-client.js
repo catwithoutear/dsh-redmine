@@ -155,4 +155,37 @@ export class RedmineWorkbenchApiClient {
       jsonBody: payload,
     });
   }
+
+  getActivityDigest({ since = '', signal = undefined } = {}) {
+    const qs = since ? `?since=${encodeURIComponent(String(since))}` : '';
+    return this._request(`/activity-digest${qs}`, { signal });
+  }
+
+  getCredentialsStatus({ signal = undefined } = {}) {
+    return this._request('/credentials', { signal });
+  }
+
+  saveCredentials(apiKey) {
+    return this._request('/credentials', {
+      method: 'PUT',
+      jsonBody: { apiKey },
+    });
+  }
+
+  clearCredentials() {
+    return this._request('/credentials', {
+      method: 'DELETE',
+    });
+  }
+
+  checkPluginUpdate({ signal = undefined } = {}) {
+    return this._request('/update', { signal });
+  }
+
+  applyPluginUpdate({ expectedVersion = '' } = {}) {
+    return this._request('/update', {
+      method: 'POST',
+      jsonBody: { expectedVersion },
+    });
+  }
 }

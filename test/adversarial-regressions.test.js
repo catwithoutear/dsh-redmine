@@ -622,7 +622,13 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
     assert.equal(connectedFormNs, 'dsh-redmine');
     assert.deepEqual(
       registeredSlots.map((s) => `${s.opts.name}:${s.opts.id || s.opts.key}`).sort(),
-      ['conversation.view:dsh-redmine', 'main:dsh-redmine', 'settings.section:dsh-redmine', 'sidebar.panellist:dsh-redmine']
+      [
+        'conversation.view:dsh-redmine',
+        'main:dsh-redmine',
+        'settings.section:dsh-redmine',
+        'sidebar.panellist.trailing:dsh-redmine',
+        'sidebar.panellist:dsh-redmine',
+      ]
     );
   });
 
@@ -2210,5 +2216,392 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
 
     wb.dispose();
     assert.equal(mountListeners.get('pointerdown')?.size, 0, 'dispose() must remove pointerdown listener');
+  });
+
+  await t.test('T-33: v0.1.8 plugin updater, ctx.credentials 4-tier priority & auto-migration, watched/reported scopes, and activity-digest self-filter + 45s cache', async () => {
+    const { normalizePluginConfig, tryReadLiveConfig } = await import('../src/config.js');
+    const {
+      applyPluginUpdate,
+      checkForUpdate,
+      validateUpdateManifest,
+    } = await import('../src/adapters/plugin-updater.js');
+    const { ScutechRedmineClient } = await import('../src/adapters/scutech-redmine-client.js');
+    const { DomainGuardrailService } = await import('../src/domain/guardrail-service.js');
+
+    // 1. Plugin updater manifest validation & check/apply semantics
+    const validManifest = {
+      schema: 1,
+      name: 'dsh-redmine',
+      version: '0.1.9',
+      tag: 'v0.1.9',
+      commit: 'f'.repeat(40),
+      path: '',
+      engines: { dsh: '>=0.3.0-rc.1 <0.3.1-0' },
+      repository: 'https://github.com/catwithoutear/dsh-redmine',
+      publishedAt: '2026-12-22T08:00:00.000Z',
+      notes: 'Release v0.1.9',
+    };
+    const parsedManifest = validateUpdateManifest(validManifest);
+    assert.equal(parsedManifest.version, '0.1.9');
+    assert.throws(
+      () => validateUpdateManifest({ ...validManifest, repository: 'https://evil.example/catwithoutear/dsh-redmine' }),
+      /受信任仓库不匹配/
+    );
+    assert.throws(() => validateUpdateManifest({ ...validManifest, commit: 'not-a-sha' }), /40 位小写 SHA/);
+
+    const mockFetchManifest = async () =>
+      new Response(JSON.stringify(validManifest), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+    // Non-git (file:*.tgz) bundle -> canSelfUpdate: false, autoUpdateReason: 'not-git'
+    const nonGitCheck = await checkForUpdate({
+      currentVersion: '0.1.8',
+      manifestUrl: 'https://raw.githubusercontent.com/catwithoutear/dsh-plugins/main/updates/dsh-redmine.json',
+      fetchImpl: mockFetchManifest,
+      pluginManager: {
+        listBundles: async () => [{ name: 'dsh-redmine', update: undefined, source: 'file:/tmp/a.tgz' }],
+        updateBundle: async () => ({ result: { application: 'applied' } }),
+      },
+    });
+    assert.equal(nonGitCheck.updateAvailable, true);
+    assert.equal(nonGitCheck.canSelfUpdate, false);
+    assert.equal(nonGitCheck.autoUpdateReason, 'not-git');
+
+    // Git bundle -> canSelfUpdate: true + expectedVersion TOCTOU guard + updateBundle call
+    const appliedSpecs = [];
+    const gitPm = {
+      listBundles: async () => [
+        {
+          name: 'dsh-redmine',
+          update: 'git',
+          source: `git+https://github.com/catwithoutear/dsh-redmine.git#${'a'.repeat(40)}`,
+        },
+      ],
+      updateBundle: async (pkgName, ver, opts) => {
+        appliedSpecs.push({ pkgName, ver, spec: opts.spec });
+        return { step: 'apply', result: { application: 'applied' } };
+      },
+    };
+    const gitCheck = await checkForUpdate({
+      currentVersion: '0.1.8',
+      fetchImpl: mockFetchManifest,
+      pluginManager: gitPm,
+    });
+    assert.equal(gitCheck.canSelfUpdate, true);
+    await assert.rejects(
+      () =>
+        applyPluginUpdate({
+          currentVersion: '0.1.8',
+          expectedVersion: '0.1.8-wrong',
+          fetchImpl: mockFetchManifest,
+          pluginManager: gitPm,
+        }),
+      /期望 0\.1\.8-wrong/
+    );
+    const applyRes = await applyPluginUpdate({
+      currentVersion: '0.1.8',
+      expectedVersion: '0.1.9',
+      fetchImpl: mockFetchManifest,
+      pluginManager: gitPm,
+    });
+    assert.equal(applyRes.updated, true);
+    assert.equal(appliedSpecs.length, 1);
+    assert.equal(appliedSpecs[0].spec, `git+https://github.com/catwithoutear/dsh-redmine.git#${'f'.repeat(40)}`);
+
+    // 1b. Security hardening regressions (R1 Blocker 3): empty expectedVersion, redirect SSRF downgrade, empty source / subpath mismatch
+    await assert.rejects(
+      () =>
+        applyPluginUpdate({
+          currentVersion: '0.1.8',
+          expectedVersion: '',
+          fetchImpl: mockFetchManifest,
+          pluginManager: gitPm,
+        }),
+      (err) => err?.code === 'UPDATE_VERSION_REQUIRED' && err?.statusCode === 400
+    );
+    await assert.rejects(
+      () =>
+        checkForUpdate({
+          currentVersion: '0.1.8',
+          fetchImpl: async () =>
+            new Response(null, { status: 302, headers: { Location: 'http://169.254.169.254/latest/meta-data' } }),
+          pluginManager: gitPm,
+        }),
+      /拒绝不安全的更新清单重定向/
+    );
+    await assert.rejects(
+      () =>
+        checkForUpdate({
+          currentVersion: '0.1.8',
+          fetchImpl: async () =>
+            new Response(null, { status: 302, headers: { Location: 'http://127.0.0.1:8080/internal-admin' } }),
+          pluginManager: gitPm,
+        }),
+      /禁止从 HTTPS 降级到 HTTP/
+    );
+    const missingSourceCheck = await checkForUpdate({
+      currentVersion: '0.1.8',
+      fetchImpl: mockFetchManifest,
+      pluginManager: {
+        listBundles: async () => [{ name: 'dsh-redmine', update: 'git', source: '' }],
+        updateBundle: async () => ({ result: { application: 'applied' } }),
+      },
+    });
+    assert.equal(missingSourceCheck.canSelfUpdate, false);
+    assert.equal(missingSourceCheck.autoUpdateReason, 'origin-mismatch');
+    const subpathMismatchCheck = await checkForUpdate({
+      currentVersion: '0.1.8',
+      fetchImpl: mockFetchManifest,
+      pluginManager: {
+        listBundles: async () => [
+          {
+            name: 'dsh-redmine',
+            update: 'git',
+            source: `git+https://github.com/catwithoutear/dsh-redmine.git#${'a'.repeat(40)}&path:packages/evil`,
+          },
+        ],
+        updateBundle: async () => ({ result: { application: 'applied' } }),
+      },
+    });
+    assert.equal(subpathMismatchCheck.canSelfUpdate, false);
+    assert.equal(subpathMismatchCheck.autoUpdateReason, 'origin-mismatch');
+
+    // 2. 4-tier credential priority & fingerprint isolation for UI/notification prefs
+    const prevEnv = process.env.REDMINE_API_KEY;
+    try {
+      process.env.REDMINE_API_KEY = 'env_key_t33';
+      const c1 = normalizePluginConfig(
+        { apiKey: 'legacy_key', baseUrl: 'https://redmine.scutech.com/redmine/' },
+        { resolvedCredential: { recordKey: 'cred_record_key', refKey: 'cred_ref_key' } }
+      );
+      assert.equal(c1.apiKey, 'cred_record_key');
+      assert.equal(c1.configSource, 'credentials');
+
+      const c2 = normalizePluginConfig(
+        { apiKey: '', baseUrl: 'https://redmine.scutech.com/redmine/' },
+        { resolvedCredential: { recordKey: '', refKey: 'cred_ref_key' } }
+      );
+      assert.equal(c2.apiKey, 'cred_ref_key');
+      assert.equal(c2.configSource, 'credentials-ref');
+
+      const fpA = tryReadLiveConfig({
+        apiKey: 'k1',
+        autoRefreshMinutes: 5,
+        desktopNotifications: false,
+        theme: 'auto',
+      }).fingerprint;
+      const fpB = tryReadLiveConfig({
+        apiKey: 'k1',
+        autoRefreshMinutes: 15,
+        desktopNotifications: true,
+        theme: 'dark',
+      }).fingerprint;
+      assert.equal(fpA, fpB, 'Changing theme/autoRefreshMinutes/desktopNotifications must NOT change runtime fingerprint');
+    } finally {
+      if (prevEnv !== undefined) process.env.REDMINE_API_KEY = prevEnv;
+      else delete process.env.REDMINE_API_KEY;
+    }
+
+    // 3. watched & reported scopes query upstream watcher_id=me / author_id=me and preserve author DTO + activity-digest self-filter & 45s cache
+    const seenUrls = [];
+    let digestIssueCalls = 0;
+    let fakeNow = Date.parse('2026-12-22T08:00:00Z');
+    const client = new ScutechRedmineClient(
+      normalizePluginConfig({ baseUrl: 'http://127.0.0.1:19995/redmine/', apiKey: 'secret_t33' }),
+      {
+        nowFn: () => fakeNow,
+        fetchImpl: async (url) => {
+          const s = String(url);
+          seenUrls.push(s);
+          const u = new URL(s);
+          const j = (o) => new Response(JSON.stringify(o), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          if (u.pathname.endsWith('/users/current.json')) return j({ user: { id: 7, login: 'dev', firstname: '工', lastname: '张' } });
+          if (u.pathname.endsWith('/time_entries.json')) return j({ time_entries: [], total_count: 0 });
+          if (u.pathname.endsWith('/issue_statuses.json')) return j({ issue_statuses: [{ id: 2, name: 'In Progress', is_closed: false }] });
+          if (u.pathname.endsWith('/issues.json')) {
+            if (u.searchParams.has('updated_on')) digestIssueCalls += 1;
+            const issues = [
+              {
+                id: 881,
+                project: { id: 13 },
+                tracker: { id: 1, name: 'Bug' },
+                status: { id: 2, name: 'In Progress' },
+                author: { id: 7, name: '张工' },
+                assigned_to: { id: 9, name: '李测' },
+                subject: '我报告的单据',
+                updated_on: '2026-12-22T07:55:00Z',
+                custom_fields: [],
+              },
+              {
+                id: 882,
+                project: { id: 13 },
+                tracker: { id: 6, name: 'Task' },
+                status: { id: 2, name: 'In Progress' },
+                author: { id: 9, name: '李测' },
+                assigned_to: { id: 7, name: '张工' },
+                subject: '同事评论过的单据',
+                updated_on: '2026-12-22T07:58:00Z',
+                custom_fields: [],
+              },
+            ];
+            return j({ issues, total_count: issues.length, offset: 0, limit: 100 });
+          }
+          if (u.pathname.endsWith('/issues/881.json')) {
+            return j({
+              issue: {
+                id: 881,
+                journals: [{ id: 1, user: { id: 7, name: '张工' }, notes: '我自己刚改的', details: [] }],
+              },
+            });
+          }
+          if (u.pathname.endsWith('/issues/882.json')) {
+            return j({
+              issue: {
+                id: 882,
+                journals: [{ id: 2, user: { id: 9, name: '李测' }, notes: '请复核', details: [] }],
+              },
+            });
+          }
+          return j({});
+        },
+      }
+    );
+
+    const svc = new DomainGuardrailService({ client, codec: new TextileMacroCodec(), nowFn: () => fakeNow });
+    const watchedRes = await svc.listIssues({ scope: 'watched', includeClosed: true });
+    assert.ok(seenUrls.some((u) => u.includes('watcher_id=me')), 'watched scope must send watcher_id=me');
+    assert.equal(watchedRes.issues[0].author?.isMe, true);
+    await svc.listIssues({ scope: 'reported', includeClosed: true });
+    assert.ok(seenUrls.some((u) => u.includes('author_id=me')), 'reported scope must send author_id=me');
+
+    const d1 = await svc.getActivityDigest({ since: '2026-12-22T07:00:00Z' });
+    assert.deepEqual(d1.items.map((x) => x.id), [882], 'Digest must drop self-authored #881 and keep colleague #882');
+    assert.equal(d1.items[0].actorName, '李测');
+    assert.equal(d1.items[0].summaryKind, 'comment');
+    const callsAfterFirst = digestIssueCalls;
+    const d2 = await svc.getActivityDigest({ since: '2026-12-22T07:00:00Z' });
+    assert.equal(digestIssueCalls, callsAfterFirst, '45s server cache must coalesce repeated digest calls');
+    assert.equal(d2.items.length, 1);
+
+    // 4. Cordis apply() auto-migrates legacy apiKey into ctx.credentials and hot-reloads on credentials/record-updated
+    const plugin = await import('../src/index.js');
+    const credRecords = new Map();
+    const eventListeners = new Map();
+    const mockCreds = {
+      readRecord: async (k) => credRecords.get(k) || null,
+      modifyRecord: async (k, fn) => {
+        const next = await fn(credRecords.get(k) || null);
+        credRecords.set(k, next);
+        return next;
+      },
+      deleteRecord: async (k) => {
+        credRecords.delete(k);
+      },
+      resolve: async () => undefined,
+    };
+    const mockCtx = {
+      get: (svcName) => (svcName === 'credentials' ? mockCreds : undefined),
+      on: (ev, fn) => {
+        eventListeners.set(ev, fn);
+        return () => eventListeners.delete(ev);
+      },
+      effect: () => () => {},
+      inject: () => () => {},
+    };
+    await plugin.apply(mockCtx, { apiKey: { get: () => 'legacy_migrate_key_123' }, baseUrl: { get: () => 'https://redmine.scutech.com/redmine/' } });
+    assert.deepEqual(
+      credRecords.get('dsh-redmine/default'),
+      { kind: 'api-key', key: 'legacy_migrate_key_123' },
+      'apply() must auto-migrate legacy volatile apiKey into ctx.credentials record dsh-redmine/default'
+    );
+
+    // 5. Major 4 regression: getActivityDigest throws when all 3 role queries fail (no false-empty 45s cache)
+    const failingClient = new ScutechRedmineClient(
+      normalizePluginConfig({ baseUrl: 'http://127.0.0.1:19994/redmine/', apiKey: 'secret_t33_fail' }),
+      {
+        nowFn: () => fakeNow,
+        fetchImpl: async (url) => {
+          const u = new URL(String(url));
+          if (u.pathname.endsWith('/users/current.json')) {
+            return new Response(JSON.stringify({ user: { id: 7, login: 'dev', firstname: '工', lastname: '张' } }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response('Upstream outage', { status: 502 });
+        },
+      }
+    );
+    const failSvc = new DomainGuardrailService({ client: failingClient, codec: new TextileMacroCodec(), nowFn: () => fakeNow });
+    await assert.rejects(() => failSvc.getActivityDigest({ since: '2026-12-22T07:00:00Z' }), /502|上游/);
+    assert.equal(failSvc._activityDigestCache.size, 0, 'All-failed activity digest must NOT populate 45s cache');
+
+    // 6. Blocker 1 & 2 regression: GET /api/redmine/credentials + PUT validation returns 400 + pre-buffered req.body + secret scrubbing
+    const routeList = [];
+    const scrubCreds = {
+      readRecord: async () => null,
+      modifyRecord: async () => {
+        throw new Error('Write failure leaked SUPER_SECRET_KEY_XYZ987');
+      },
+      deleteRecord: async () => {},
+      resolve: async () => undefined,
+    };
+    const httpCtx = {
+      get: (svcName) => (svcName === 'credentials' ? scrubCreds : undefined),
+      on: () => () => {},
+      effect: () => () => {},
+      inject: (deps, cb) => {
+        if (deps.includes('webServer')) {
+          cb({
+            webServer: {
+              register: (spec) => {
+                routeList.push(spec);
+                return () => {};
+              },
+            },
+            effect: (fn) => fn(),
+          });
+        }
+        return () => {};
+      },
+    };
+    await plugin.apply(httpCtx, { apiKey: { get: () => '' }, baseUrl: { get: () => 'https://redmine.scutech.com/redmine/' } });
+    const callRoute = async (method, urlPath, bodyObj = undefined) => {
+      let code = 0;
+      const chunks = [];
+      const req = {
+        method,
+        url: urlPath,
+        headers: {
+          host: '127.0.0.1:3000',
+          ...(method !== 'GET' ? { 'x-dsh-redmine-client': '1', origin: 'http://127.0.0.1:3000' } : {}),
+        },
+        socket: { remoteAddress: '127.0.0.1' },
+        dshAuthenticated: true,
+        ...(bodyObj !== undefined ? { body: bodyObj } : {}),
+      };
+      const res = {
+        writableEnded: false,
+        setHeader() {},
+        writeHead(c) { code = c; },
+        end(buf) {
+          if (buf) chunks.push(Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf)));
+          this.writableEnded = true;
+        },
+      };
+      await routeList[0].handler(req, res, { id: 'peer' });
+      const text = Buffer.concat(chunks).toString('utf8');
+      return { statusCode: code, text, json: JSON.parse(text) };
+    };
+    const statusRes = await callRoute('GET', '/api/redmine/credentials');
+    assert.equal(statusRes.statusCode, 200, 'GET /api/redmine/credentials must return 200 even when unconfigured');
+    assert.equal(statusRes.json.credentialStorage.writable, true);
+
+    const invalidRes = await callRoute('PUT', '/api/redmine/credentials', { apiKey: 'bad key with spaces' });
+    assert.equal(invalidRes.statusCode, 400, 'Invalid apiKey must return 400 DomainValidationError (not 500)');
+    assert.equal(invalidRes.json.code, 'INVALID_API_KEY');
+
+    const leakRes = await callRoute('PUT', '/api/redmine/credentials', { apiKey: 'SUPER_SECRET_KEY_XYZ987' });
+    assert.equal(leakRes.statusCode, 500);
+    assert.equal(leakRes.text.includes('SUPER_SECRET_KEY_XYZ987'), false, 'Submitted API key must be scrubbed from error response');
   });
 });
