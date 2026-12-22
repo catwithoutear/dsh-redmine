@@ -478,4 +478,151 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
 
     rt.dispose();
   });
+
+  await t.test('T-25: graceful unconfigured activation, volatile config hot-reload, and native DSH client slot registration', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const vm = await import('node:vm');
+    const { fileURLToPath } = await import('node:url');
+    const { apply } = await import('../src/index.js');
+
+    const prevKey = process.env.REDMINE_API_KEY;
+    const prevBase = process.env.REDMINE_BASE_URL;
+    delete process.env.REDMINE_API_KEY;
+    delete process.env.REDMINE_BASE_URL;
+
+    let volatileKey = '';
+    const volatileConfig = {
+      apiKey: { get: () => volatileKey },
+      baseUrl: { get: () => 'http://127.0.0.1:19999/redmine/' },
+      defaultProjectId: { get: () => 13 },
+      defaultProjectKey: { get: () => 'dbackup2' },
+      defaultQaAssigneeId: { get: () => 0 },
+      allowInsecureTls: { get: () => false },
+      krokiBaseUrl: { get: () => '' },
+      cacheTtlMs: { get: () => 60000 },
+      dailyQuota: { get: () => ({ monToThuHours: 8, fridayHours: 6, weekendHours: 0, quotaOverrides: {} }) },
+    };
+
+    const webRoutes = [];
+    const registeredTools = new Map();
+    const disposers = [];
+    const mockHostCtx = {
+      sessionProjections: { register: async () => ({ stateOf: () => ({}), dispose: async () => {} }) },
+      webServer: { register: (r) => { webRoutes.push(r); return () => {}; } },
+      tools: { register: (tDef) => { registeredTools.set(tDef.name, tDef); return () => {}; } },
+      on: (evt, cb) => { if (evt === 'dispose') disposers.push(cb); },
+    };
+
+    try {
+      // 1. Activates cleanly even when apiKey is empty
+      await apply(mockHostCtx, volatileConfig);
+      assert.equal(webRoutes.length, 2);
+      assert.equal(registeredTools.size, 5);
+
+      const apiRoute = webRoutes.find((r) => r.path === '/api/redmine');
+      const invokeApi = async (method, urlPath) => {
+        let statusCode = 0;
+        const chunks = [];
+        const req = {
+          method,
+          url: urlPath,
+          headers: { host: '127.0.0.1:3000' },
+          socket: { remoteAddress: '127.0.0.1' },
+          async *[Symbol.asyncIterator]() {},
+        };
+        const res = {
+          writableEnded: false,
+          setHeader() {},
+          writeHead(code) { statusCode = code; },
+          end(buf) {
+            if (buf) chunks.push(Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf)));
+            this.writableEnded = true;
+          },
+        };
+        await apiRoute.handler(req, res, { id: 'peer-1' });
+        return { statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+      };
+
+      const boot = await invokeApi('GET', '/api/redmine/bootstrap');
+      assert.equal(boot.statusCode, 200);
+      assert.equal(boot.body.configured, false);
+      assert.equal(boot.body.configSource, 'none');
+
+      const issuesUnconfigured = await invokeApi('GET', '/api/redmine/issues');
+      assert.equal(issuesUnconfigured.statusCode, 503);
+      assert.equal(issuesUnconfigured.body.code, 'REDMINE_NOT_CONFIGURED');
+
+      const toolUnconfigured = await registeredTools.get('redmine_get_issue_context').execute({ issueId: 1 }, {});
+      assert.equal(toolUnconfigured.ok, false);
+      assert.equal(toolUnconfigured.code, 'NOT_CONFIGURED');
+
+      // 2. Volatile update takes effect without reload (verified by attempting upstream connection instead of NOT_CONFIGURED)
+      volatileKey = 'live-updated-key';
+      const afterVolatile = await registeredTools.get('redmine_get_issue_context').execute({ issueId: 1 }, {});
+      assert.notEqual(afterVolatile.code, 'NOT_CONFIGURED', 'Volatile apiKey update must hot-activate runtime');
+    } finally {
+      for (const d of disposers) d();
+      if (prevKey !== undefined) process.env.REDMINE_API_KEY = prevKey;
+      if (prevBase !== undefined) process.env.REDMINE_BASE_URL = prevBase;
+    }
+
+    // 3. Verify built client.js loads in window.__ModuleLoader__ and registers all 4 DSH UI slots
+    const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const clientCode = fs.readFileSync(path.join(rootDir, 'client.js'), 'utf8');
+    let loadedEntry = null;
+    const sandbox = {
+      window: {
+        __ModuleLoader__: {
+          load(entry) {
+            loadedEntry = entry;
+          },
+        },
+      },
+      globalThis: {},
+    };
+    vm.runInNewContext(clientCode, sandbox);
+    assert.equal(loadedEntry?.id, 'dsh-redmine');
+
+    const fakeReact = { createElement: () => null, useRef: () => ({ current: null }), useEffect: () => {}, useState: (v) => [typeof v === 'function' ? v() : v, () => {}], useCallback: (f) => f, useSyncExternalStore: (_s, g) => g() };
+    const plugin = loadedEntry.factory((id) => {
+      if (id === 'react') return fakeReact;
+      throw new Error(`unexpected require: ${id}`);
+    });
+    assert.deepEqual([...plugin.inject], ['slots', 'locale', 'layout']);
+
+    const registeredSlots = [];
+    let connectedFormNs = null;
+    const clientCtx = {
+      effect: (fn) => fn(),
+      locale: { register: () => () => {}, bind: () => (k) => k },
+      layout: { selectPanel: () => {} },
+      inject: (deps, cb) => {
+        if (deps.includes('configForms')) {
+          cb({
+            effect: (fn) => fn(),
+            configForms: {
+              get: (ns) => {
+                connectedFormNs = ns;
+                return { getSnapshot: () => ({ status: 'ready', value: {}, writable: true }), subscribe: () => () => {} };
+              },
+            },
+          });
+        }
+      },
+      slots: {
+        inject: (_name, cb) => cb(),
+        register: (opts, comp) => {
+          registeredSlots.push({ opts, comp });
+          return () => {};
+        },
+      },
+    };
+    plugin.apply(clientCtx);
+    assert.equal(connectedFormNs, 'dsh-redmine');
+    assert.deepEqual(
+      registeredSlots.map((s) => `${s.opts.name}:${s.opts.id || s.opts.key}`).sort(),
+      ['conversation.view:dsh-redmine', 'main:dsh-redmine', 'settings.section:dsh-redmine', 'sidebar.panellist:dsh-redmine']
+    );
+  });
 });

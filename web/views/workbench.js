@@ -49,13 +49,14 @@ export class RedmineWorkbenchView {
     this.mountEl = opts.mountEl;
     this.api = opts.apiClient;
     this.sessionId = opts.sessionId || null;
+    this.onOpenSettings = typeof opts.onOpenSettings === 'function' ? opts.onOpenSettings : null;
     this.overlayStack = new OverlayStackController(
       this.mountEl?.ownerDocument || globalThis.document,
       this.mountEl?.ownerDocument?.defaultView || globalThis.window
     );
 
     this.state = {
-      theme: 'dark',
+      theme: opts.initialTheme === 'light' ? 'light' : 'dark',
       viewMode: 'kanban', // 'kanban' | 'list' | 'hierarchy'
       versionId: 'all',
       showArchivedVersions: false,
@@ -103,11 +104,29 @@ export class RedmineWorkbenchView {
     await this.loadBootstrapAndIssues();
   }
 
+  dispose() {
+    const doc = this.mountEl?.ownerDocument || globalThis.document;
+    if (doc) {
+      doc.removeEventListener('keydown', this._onGlobalKeyDown);
+    }
+    if (this.overlayStack && typeof this.overlayStack.dispose === 'function') {
+      this.overlayStack.dispose();
+    }
+  }
+
   async loadBootstrapAndIssues() {
     const bootstrap = await this.api.getBootstrap({
       includeClosedVersions: this.state.showArchivedVersions,
     });
     this.state.bootstrap = bootstrap;
+    if (bootstrap && bootstrap.configured === false) {
+      this.state.issues = [];
+      this.state.trackerCounts = { 0: 0 };
+      this.state.sprintProgress = { doneCount: 0, totalCount: 0 };
+      this.state.hierarchyRoots = [];
+      this.render();
+      return;
+    }
     await this.reloadIssues();
   }
 
@@ -944,11 +963,22 @@ export class RedmineWorkbenchView {
         <div class="rm-workspace">
           <main class="rm-main-stage">
             ${
-              this.state.viewMode === 'kanban'
-                ? this._renderKanban(filtered)
-                : this.state.viewMode === 'list'
-                  ? this._renderListTable(filtered)
-                  : this._renderHierarchyTreegrid()
+              this.state.bootstrap?.configured === false
+                ? `<div class="rm-card" style="max-width: 560px; margin: 48px auto; padding: 24px;" role="status">
+                    <h2 style="margin: 0 0 8px 0; font-size: 16px;">尚未配置 Redmine 连接</h2>
+                    <p style="margin: 0 0 16px 0; color: var(--rm-text-secondary); line-height: 1.6;">
+                      ${escapeHtml(this.state.bootstrap.configMessage || '请先在 DSH「设置 → Redmine」中填写 API 密钥（或设置 REDMINE_API_KEY 环境变量）。')}
+                    </p>
+                    <div class="rm-group">
+                      ${this.onOpenSettings ? '<button type="button" class="rm-btn rm-btn-primary" data-action="open-redmine-settings">前往 Redmine 设置</button>' : ''}
+                      <button type="button" class="rm-btn" data-action="retry-bootstrap">重新检测连接</button>
+                    </div>
+                  </div>`
+                : this.state.viewMode === 'kanban'
+                  ? this._renderKanban(filtered)
+                  : this.state.viewMode === 'list'
+                    ? this._renderListTable(filtered)
+                    : this._renderHierarchyTreegrid()
             }
           </main>
           ${this._renderDetailPanel()}
@@ -1016,6 +1046,21 @@ export class RedmineWorkbenchView {
           await this.reloadIssues();
         }
       });
+    }
+
+    const retryBtn = root.querySelector('[data-action="retry-bootstrap"]');
+    if (retryBtn) {
+      retryBtn.addEventListener('click', () => {
+        this.loadBootstrapAndIssues().catch((err) => {
+          this.state.bannerMessage = err?.message || '连接检测失败';
+          this.render();
+        });
+      });
+    }
+
+    const openSettingsBtn = root.querySelector('[data-action="open-redmine-settings"]');
+    if (openSettingsBtn && this.onOpenSettings) {
+      openSettingsBtn.addEventListener('click', () => this.onOpenSettings());
     }
 
     const themeBtn = root.querySelector('[data-action="toggle-theme"]');

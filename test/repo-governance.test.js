@@ -14,6 +14,10 @@ test('T-23: AI handover governance files, .rules suite, CI workflows, and npm pa
     'AGENTS.md',
     'README.md',
     'cordis.patch.yml',
+    'client.js',
+    'icon.svg',
+    'locale/zh.json',
+    'locale/en.json',
     '.gitignore',
     '.env.example',
     'docs/design-spec.md',
@@ -89,9 +93,15 @@ test('T-23: AI handover governance files, .rules suite, CI workflows, and npm pa
   const packedPaths = packEntry.files.map((f) => f.path);
   const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   assert.equal(pkgJson.dsh?.bundle?.patch, './cordis.patch.yml', 'package.json must declare dsh.bundle.patch');
+  assert.equal(pkgJson.dsh?.client?.platform, 'web', 'package.json must declare dsh.client.platform');
+  assert.equal(pkgJson.exports?.['./client'], './client.js', 'package.json must export ./client');
 
   assert.ok(packedPaths.includes('package.json'));
   assert.ok(packedPaths.includes('cordis.patch.yml'));
+  assert.ok(packedPaths.includes('client.js'));
+  assert.ok(packedPaths.includes('icon.svg'));
+  assert.ok(packedPaths.includes('locale/zh.json'));
+  assert.ok(packedPaths.includes('locale/en.json'));
   assert.ok(packedPaths.includes('README.md'));
   assert.ok(packedPaths.includes('src/index.js'));
   assert.ok(packedPaths.includes('web/index.html'));

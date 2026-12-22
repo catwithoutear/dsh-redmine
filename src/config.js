@@ -1,8 +1,38 @@
+import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
+import path from 'node:path';
 import {
   DEFAULT_BASE_URL,
   DEFAULT_PROJECT_ID,
   DEFAULT_PROJECT_KEY,
 } from './constants.js';
+
+/**
+ * Resolves `@deepseek-ai/schemastery` from the running DSH Host (including desktop app.asar
+ * and global/profile-linked bundles), returning `null` in standalone unit tests without DSH.
+ */
+export function resolveHostSchemastery() {
+  for (const anchor of [process.argv[1], import.meta.url]) {
+    if (!anchor) continue;
+    try {
+      const resolvedAnchor = anchor.startsWith('file:') ? anchor : path.resolve(anchor);
+      const mod = createRequire(resolvedAnchor)('@deepseek-ai/schemastery');
+      return mod?.default || mod?.Schema || mod || null;
+    } catch (cause) {
+      if (cause?.code !== 'MODULE_NOT_FOUND' && cause?.code !== 'ERR_MODULE_NOT_FOUND') {
+        throw cause;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Unwraps a Cordis `Volatile<T>` cell or returns the raw value directly.
+ */
+export function unwrapVolatile(value) {
+  return value && typeof value.get === 'function' ? value.get() : value;
+}
 
 /**
  * Ensures the Redmine baseUrl uses http/https, contains no embedded credentials,
@@ -57,32 +87,61 @@ export function normalizeKrokiBaseUrl(rawUrl) {
   return parsed.toString();
 }
 
-export function normalizePluginConfig(raw = {}) {
-  const rawApiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
-  const apiKey = rawApiKey || String(process.env.REDMINE_API_KEY ?? '').trim();
-  if (!apiKey) {
+export function normalizePluginConfig(raw = {}, { requireApiKey = true } = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+
+  const rawApiKeyVal = unwrapVolatile(src.apiKey);
+  const rawApiKey = typeof rawApiKeyVal === 'string' ? rawApiKeyVal.trim() : '';
+  const envApiKey = String(process.env.REDMINE_API_KEY ?? '').trim();
+  const apiKey = rawApiKey || envApiKey;
+  if (requireApiKey && !apiKey) {
     throw new Error('Redmine apiKey is required (provide config.apiKey or REDMINE_API_KEY)');
   }
-  const rawBaseUrl = typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : '';
+
+  const rawBaseUrlVal = unwrapVolatile(src.baseUrl);
+  const rawBaseUrl = typeof rawBaseUrlVal === 'string' ? rawBaseUrlVal.trim() : '';
   const baseUrl = normalizeRedmineBaseUrl(rawBaseUrl || process.env.REDMINE_BASE_URL || DEFAULT_BASE_URL);
-  const defaultProjectId = Number(raw.defaultProjectId ?? DEFAULT_PROJECT_ID);
+
+  const rawProjectId = unwrapVolatile(src.defaultProjectId);
+  const defaultProjectId = Number(
+    rawProjectId !== undefined && rawProjectId !== null && rawProjectId !== '' ? rawProjectId : DEFAULT_PROJECT_ID
+  );
   if (!Number.isInteger(defaultProjectId) || defaultProjectId <= 0) {
     throw new Error('defaultProjectId must be a positive integer');
   }
-  const defaultProjectKey = String(raw.defaultProjectKey ?? DEFAULT_PROJECT_KEY).trim();
+
+  const rawProjectKey = unwrapVolatile(src.defaultProjectKey);
+  const defaultProjectKey = String(
+    rawProjectKey !== undefined && rawProjectKey !== null && String(rawProjectKey).trim() !== ''
+      ? rawProjectKey
+      : DEFAULT_PROJECT_KEY
+  ).trim();
   if (!defaultProjectKey) {
     throw new Error('defaultProjectKey must not be empty');
   }
+
+  const rawQaId = unwrapVolatile(src.defaultQaAssigneeId);
   const defaultQaAssigneeId =
-    raw.defaultQaAssigneeId !== undefined && raw.defaultQaAssigneeId !== null
-      ? Number(raw.defaultQaAssigneeId)
+    rawQaId !== undefined && rawQaId !== null && rawQaId !== '' && Number(rawQaId) !== 0
+      ? Number(rawQaId)
       : undefined;
   if (defaultQaAssigneeId !== undefined && (!Number.isInteger(defaultQaAssigneeId) || defaultQaAssigneeId <= 0)) {
     throw new Error('defaultQaAssigneeId must be a positive integer when provided');
   }
 
-  const cacheTtlMs = Number(raw.cacheTtlMs ?? 60_000);
-  const quotaRaw = raw.dailyQuota ?? {};
+  const rawAllowInsecure = unwrapVolatile(src.allowInsecureTls);
+  const allowInsecureTls = Boolean(
+    rawAllowInsecure !== undefined ? rawAllowInsecure : process.env.REDMINE_NO_SSL_VERIFY === 'true'
+  );
+
+  const rawKrokiVal = unwrapVolatile(src.krokiBaseUrl);
+  const rawKroki = typeof rawKrokiVal === 'string' ? rawKrokiVal.trim() : '';
+  const krokiBaseUrl = normalizeKrokiBaseUrl(rawKroki || process.env.REDMINE_KROKI_BASE_URL);
+
+  const rawCacheTtl = unwrapVolatile(src.cacheTtlMs);
+  const cacheTtlMs = Number(rawCacheTtl ?? 60_000);
+
+  const quotaRaw = unwrapVolatile(src.dailyQuota) ?? {};
   const monToThuHours = Number(quotaRaw.monToThuHours ?? 8.0);
   const fridayHours = Number(quotaRaw.fridayHours ?? 6.0);
   const weekendHours = Number(quotaRaw.weekendHours ?? 0.0);
@@ -90,13 +149,13 @@ export function normalizePluginConfig(raw = {}) {
   return Object.freeze({
     baseUrl,
     apiKey,
+    configured: Boolean(apiKey),
+    configSource: rawApiKey ? 'settings' : envApiKey ? 'env' : 'none',
     defaultProjectId,
     defaultProjectKey,
     defaultQaAssigneeId,
-    allowInsecureTls: Boolean(raw.allowInsecureTls ?? process.env.REDMINE_NO_SSL_VERIFY === 'true'),
-    krokiBaseUrl: normalizeKrokiBaseUrl(
-      (typeof raw.krokiBaseUrl === 'string' ? raw.krokiBaseUrl.trim() : '') || process.env.REDMINE_KROKI_BASE_URL
-    ),
+    allowInsecureTls,
+    krokiBaseUrl,
     cacheTtlMs: Number.isFinite(cacheTtlMs) && cacheTtlMs >= 0 ? cacheTtlMs : 60_000,
     dailyQuota: Object.freeze({
       monToThuHours: Number.isFinite(monToThuHours) && monToThuHours >= 0 ? monToThuHours : 8.0,
@@ -108,32 +167,77 @@ export function normalizePluginConfig(raw = {}) {
 }
 
 /**
- * Builds a `@deepseek-ai/schemastery` schema when loaded inside DSH 0.3.x,
+ * Safely reads live configuration without throwing on missing `apiKey` or transiently invalid user edits.
+ */
+export function tryReadLiveConfig(raw = {}) {
+  try {
+    const config = normalizePluginConfig(raw, { requireApiKey: false });
+    const fingerprint = crypto
+      .createHash('sha256')
+      .update(JSON.stringify(config))
+      .digest('hex');
+    return { ok: true, configured: config.configured, config, fingerprint };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: false,
+      error: err?.message || String(err),
+      fingerprint: `invalid:${err?.message || ''}`,
+    };
+  }
+}
+
+/**
+ * Builds a `@deepseek-ai/schemastery` volatile schema when loaded inside DSH 0.3.x,
  * or returns a lightweight callable validator when running standalone without peerDependencies installed.
  */
 export function buildSchemasteryConfig(Schema) {
   if (Schema && typeof Schema.object === 'function') {
+    const withVolatile = (s) => (typeof s?.volatile === 'function' ? s.volatile() : s);
     return Schema.object({
-      baseUrl: Schema.string().default('').description('Scutech Redmine 基地址（留空时回退 REDMINE_BASE_URL 或默认值，自动保留 /redmine/ 子路径）'),
-      apiKey: Schema.string().role('secret').default('').description('Redmine API 访问密钥（为空时回退读取 REDMINE_API_KEY 环境变量）'),
-      defaultProjectId: Schema.natural().default(DEFAULT_PROJECT_ID).description('默认项目数值 ID (DBackup=13)'),
-      defaultProjectKey: Schema.string().default(DEFAULT_PROJECT_KEY).description('默认项目标识 (dbackup2)'),
-      defaultQaAssigneeId: Schema.natural().description('提测子任务默认测试负责人 ID（可选）'),
-      allowInsecureTls: Schema.boolean().default(false).description('是否跳过上游 TLS 证书校验（默认关闭）'),
-      krokiBaseUrl: Schema.string().description('受控 Kroki 服务端渲染地址（可选，如 https://kroki.internal/）'),
-      cacheTtlMs: Schema.natural().default(60_000).description('迭代单据池服务端内存缓存毫秒数'),
-      dailyQuota: Schema.object({
-        monToThuHours: Schema.number().default(8.0),
-        fridayHours: Schema.number().default(6.0),
-        weekendHours: Schema.number().default(0.0),
-        quotaOverrides: Schema.dict(Schema.number()).default({}),
-      }).default({
-        monToThuHours: 8.0,
-        fridayHours: 6.0,
-        weekendHours: 0.0,
-        quotaOverrides: {},
-      }),
-    });
+      baseUrl: withVolatile(
+        Schema.string()
+          .default('')
+          .description('Scutech Redmine 基地址（留空时回退 REDMINE_BASE_URL 或默认值，自动保留 /redmine/ 子路径）')
+      ),
+      apiKey: withVolatile(
+        Schema.string()
+          .role('secret')
+          .default('')
+          .description('Redmine API 访问密钥（留空时回退读取 REDMINE_API_KEY 环境变量）')
+      ),
+      defaultProjectId: withVolatile(
+        Schema.natural().default(DEFAULT_PROJECT_ID).description('默认项目数值 ID (DBackup=13)')
+      ),
+      defaultProjectKey: withVolatile(
+        Schema.string().default(DEFAULT_PROJECT_KEY).description('默认项目标识 (dbackup2)')
+      ),
+      defaultQaAssigneeId: withVolatile(
+        Schema.natural().default(0).description('提测子任务默认测试负责人 ID（0 表示不指定）')
+      ),
+      allowInsecureTls: withVolatile(
+        Schema.boolean().default(false).description('是否跳过上游 TLS 证书校验（默认关闭）')
+      ),
+      krokiBaseUrl: withVolatile(
+        Schema.string().default('').description('受控 Kroki 服务端渲染地址（可选，如 https://kroki.internal/）')
+      ),
+      cacheTtlMs: withVolatile(
+        Schema.natural().default(60_000).description('迭代单据池服务端内存缓存毫秒数')
+      ),
+      dailyQuota: withVolatile(
+        Schema.object({
+          monToThuHours: Schema.number().default(8.0),
+          fridayHours: Schema.number().default(6.0),
+          weekendHours: Schema.number().default(0.0),
+          quotaOverrides: Schema.dict(Schema.number()).default({}),
+        }).default({
+          monToThuHours: 8.0,
+          fridayHours: 6.0,
+          weekendHours: 0.0,
+          quotaOverrides: {},
+        })
+      ),
+    }).default({});
   }
   return (raw) => normalizePluginConfig(raw);
 }

@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildClientSource } from './build-client.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -110,23 +111,30 @@ function runStaticChecks(pkg) {
     errors.push(`package.json engines.dsh (${dshRange}) must be an explicit bounded 0.3.x range`);
   }
 
-  const jsDirs = [path.join(ROOT, 'web/core'), path.join(ROOT, 'web/views')];
+  const jsFiles = [
+    ...fs.readdirSync(path.join(ROOT, 'web/core')).filter((f) => f.endsWith('.js')).map((f) => path.join(ROOT, 'web/core', f)),
+    ...fs.readdirSync(path.join(ROOT, 'web/views')).filter((f) => f.endsWith('.js')).map((f) => path.join(ROOT, 'web/views', f)),
+    path.join(ROOT, 'src/client-entry.js'),
+  ];
   const hexColorRe = /#[0-9a-fA-F]{3,8}\b|rgba?\s*\(/;
-  for (const dir of jsDirs) {
-    for (const file of fs.readdirSync(dir)) {
-      if (!file.endsWith('.js')) continue;
-      const full = path.join(dir, file);
-      const src = fs.readFileSync(full, 'utf8');
-      if (hexColorRe.test(src)) {
-        errors.push(`Hardcoded color literal detected in ${path.relative(ROOT, full)} (must use tokens.css semantic variables)`);
-      }
-      if (src.includes('\u00b7')) {
-        errors.push(`Risky U+00B7 middle-dot glyph detected in ${path.relative(ROOT, full)}`);
-      }
-      if (/<select\b/i.test(src)) {
-        errors.push(`Native <select> detected in ${path.relative(ROOT, full)} (must use custom WAI-ARIA listbox)`);
-      }
+  for (const full of jsFiles) {
+    const src = fs.readFileSync(full, 'utf8');
+    if (hexColorRe.test(src)) {
+      errors.push(`Hardcoded color literal detected in ${path.relative(ROOT, full)} (must use tokens.css semantic variables)`);
     }
+    if (src.includes('\u00b7')) {
+      errors.push(`Risky U+00B7 middle-dot glyph detected in ${path.relative(ROOT, full)}`);
+    }
+    if (/<select\b/i.test(src)) {
+      errors.push(`Native <select> detected in ${path.relative(ROOT, full)} (must use custom WAI-ARIA listbox)`);
+    }
+  }
+
+  const clientOut = path.join(ROOT, 'client.js');
+  if (!fs.existsSync(clientOut)) {
+    errors.push('client.js is missing (run `npm run build:client`)');
+  } else if (fs.readFileSync(clientOut, 'utf8') !== buildClientSource()) {
+    errors.push('client.js is out of date with web/ or src/client-entry.js (run `npm run build:client`)');
   }
   return errors;
 }
