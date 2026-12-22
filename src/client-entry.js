@@ -119,6 +119,12 @@ const DICTS = {
     fieldKroki: '私有 Kroki 地址 (krokiBaseUrl)',
     helpKroki: '可选，用于服务端渲染 PlantUML / Graphviz 图表；留空则禁用一切外部图表请求。',
     fieldInsecureTls: '跳过上游 TLS 证书校验（仅隔离自签名环境使用）',
+    fieldThemeTitle: '界面主题 (theme)',
+    helpTheme: '默认跟随 DeepSeek Harness 宿主主题；选择浅色或深色将立即覆盖工作台主题，无需刷新单据列表。',
+    themeAuto: '跟随宿主（自动）',
+    themeLight: '浅色主题',
+    themeDark: '深色主题',
+    savedTheme: '界面主题已保存并即时生效。',
     fieldQuotaTitle: '每日工时定额（小时，Asia/Shanghai 口径）',
     fieldMonThu: '周一至周四',
     fieldFri: '周五',
@@ -150,6 +156,12 @@ const DICTS = {
     fieldKroki: 'Private Kroki Base URL (krokiBaseUrl)',
     helpKroki: 'Optional self-hosted Kroki endpoint; leave blank to disable diagram requests.',
     fieldInsecureTls: 'Skip upstream TLS verification (isolated self-signed labs only)',
+    fieldThemeTitle: 'Workbench Theme (theme)',
+    helpTheme: 'Follows DeepSeek Harness host theme by default; explicit light or dark applies immediately without reloading issues.',
+    themeAuto: 'Follow Host (Auto)',
+    themeLight: 'Light',
+    themeDark: 'Dark',
+    savedTheme: 'Theme saved and applied live.',
     fieldQuotaTitle: 'Daily Timesheet Quota (hours, Asia/Shanghai)',
     fieldMonThu: 'Mon-Thu',
     fieldFri: 'Friday',
@@ -169,6 +181,21 @@ function detectHostTheme() {
     return 'light';
   }
   return 'dark';
+}
+
+function normalizeClientThemeMode(raw) {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return val === 'light' || val === 'dark' ? val : 'auto';
+}
+
+function resolveEffectiveTheme(mode) {
+  const normalized = normalizeClientThemeMode(mode);
+  return normalized === 'auto' ? detectHostTheme() : normalized;
+}
+
+function parseNonNegativeNumber(raw, fallback) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 function createConfigBridge() {
@@ -276,6 +303,12 @@ function makeClientPlugin(React) {
       configBridge ? configBridge.subscribe : () => () => {},
       configBridge ? configBridge.getSaveRevision : () => 0
     );
+    const configuredTheme = normalizeClientThemeMode(configSnap?.value?.theme);
+    const effectiveTheme = resolveEffectiveTheme(configuredTheme);
+    const isThemeOverride = configuredTheme !== 'auto';
+    const latestThemeRef = React.useRef(configuredTheme);
+    latestThemeRef.current = configuredTheme;
+
     const configVersionKey = React.useMemo(() => {
       const v = configSnap?.value;
       if (!v || typeof v !== 'object') return `rev:${saveRevision}`;
@@ -293,11 +326,15 @@ function makeClientPlugin(React) {
     React.useEffect(() => {
       if (!workbenchRef.current) return undefined;
       const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+      const mountThemeMode = latestThemeRef.current;
       const workbench = new RedmineWorkbenchView({
         mountEl: workbenchRef.current,
         apiClient,
         sessionId: sessionId || null,
-        initialTheme: detectHostTheme(),
+        themeMode: mountThemeMode,
+        initialTheme: resolveEffectiveTheme(mountThemeMode),
+        themeOverride: mountThemeMode !== 'auto',
+        themeManagedExternally: true,
         onOpenSettings,
       });
       wbInstanceRef.current = workbench;
@@ -347,6 +384,12 @@ function makeClientPlugin(React) {
     }, [configVersionKey]);
 
     React.useEffect(() => {
+      if (wbInstanceRef.current && typeof wbInstanceRef.current.setTheme === 'function') {
+        wbInstanceRef.current.setTheme(configuredTheme);
+      }
+    }, [configuredTheme]);
+
+    React.useEffect(() => {
       if (!mainActive) return undefined;
       const onKey = (event) => {
         if (event.key !== 'Escape' || event.defaultPrevented) return;
@@ -366,7 +409,12 @@ function makeClientPlugin(React) {
 
     return h(
       'div',
-      { className: 'rm-dsh-host-frame', 'data-theme': detectHostTheme(), 'data-dsh-redmine-panel': '1' },
+      {
+        className: 'rm-dsh-host-frame',
+        'data-theme': effectiveTheme,
+        'data-theme-override': isThemeOverride ? 'true' : undefined,
+        'data-dsh-redmine-panel': '1',
+      },
       h(StyleSheet),
       h('div', { ref: companionRef, style: { flexShrink: 0 } }),
       h('div', {
@@ -390,6 +438,7 @@ function makeClientPlugin(React) {
     const [qaId, setQaId] = React.useState(() => String(val.defaultQaAssigneeId ?? 0));
     const [krokiBaseUrl, setKrokiBaseUrl] = React.useState(() => String(val.krokiBaseUrl ?? ''));
     const [allowInsecureTls, setAllowInsecureTls] = React.useState(() => Boolean(val.allowInsecureTls));
+    const [themeMode, setThemeMode] = React.useState(() => normalizeClientThemeMode(val.theme));
     const [monToThu, setMonToThu] = React.useState(() => String(val.dailyQuota?.monToThuHours ?? 8));
     const [friday, setFriday] = React.useState(() => String(val.dailyQuota?.fridayHours ?? 6));
     const [weekend, setWeekend] = React.useState(() => String(val.dailyQuota?.weekendHours ?? 0));
@@ -407,6 +456,7 @@ function makeClientPlugin(React) {
       setQaId(String(val.defaultQaAssigneeId ?? 0));
       setKrokiBaseUrl(String(val.krokiBaseUrl ?? ''));
       setAllowInsecureTls(Boolean(val.allowInsecureTls));
+      setThemeMode(normalizeClientThemeMode(val.theme));
       setMonToThu(String(val.dailyQuota?.monToThuHours ?? 8));
       setFriday(String(val.dailyQuota?.fridayHours ?? 6));
       setWeekend(String(val.dailyQuota?.weekendHours ?? 0));
@@ -418,6 +468,7 @@ function makeClientPlugin(React) {
       val.defaultQaAssigneeId,
       val.krokiBaseUrl,
       val.allowInsecureTls,
+      val.theme,
       val.dailyQuota?.monToThuHours,
       val.dailyQuota?.fridayHours,
       val.dailyQuota?.weekendHours,
@@ -457,30 +508,61 @@ function makeClientPlugin(React) {
       try {
         const pidNum = Math.max(1, parseInt(projectId, 10) || 13);
         const qaNum = Math.max(0, parseInt(qaId, 10) || 0);
-        const mth = Math.max(0, Number(monToThu) || 8);
-        const fri = Math.max(0, Number(friday) || 6);
-        const wk = Math.max(0, Number(weekend) || 0);
+        const mth = parseNonNegativeNumber(monToThu, 8);
+        const fri = parseNonNegativeNumber(friday, 6);
+        const wk = parseNonNegativeNumber(weekend, 0);
+        const normBaseUrl = baseUrl.trim();
+        const normProjectKey = projectKey.trim() || 'dbackup2';
+        const normKroki = krokiBaseUrl.trim();
+        const normTheme = normalizeClientThemeMode(themeMode);
 
-        await form.set('baseUrl', baseUrl.trim());
-        if (apiKeyInput.trim()) {
-          await form.set('apiKey', apiKeyInput.trim());
-          setApiKeyInput('');
-          setHasStoredKey(true);
+        const prevBaseUrl = String(val.baseUrl ?? '').trim();
+        const prevPid = Math.max(1, parseInt(String(val.defaultProjectId ?? 13), 10) || 13);
+        const prevProjectKey = String(val.defaultProjectKey ?? 'dbackup2').trim() || 'dbackup2';
+        const prevQa = Math.max(0, parseInt(String(val.defaultQaAssigneeId ?? 0), 10) || 0);
+        const prevInsecure = Boolean(val.allowInsecureTls);
+        const prevKroki = String(val.krokiBaseUrl ?? '').trim();
+        const prevMth = parseNonNegativeNumber(val.dailyQuota?.monToThuHours ?? 8, 8);
+        const prevFri = parseNonNegativeNumber(val.dailyQuota?.fridayHours ?? 6, 6);
+        const prevWk = parseNonNegativeNumber(val.dailyQuota?.weekendHours ?? 0, 0);
+
+        const nonThemeChanged =
+          normBaseUrl !== prevBaseUrl ||
+          Boolean(apiKeyInput.trim()) ||
+          pidNum !== prevPid ||
+          normProjectKey !== prevProjectKey ||
+          qaNum !== prevQa ||
+          Boolean(allowInsecureTls) !== prevInsecure ||
+          normKroki !== prevKroki ||
+          mth !== prevMth ||
+          fri !== prevFri ||
+          wk !== prevWk;
+
+        await form.set('theme', normTheme);
+        if (nonThemeChanged) {
+          await form.set('baseUrl', normBaseUrl);
+          if (apiKeyInput.trim()) {
+            await form.set('apiKey', apiKeyInput.trim());
+            setApiKeyInput('');
+            setHasStoredKey(true);
+          }
+          await form.set('defaultProjectId', pidNum);
+          await form.set('defaultProjectKey', normProjectKey);
+          await form.set('defaultQaAssigneeId', qaNum);
+          await form.set('allowInsecureTls', Boolean(allowInsecureTls));
+          await form.set('krokiBaseUrl', normKroki);
+          await form.set('dailyQuota', {
+            monToThuHours: mth,
+            fridayHours: fri,
+            weekendHours: wk,
+            quotaOverrides: val.dailyQuota?.quotaOverrides || {},
+          });
+          setSaveMsg(t('saved'));
+          configBridge.notifySaved();
+          await runConnectionCheck();
+        } else {
+          setSaveMsg(t('savedTheme'));
         }
-        await form.set('defaultProjectId', pidNum);
-        await form.set('defaultProjectKey', projectKey.trim() || 'dbackup2');
-        await form.set('defaultQaAssigneeId', qaNum);
-        await form.set('allowInsecureTls', Boolean(allowInsecureTls));
-        await form.set('krokiBaseUrl', krokiBaseUrl.trim());
-        await form.set('dailyQuota', {
-          monToThuHours: mth,
-          fridayHours: fri,
-          weekendHours: wk,
-          quotaOverrides: val.dailyQuota?.quotaOverrides || {},
-        });
-        setSaveMsg(t('saved'));
-        configBridge.notifySaved();
-        await runConnectionCheck();
       } catch (err) {
         setSaveMsg(`${t('saveFailed')} ${err?.message || ''}`.trim());
       } finally {
@@ -512,9 +594,17 @@ function makeClientPlugin(React) {
       }
     };
 
+    const effectiveSettingsTheme = resolveEffectiveTheme(themeMode);
+    const isSettingsThemeOverride = themeMode !== 'auto';
+
     return h(
       'div',
-      { className: 'rm-settings-wrap', 'data-theme': detectHostTheme(), 'data-dsh-redmine-settings': '1' },
+      {
+        className: 'rm-settings-wrap',
+        'data-theme': effectiveSettingsTheme,
+        'data-theme-override': isSettingsThemeOverride ? 'true' : undefined,
+        'data-dsh-redmine-settings': '1',
+      },
       h(StyleSheet),
       h(
         'div',
@@ -642,6 +732,34 @@ function makeClientPlugin(React) {
             onChange: (e) => setKrokiBaseUrl(e.target.value),
           }),
           h('span', { className: 'rm-settings-help' }, t('helpKroki'))
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-field' },
+          h('span', { className: 'rm-settings-label' }, t('fieldThemeTitle')),
+          h(
+            'div',
+            { className: 'rm-settings-row', role: 'group', 'aria-label': t('fieldThemeTitle') },
+            [
+              ['auto', t('themeAuto')],
+              ['light', t('themeLight')],
+              ['dark', t('themeDark')],
+            ].map(([modeKey, label]) =>
+              h(
+                'button',
+                {
+                  key: modeKey,
+                  type: 'button',
+                  className: `rm-btn${themeMode === modeKey ? ' rm-btn-active' : ''}`,
+                  'aria-pressed': String(themeMode === modeKey),
+                  disabled: !writable || saving,
+                  onClick: () => setThemeMode(modeKey),
+                },
+                label
+              )
+            )
+          ),
+          h('span', { className: 'rm-settings-help' }, t('helpTheme'))
         ),
         h(
           'div',

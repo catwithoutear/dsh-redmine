@@ -1,5 +1,7 @@
 // TypeScript contract definitions for dsh-redmine (v1.1 live-calibrated specification)
 
+export type WorkbenchThemeMode = 'auto' | 'light' | 'dark';
+
 export interface RedminePluginConfig {
   baseUrl: string;
   apiKey: string;
@@ -8,6 +10,7 @@ export interface RedminePluginConfig {
   defaultQaAssigneeId?: number;
   allowInsecureTls?: boolean;
   krokiBaseUrl?: string;
+  theme?: WorkbenchThemeMode;
   cacheTtlMs: number;
   dailyQuota: {
     monToThuHours: number;
@@ -114,7 +117,14 @@ export interface RedmineIssueDetailDto extends RedmineIssueSummaryDto {
     renderedNotesHtml: string;
     propertyChanges: Array<{ property: string; name: string; oldValue?: string; newValue?: string }>;
   }>;
-  allowedStatuses: Array<{ id: KnownScutechStatusId; name: string; displayLabelZh: string }>;
+  allowedStatuses: Array<{
+    id: KnownScutechStatusId;
+    name: string;
+    displayLabelZh: string;
+    columnKey?: KanbanColumnKey;
+    isClosed?: boolean;
+    isOnHold?: boolean;
+  }>;
   allowedStatusesSource: 'upstream' | 'static_fallback';
   linkedWiki?: {
     pageTitle: string;
@@ -198,6 +208,7 @@ export interface WeeklyBackfillSuggestionDto {
 }
 
 export interface BootstrapResponseDto {
+  theme?: WorkbenchThemeMode;
   currentUser: { id: number; login: string; name: string };
   openVersions: Array<{ id: number; name: string; status: 'open'; dueDate?: string }>;
   archivedVersionsCount: number;

@@ -2,6 +2,29 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.1.7] - 2026-12-22
+
+### New features
+- Replaced the multi-row status transition buttons (`流转至 ...`) in the issue detail drawer with a single compact, left-aligned WAI-ARIA **状态流转** dropdown (`role="listbox"`) with semantic status badge tones (`columnKey` / `isOnHold` / `isClosed`) and stable focus restoration on `422 MISSING_REQUIRED_FIELDS` modal dismissal.
+- Added an accessible click-to-preview **图片灯箱** modal (`role="dialog" aria-modal="true"`) for inline raster attachment images with strict `/api/redmine/attachments/:id` URL validation, original-image download link, safe backdrop target guard (clicking the image does not close), and `Escape` dismissal.
+- Made the issue detail drawer both **resizable** (left-edge drag handle on `>= 1120px`, `360px`–`85%` clamping, keyboard `ArrowLeft`/`ArrowRight`/`Home`, `localStorage` persistence, full `dispose()` & `blur` cleanup) and **expandable** (`展开` / `还原` button mutating DOM in place so unsaved triage notes, scroll position, and loaded images are preserved).
+- Moved theme selection out of the workbench toolbar into volatile plugin configuration (`theme: 'auto' | 'light' | 'dark'`, default `'auto'`) and the **设置 → Redmine 工作台** settings page (`role="group"` 3-mode toggle with instant preview). Explicit `light`/`dark` overrides set `data-theme-override="true"` to bypass `--dsh-*` host polarity mixing while preserving WCAG 2.1 AA contrast; theme-only saves skip server runtime rebuilds, cache invalidation, and workbench issue reloads.
+- Reorganized the workbench top toolbar into a clean 2-row layout: Row 1 (`DBackup 任务工作台` + `看板 / 列表 / 层级` view switcher + progress/timesheet stats) and Row 2 (unified wrapping `.rm-filter-bar` with 4 consistent dropdown filters `版本` / `范围` / `状态` / `类型` + search input + conditional `重置筛选` button with zero-network local reset and accurate `hierarchy` reload).
+
+### Fixed bugs
+- **Scutech 反向代理环境下内联图片附件加载失败（`502 ATTACHMENT_ORIGIN_MISMATCH`），且破损图片 `alt` 文本上半部被裁切**
+  - **现象**：在 DSH 中打开包含粘贴板截图的 Scutech Redmine 工单时，内联图片无法显示（代理返回 `502`），且浏览器回退的破损图片文件名 `alt` 文字上半部被切掉。
+  - **原因**：Scutech Redmine 位于 HTTPS 反向代理之后，`GET /redmine/attachments/:id.json` 返回的 `content_url` 为 `http://redmine.scutech.com/redmine/...`，而插件配置 `baseUrl` 为 `https://redmine.scutech.com/redmine/`；旧版 `ScutechRedmineClient.downloadAttachment` 严格比较 `contentUrl.origin !== this.baseParsed.origin` 直接拒签 `502 ATTACHMENT_ORIGIN_MISMATCH`。此外 `web/styles/tokens.css` 中 `.redmine-inline-img-link` 设置了 `line-height: 0`，导致破损图标与 `alt` 文本垂直裁切。
+  - **影响版本**：`<= v0.1.6`。已在 `ScutechRedmineClient.downloadAttachment` 中仅对「`baseUrl` 为 `https:` 且 `content_url` 为同主机默认端口 `http:`」安全升级为 `https:`，同时严格拦截内嵌凭据、跨主机、非默认端口、HTTPS→HTTP 降级及原始/解码路径中的 `%2f`/`%5c`/`%00`/`%2e%2e`/`%2e.`/`.%2e` 穿越（保持 `attachment + nosniff + CSP: sandbox` 响应头不变），并将 `.redmine-inline-img-link` 调整为 `line-height: 1.4; cursor: zoom-in;`。
+
+### Other changes and upgrade steps
+- Rebuilt zero-dependency DSH client bundle (`client.js`) via `npm run build:client` (`"dependencies": {}` preserved).
+- Added comprehensive regression test `T-32` (`test/adversarial-regressions.test.js`) covering reverse-proxy `http:`→`https:` attachment upgrade and SSRF/traversal rejections, lightbox metadata & strict URL whitelist, `TransitionValidator.extractAllowedStatuses` semantic fields, volatile `theme` fingerprint isolation & live `getBootstrap()` propagation, in-place detail expand preserving DOM state, stable 422 modal trigger focus, keyboard resize clamping, and `reset-filters` local vs `hierarchy` reload.
+- Updated real headless Chromium E2E suite `test/browser/workbench-e2e.mjs` (`npm run test:e2e`) to scan `src/adapters/textile-macro-codec.js` and exercise all 38 declared `data-action` controls (including scope/tracker dropdowns, `reset-filters`, non-clipped `状态流转` dropdown, `preview-image` lightbox, keyboard resize, and `toggle-detail-expand`), passing with 38/38 actions, 0 browser errors, and 0 unexpected 5xx.
+- Verified live read-only Scutech attachment proxy download (`ScutechRedmineClient.downloadAttachment(444098)` → `200 image/png`, 74,632 bytes, PNG magic + `nosniff` + `CSP: sandbox`), all 5 local gates (`npm run check:dsh`, `npm run probe:self-test`, `npm test` 31/31 pass, `npm pack --dry-run --ignore-scripts` 32 files, `git diff --check`), 2 rounds of design review, and 2 rounds of code review (`READY_WITH_NOTES`).
+- Concrete upgrade command:
+  `dsh plugin --profile web add ./dsh-redmine-0.1.7.tgz`（Desktop profile 可在插件管理中安装 `./dsh-redmine-0.1.7.tgz` 或使用 `dsh plugin --profile desktop add ./dsh-redmine-0.1.7.tgz`）
+
 ## [0.1.6] - 2026-12-22
 
 ### New features

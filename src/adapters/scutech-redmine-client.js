@@ -1117,9 +1117,30 @@ export class ScutechRedmineClient {
       throw new RedmineHttpError('附件下载地址格式非法', { statusCode: 502, code: 'INVALID_ATTACHMENT_URL' });
     }
 
+    if (contentUrl.username || contentUrl.password) {
+      throw new RedmineHttpError('拒绝代理含内嵌凭据的附件地址', {
+        statusCode: 502,
+        code: 'ATTACHMENT_ORIGIN_MISMATCH',
+      });
+    }
+
+    if (
+      this.baseParsed.protocol === 'https:' &&
+      contentUrl.protocol === 'http:' &&
+      contentUrl.hostname.toLowerCase() === this.baseParsed.hostname.toLowerCase() &&
+      (contentUrl.port === '' || contentUrl.port === '80') &&
+      (this.baseParsed.port === '' || this.baseParsed.port === '443')
+    ) {
+      contentUrl.protocol = 'https:';
+      contentUrl.port = this.baseParsed.port;
+    }
+
+    const rawPathPortion = String(att.content_url).split(/[?#]/, 1)[0];
     if (
       contentUrl.origin !== this.baseParsed.origin ||
-      !contentUrl.pathname.startsWith(this.baseParsed.pathname)
+      !contentUrl.pathname.startsWith(this.baseParsed.pathname) ||
+      /%2f|%5c|%00|%2e%2e|%2e\.|\.%2e/i.test(rawPathPortion) ||
+      /%2f|%5c|%00|%2e%2e|%2e\.|\.%2e/i.test(contentUrl.pathname)
     ) {
       throw new RedmineHttpError('拒绝代理非本 Redmine 实例域名的附件地址', {
         statusCode: 502,

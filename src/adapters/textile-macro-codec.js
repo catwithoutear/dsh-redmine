@@ -258,7 +258,7 @@ function parseTextileImageToken(rawInner, attachmentLookup) {
     if (isSafeInlineRasterAttachment(matchedAtt)) {
       return {
         kind: 'raster',
-        innerHtml: `<a class="redmine-inline-img-link" href="/api/redmine/attachments/${id}" download="${safeName}" title="下载原图：${safeName}"><img class="redmine-inline-img" src="/api/redmine/attachments/${id}" alt="${safeAlt}" loading="lazy" /></a>`,
+        innerHtml: `<a class="redmine-inline-img-link" href="/api/redmine/attachments/${id}" download="${safeName}" data-action="preview-image" data-image-src="/api/redmine/attachments/${id}" data-image-name="${safeName}" data-image-alt="${safeAlt}" title="点击预览大图：${safeName}"><img class="redmine-inline-img" src="/api/redmine/attachments/${id}" alt="${safeAlt}" loading="lazy" /></a>`,
       };
     }
     return {

@@ -88,6 +88,9 @@ export class TransitionValidator {
             id: meta.id,
             name: String(s.name || meta.name),
             displayLabelZh: meta.displayLabelZh,
+            columnKey: meta.columnKey,
+            isClosed: meta.isClosed,
+            isOnHold: meta.isOnHold,
           };
         }),
         allowedStatusesSource: 'upstream',
@@ -98,6 +101,9 @@ export class TransitionValidator {
         id: s.id,
         name: s.name,
         displayLabelZh: s.displayLabelZh,
+        columnKey: s.columnKey,
+        isClosed: s.isClosed,
+        isOnHold: s.isOnHold,
       })),
       allowedStatusesSource: 'static_fallback',
     };

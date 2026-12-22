@@ -7,6 +7,8 @@ import {
   DEFAULT_PROJECT_KEY,
 } from './constants.js';
 
+const VALID_THEME_MODES = new Set(['auto', 'light', 'dark']);
+
 /**
  * Resolves `@deepseek-ai/schemastery` from the running DSH Host (including desktop app.asar
  * and global/profile-linked bundles), returning `null` in standalone unit tests without DSH.
@@ -141,6 +143,10 @@ export function normalizePluginConfig(raw = {}, { requireApiKey = true } = {}) {
   const rawCacheTtl = unwrapVolatile(src.cacheTtlMs);
   const cacheTtlMs = Number(rawCacheTtl ?? 60_000);
 
+  const rawThemeVal = unwrapVolatile(src.theme);
+  const normalizedTheme = typeof rawThemeVal === 'string' ? rawThemeVal.trim().toLowerCase() : 'auto';
+  const theme = VALID_THEME_MODES.has(normalizedTheme) ? normalizedTheme : 'auto';
+
   const quotaRaw = unwrapVolatile(src.dailyQuota) ?? {};
   const monToThuHours = Number(quotaRaw.monToThuHours ?? 8.0);
   const fridayHours = Number(quotaRaw.fridayHours ?? 6.0);
@@ -156,6 +162,7 @@ export function normalizePluginConfig(raw = {}, { requireApiKey = true } = {}) {
     defaultQaAssigneeId,
     allowInsecureTls,
     krokiBaseUrl,
+    theme,
     cacheTtlMs: Number.isFinite(cacheTtlMs) && cacheTtlMs >= 0 ? cacheTtlMs : 60_000,
     dailyQuota: Object.freeze({
       monToThuHours: Number.isFinite(monToThuHours) && monToThuHours >= 0 ? monToThuHours : 8.0,
@@ -172,9 +179,10 @@ export function normalizePluginConfig(raw = {}, { requireApiKey = true } = {}) {
 export function tryReadLiveConfig(raw = {}) {
   try {
     const config = normalizePluginConfig(raw, { requireApiKey: false });
+    const { theme: _ignoredTheme, ...runtimeCore } = config;
     const fingerprint = crypto
       .createHash('sha256')
-      .update(JSON.stringify(config))
+      .update(JSON.stringify(runtimeCore))
       .digest('hex');
     return { ok: true, configured: config.configured, config, fingerprint };
   } catch (err) {
@@ -220,6 +228,11 @@ export function buildSchemasteryConfig(Schema) {
       ),
       krokiBaseUrl: withVolatile(
         Schema.string().default('').description('受控 Kroki 服务端渲染地址（可选，如 https://kroki.internal/）')
+      ),
+      theme: withVolatile(
+        Schema.union(['auto', 'light', 'dark'])
+          .default('auto')
+          .description('工作台界面主题（跟随宿主 / 浅色 / 深色）')
       ),
       cacheTtlMs: withVolatile(
         Schema.natural().default(60_000).description('迭代单据池服务端内存缓存毫秒数')
