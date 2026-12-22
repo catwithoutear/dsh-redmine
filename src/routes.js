@@ -108,6 +108,17 @@ export async function readJsonBody(req, maxBytes = JSON_BODY_LIMIT_BYTES) {
   }
 }
 
+function safeDecodePathParam(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new DomainValidationError('路径参数编码非法', {
+      statusCode: 400,
+      code: 'INVALID_PARAMS',
+    });
+  }
+}
+
 export function sendJson(res, statusCode, payload, secretsToScrub = []) {
   const safeBody = scrubSecretFromText(JSON.stringify(payload), secretsToScrub);
   res.writeHead(statusCode, {
@@ -129,6 +140,8 @@ export function createRedmineHttpHandler({
   securityGuard,
   credentialActions = null,
   updaterActions = null,
+  forgeBridge = null,
+  resolveSessionObject = null,
   getSecretsToScrub = null,
   webRootDir = WEB_ROOT_DIR,
 }) {
@@ -316,7 +329,7 @@ export function createRedmineHttpHandler({
     // 13. GET / PUT /api/redmine/sessions/:sid/binding
     const bindingMatch = /^\/api\/redmine\/sessions\/([^/]+)\/binding$/.exec(pathname);
     if (bindingMatch) {
-      const sid = decodeURIComponent(bindingMatch[1]);
+      const sid = safeDecodePathParam(bindingMatch[1]);
       if (method === 'GET') {
         projections.resolveSessionRecord(sid) || projections.ensureSession(sid);
         const projection = projections.getProjection(sid);
@@ -375,6 +388,62 @@ export function createRedmineHttpHandler({
         sendJson(res, 200, result, secrets);
         return true;
       }
+    }
+
+    // 17. GET /api/redmine/issues/:id/linked-mrs
+    const linkedMrsMatch = /^\/api\/redmine\/issues\/(\d+)\/linked-mrs$/.exec(pathname);
+    if (method === 'GET' && linkedMrsMatch) {
+      const issueId = Number(linkedMrsMatch[1]);
+      const sessionId = sp.get('sessionId') || undefined;
+      const workspaceRoot = sessionId ? projections.getWorkspaceRootForSession(sessionId) : null;
+      const sessionObj = sessionId && typeof resolveSessionObject === 'function' ? resolveSessionObject(sessionId) : null;
+      const { issue } = await guardrails.getIssueDetail(issueId, {
+        includeWiki: false,
+        includeSubtree: false,
+        workspaceRoot,
+      });
+      if (!forgeBridge) {
+        sendJson(
+          res,
+          200,
+          {
+            issueId,
+            cf_56: String(issue?.customFields?.cf_56 || ''),
+            forgeState: 'disabled',
+            forgeHint: '官方「变更请求与工作树」桥接未启用。',
+            items: [],
+          },
+          secrets
+        );
+        return true;
+      }
+      const linked = await forgeBridge.resolveLinkedMergeRequests({
+        issueDetail: issue,
+        session: sessionObj,
+        workspaceRoot,
+      });
+      sendJson(res, 200, linked, secrets);
+      return true;
+    }
+
+    // 18. POST /api/redmine/sessions/:sid/track-mr
+    const trackMrMatch = /^\/api\/redmine\/sessions\/([^/]+)\/track-mr$/.exec(pathname);
+    if (method === 'POST' && trackMrMatch) {
+      if (!forgeBridge) {
+        throw new DomainValidationError('当前 DSH 环境未启用官方「变更请求与工作树」服务', {
+          statusCode: 503,
+          code: 'FORGE_UNAVAILABLE',
+        });
+      }
+      const sid = safeDecodePathParam(trackMrMatch[1]);
+      const body = await readJsonBody(req);
+      const sessionObj = typeof resolveSessionObject === 'function' ? resolveSessionObject(sid) : null;
+      const tracked = await forgeBridge.trackMergeRequestInSession({
+        session: sessionObj,
+        url: body?.url,
+      });
+      sendJson(res, 200, tracked, secrets);
+      return true;
     }
 
     return false;
@@ -508,6 +577,8 @@ export const DSH_ROUTE_DESCRIPTORS = Object.freeze([
   { method: 'DELETE', path: '/api/redmine/credentials' },
   { method: 'GET', path: '/api/redmine/update' },
   { method: 'POST', path: '/api/redmine/update', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'GET', path: '/api/redmine/issues/:id/linked-mrs' },
+  { method: 'POST', path: '/api/redmine/sessions/:sid/track-mr', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
 ]);
 
 export const DSH_WEBSERVER_PREFIXES = Object.freeze(['/api/redmine', '/redmine-workbench']);

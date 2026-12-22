@@ -2,6 +2,27 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.2.0] - 2026-12-22
+
+### New features
+- Added zero-import optional runtime bridge `RedmineForgeBridge` (`src/adapters/forge-bridge.js`) integrating DSH's official `@deepseek-ai/dsh-experimental-forge-bundle` (`ctx.forge` & `ctx.forgeSession`) without duplicating GitLab credentials, API clients, or Diff renderers:
+  - Multi-source linked GitLab MR discovery across Redmine description/journals MR URLs, session-bound `ctx.forgeSession.changeRequests(session)`, and `cf_56` branch lookup via `ctx.forge.findByHead(repo, branch)` (with 60s single-flight TTL cache, protected-branch skip, workspace `remote.origin.url` detection, and optional `defaultGitlabRepoUrl` fallback in Settings).
+  - Live MR snapshot hydration (`state`, `draft`, `checksRollup`, `reviewDecision`, `unresolvedThreads`) with 4-state graceful degradation (`ready`, `unauthenticated` with `glab < 1.122.0` `forge-gitlab.hosts` guidance, `tool-missing`, `disabled`) that never blocks Redmine issue views.
+  - Added Host routes `GET /api/redmine/issues/:id/linked-mrs?sessionId=...` and CSRF-protected `POST /api/redmine/sessions/:sid/track-mr`.
+- Added DSH right-sidebar lightweight issue drawer (`dsh-redmine/issue-drawer`, kind `dsh-redmine-issue`) registered via `ctx.sidebarRightTabs.register` (with Guide card entry), `sidebar.right.pane.tab`, `sidebar.right.pane.tab.title`, and `conversation.session.header.utilities` pill (`[#ID 状态]` / `关联工单`) compatible with `dsh-better-sidebar`. Supports issue binding/switching, live timer controls, linked GitLab MR cards, quick Markdown comments, quick status transitions (respecting `expectedUpdatedOnUtc` and `422` required-field guardrails), and single-entry quick timesheet submission.
+- Added one-click official GitLab MR review interop in both the workbench detail panel and right-sidebar drawer: defaults to opening `dsh-resource://forge-review/<encodedMrUrl>` in the current right-sidebar pane, provides a **分屏查看** (`preferNewPane: true`) action, optional **代码差异** (`ctx.forgeChanges.open`) and **关联到会话** (`POST /api/redmine/sessions/:sid/track-mr`) actions, and gracefully falls back to browser links when Forge is disabled.
+- Added reverse jump action button in `forge.change-request.card.actions` (`id: dsh-redmine-open-issue`) so GitLab MR cards in a Redmine-bound session can jump directly into the Redmine right-sidebar drawer (`Shift`/`Alt`+click for split pane).
+
+### Fixed bugs
+- None.
+
+### Other changes and upgrade steps
+- Declared `@deepseek-ai/dsh-client-ui-sidebar-right` in `package.json` `dsh.client.inject` while keeping `ctx.inject(['sidebarRight', 'sidebarRightTabs'])` optional at runtime; rebuilt zero-dependency `client.js` (`"dependencies": {}` preserved).
+- Added `T-34` (`test/adversarial-regressions.test.js`) covering `normalizeGitlabMrUrl` / `extractGitlabMrUrls`, multi-source `RedmineForgeBridge` resolution & deduplication, 60s `findByHead` caching, protected branch skipping, 4-state degradation (`disabled` / `unauthenticated` with `glab 1.122.0` hint), and `trackMergeRequestInSession` validation, and updated `T-25` slot registration assertions for all 9 client slots + `sidebarRightTabs.register`.
+- Extended real headless Chromium E2E suite `test/browser/workbench-e2e.mjs` (`npm run test:e2e`) with mock `ctx.forge` / `ctx.forgeSession` services exercising `open-forge-mr`, `open-forge-mr-split` (`preferNewPane: true`), and `track-forge-mr` (`43/43` actions, `0` missing, `0` browser errors, `0` unexpected 5xx).
+- Concrete upgrade command:
+  已在 DSH 发现页接入 `https://raw.githubusercontent.com/catwithoutear/dsh-plugins/main/index.json` 的用户可直接在插件设置页点击「检查更新 → 立即升级」；本地包用户可执行 `dsh plugin --profile web add ./dsh-redmine-0.2.0.tgz`（或通过 DSH 桌面端插件管理界面安装）。
+
 ## [0.1.8] - 2026-12-22
 
 ### New features

@@ -592,6 +592,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
     assert.deepEqual([...plugin.inject], ['slots', 'locale', 'layout']);
 
     const registeredSlots = [];
+    const registeredRightTabs = [];
     let connectedFormNs = null;
     const clientCtx = {
       effect: (fn) => fn(),
@@ -609,6 +610,18 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
             },
           });
         }
+        if (deps.includes('sidebarRightTabs')) {
+          cb({
+            effect: (fn) => fn(),
+            sidebarRight: { openTab: () => {}, openResource: () => {} },
+            sidebarRightTabs: {
+              register: (def) => {
+                registeredRightTabs.push(def);
+                return () => {};
+              },
+            },
+          });
+        }
       },
       slots: {
         inject: (_name, cb) => cb(),
@@ -620,14 +633,22 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
     };
     plugin.apply(clientCtx);
     assert.equal(connectedFormNs, 'dsh-redmine');
+    assert.equal(registeredRightTabs.length, 1);
+    assert.equal(registeredRightTabs[0].id, 'dsh-redmine/issue-drawer');
+    assert.equal(registeredRightTabs[0].kind, 'dsh-redmine-issue');
+    assert.equal(Array.isArray(registeredRightTabs[0].guide), true);
     assert.deepEqual(
       registeredSlots.map((s) => `${s.opts.name}:${s.opts.id || s.opts.key}`).sort(),
       [
+        'conversation.session.header.utilities:dsh-redmine-drawer-trigger',
         'conversation.view:dsh-redmine',
+        'forge.change-request.card.actions:dsh-redmine-open-issue',
         'main:dsh-redmine',
         'settings.section:dsh-redmine',
         'sidebar.panellist.trailing:dsh-redmine',
         'sidebar.panellist:dsh-redmine',
+        'sidebar.right.pane.tab.title:dsh-redmine/issue-drawer',
+        'sidebar.right.pane.tab:dsh-redmine/issue-drawer',
       ]
     );
   });
@@ -2603,5 +2624,255 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
     const leakRes = await callRoute('PUT', '/api/redmine/credentials', { apiKey: 'SUPER_SECRET_KEY_XYZ987' });
     assert.equal(leakRes.statusCode, 500);
     assert.equal(leakRes.text.includes('SUPER_SECRET_KEY_XYZ987'), false, 'Submitted API key must be scrubbed from error response');
+  });
+
+  await t.test('T-34: v0.2.0 RedmineForgeBridge multi-source GitLab MR resolution, 60s findByHead cache, 4-state degradation, and track-mr route', async () => {
+    const {
+      RedmineForgeBridge,
+      extractGitlabMrUrls,
+      extractRedmineIssueIdsFromText,
+      normalizeGitlabMrUrl,
+    } = await import('../src/adapters/forge-bridge.js');
+
+    // 1. URL extraction, canonicalization, and credential rejection
+    assert.equal(normalizeGitlabMrUrl('https://user:pass@gitlab.scutech.com/a/b/-/merge_requests/1'), null);
+    assert.equal(
+      normalizeGitlabMrUrl('https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420/diffs?view=inline).')?.url,
+      'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420'
+    );
+    const extracted = extractGitlabMrUrls(
+      'See https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420/commits and https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420.'
+    );
+    assert.equal(extracted.length, 1);
+    assert.equal(extracted[0].iid, 420);
+    assert.deepEqual(extractRedmineIssueIdsFromText('fix(#135054): align with #135055'), [135054, 135055]);
+
+    // 2. Multi-source resolution (url + session + branch findByHead) + deduplication + 60s cache
+    let findByHeadCalls = 0;
+    let fakeNow = Date.parse('2026-12-22T09:00:00Z');
+    const repo = { forge: 'gitlab', host: 'gitlab.scutech.com', owner: 'dbackup', name: 'dbackup2' };
+    const trackedCalls = [];
+    const mockForge = {
+      readiness: async (target, signal) => {
+        if (!(signal instanceof AbortSignal)) throw new TypeError('readiness requires AbortSignal');
+        if (!target || typeof target.host !== 'string' || !target.host) throw new TypeError('readiness requires host');
+        return { state: 'ready' };
+      },
+      repositoryFromRemote: (remote) => (remote.includes('gitlab.scutech.com') ? repo : undefined),
+      changeRequestFromUrl: (url) => {
+        const m = /merge_requests\/(\d+)/.exec(url);
+        return m ? { repository: repo, number: Number(m[1]) } : undefined;
+      },
+      changeRequestUrl: (ref) => `https://${ref.repository.host}/${ref.repository.owner}/${ref.repository.name}/-/merge_requests/${ref.number}`,
+      findByHead: async (_r, branch, signal) => {
+        if (!(signal instanceof AbortSignal)) throw new TypeError('findByHead requires AbortSignal');
+        findByHeadCalls += 1;
+        if (branch === 'feat/cnware-fix') {
+          return [{ repository: repo, number: 421 }];
+        }
+        return [];
+      },
+      latest: (ref) => {
+        if (ref.number === 420) {
+          return {
+            ref,
+            url: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420',
+            title: 'fix(#135054): unmount dedup pool',
+            state: 'open',
+            draft: false,
+            headBranch: 'feat/cnware-fix',
+            baseBranch: 'main',
+            mergeability: 'mergeable',
+            mergeReady: true,
+            checksRollup: 'success',
+            reviewDecision: 'approved',
+            unresolvedThreads: 0,
+            updatedAt: '2026-12-22T08:50:00Z',
+          };
+        }
+        if (ref.number === 421) {
+          return {
+            snapshot: {
+              ref,
+              url: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/421',
+              title: 'Draft: follow-up test for #135054',
+              state: 'open',
+              draft: true,
+              headBranch: 'feat/cnware-fix',
+              baseBranch: 'main',
+              checksRollup: 'pending',
+              reviewDecision: 'review-required',
+              unresolvedThreads: 2,
+            },
+          };
+        }
+        return undefined;
+      },
+    };
+    const mockForgeSession = {
+      changeRequests: () => [
+        {
+          url: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420',
+          ref: { repository: repo, number: 420 },
+          // Exact DSH 0.3.0-rc.4 SessionChangeRequest shape (`update.snapshot`)
+          update: { key: 'gitlab:420', fetchedAt: '2026-12-22T08:50:00Z', snapshot: { title: 'fix(#135054): unmount dedup pool', state: 'open', headBranch: 'feat/cnware-fix' } },
+        },
+      ],
+      track: (_session, url) => {
+        trackedCalls.push(url);
+      },
+    };
+
+    const bridge = new RedmineForgeBridge({
+      getForge: () => mockForge,
+      getForgeSession: () => mockForgeSession,
+      nowFn: () => fakeNow,
+      readOriginRemoteFn: async () => 'git@gitlab.scutech.com:dbackup/dbackup2.git',
+    });
+
+    const sampleDetail = {
+      id: 135054,
+      customFields: { cf_56: 'feat/cnware-fix' },
+      rawDescriptionTextile: 'MR: https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420/diffs',
+      journals: [],
+    };
+    const r1 = await bridge.resolveLinkedMergeRequests({
+      issueDetail: sampleDetail,
+      session: { id: 's-1' },
+      workspaceRoot: '/tmp/ws',
+    });
+    assert.equal(r1.forgeState, 'ready');
+    assert.equal(r1.items.length, 2);
+    assert.equal(r1.items[0].iid, 420, 'Session-tracked MR must sort first');
+    assert.deepEqual(r1.items[0].sources.sort(), ['session', 'url']);
+    assert.equal(r1.items[0].trackedInSession, true);
+    assert.equal(r1.items[0].checksRollup, 'success');
+    assert.equal(r1.items[1].iid, 421, 'Branch-matched MR must be discovered via findByHead');
+    assert.equal(r1.items[1].draft, true);
+    assert.equal(r1.items[1].unresolvedThreads, 2);
+    assert.equal(findByHeadCalls, 1);
+
+    // Repeat within 60s -> hits cache!
+    fakeNow += 30_000;
+    await bridge.resolveLinkedMergeRequests({ issueDetail: sampleDetail, session: { id: 's-1' }, workspaceRoot: '/tmp/ws' });
+    assert.equal(findByHeadCalls, 1, 'findByHead must be cached for 60s');
+
+    // Protected branch (main) must skip findByHead
+    await bridge.resolveLinkedMergeRequests({
+      issueDetail: { id: 135054, customFields: { cf_56: 'main' }, rawDescriptionTextile: '', journals: [] },
+      session: { id: 's-1' },
+      workspaceRoot: '/tmp/ws',
+    });
+    assert.equal(findByHeadCalls, 1, 'Protected branch main must NOT call findByHead');
+
+    // 3. Degradation states: disabled, unauthenticated (glab < 1.122.0 hint), and throwing forge
+    const disabledBridge = new RedmineForgeBridge({ getForge: () => undefined, getForgeSession: () => undefined });
+    const disabledRes = await disabledBridge.resolveLinkedMergeRequests({ issueDetail: sampleDetail });
+    assert.equal(disabledRes.forgeState, 'disabled');
+    assert.equal(disabledRes.items.length, 1, 'URL-extracted MR must still appear when forge is disabled');
+    assert.equal(disabledRes.items[0].canOpenInForge, false);
+
+    const unauthBridge = new RedmineForgeBridge({
+      getForge: () => ({
+        readiness: async () => ({ state: 'unauthenticated', signIn: { command: 'glab auth login' } }),
+        repositoryFromRemote: () => repo,
+      }),
+      readOriginRemoteFn: async () => 'https://gitlab.scutech.com/dbackup/dbackup2.git',
+    });
+    const unauthRes = await unauthBridge.resolveLinkedMergeRequests({ issueDetail: sampleDetail });
+    assert.equal(unauthRes.forgeState, 'unauthenticated');
+    assert.ok(unauthRes.forgeHint.includes('1.122.0'), 'Unauthenticated hint must remind glab < 1.122.0 hosts config');
+    assert.ok(unauthRes.forgeHint.includes('glab auth login'));
+
+    // 3b. DSH 0.3.0-rc.4 regressions (Stage 3 R1): `unavailable` -> degraded (not tool-missing), empty host skips readiness,
+    //     sync watch disposal + `{ brief }` + `{ failure }` fast short-circuit, and malformed defaultGitlabRepoUrl non-fatal
+    const unavailBridge = new RedmineForgeBridge({
+      getForge: () => ({
+        readiness: async (target, signal) => {
+          assert.ok(signal instanceof AbortSignal);
+          assert.equal(target.host, 'gitlab.scutech.com');
+          return { state: 'unavailable', message: 'forge-gitlab does not serve gitlab.scutech.com' };
+        },
+        repositoryFromRemote: () => repo,
+      }),
+      readOriginRemoteFn: async () => 'https://gitlab.scutech.com/dbackup/dbackup2.git',
+    });
+    const unavailRes = await unavailBridge.resolveLinkedMergeRequests({ issueDetail: sampleDetail });
+    assert.equal(unavailRes.forgeState, 'degraded', 'unavailable must map to degraded, not tool-missing');
+    assert.ok(unavailRes.forgeHint.includes('does not serve gitlab.scutech.com'));
+
+    let emptyHostReadinessCalls = 0;
+    const noHostBridge = new RedmineForgeBridge({
+      getForge: () => ({
+        readiness: async () => {
+          emptyHostReadinessCalls += 1;
+          return { state: 'ready' };
+        },
+      }),
+      readOriginRemoteFn: async () => '',
+    });
+    const noHostRes = await noHostBridge.resolveLinkedMergeRequests({
+      issueDetail: { id: 999, customFields: {}, rawDescriptionTextile: '', journals: [] },
+    });
+    assert.equal(emptyHostReadinessCalls, 0, 'Empty hostHint must skip forge.readiness');
+    assert.equal(noHostRes.forgeState, 'none');
+
+    let syncDisposed = 0;
+    const watchBridge = new RedmineForgeBridge({
+      getForge: () => ({
+        readiness: async () => ({ state: 'ready' }),
+        changeRequestFromUrl: () => ({ repository: repo, number: 500 }),
+        changeRequestUrl: () => 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/500',
+        latest: () => undefined,
+        watch: (_ref, cb) => {
+          cb({ key: 'k', fetchedAt: '2026-12-22T09:00:00Z', brief: { state: 'merged', title: 'Sync brief MR', checksRollup: 'success' } });
+          return () => { syncDisposed += 1; };
+        },
+      }),
+    });
+    const watchRes = await watchBridge.resolveLinkedMergeRequests({
+      issueDetail: { id: 500, customFields: {}, rawDescriptionTextile: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/500', journals: [] },
+    });
+    assert.equal(syncDisposed, 1, 'Synchronous watch settlement must still invoke returned disposer');
+    assert.equal(watchRes.items[0].state, 'merged');
+    assert.equal(watchRes.items[0].title, 'Sync brief MR');
+
+    const t0Fail = Date.now();
+    const failWatchBridge = new RedmineForgeBridge({
+      getForge: () => ({
+        readiness: async () => ({ state: 'ready' }),
+        changeRequestFromUrl: () => ({ repository: repo, number: 501 }),
+        changeRequestUrl: () => 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/501',
+        latest: () => undefined,
+        watch: (_ref, cb) => {
+          queueMicrotask(() => cb({ key: 'k', fetchedAt: '2026-12-22T09:00:00Z', failure: { message: 'boom' } }));
+          return () => {};
+        },
+      }),
+    });
+    const failWatchRes = await failWatchBridge.resolveLinkedMergeRequests({
+      issueDetail: { id: 501, customFields: {}, rawDescriptionTextile: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/501', journals: [] },
+    });
+    assert.ok(Date.now() - t0Fail < 500, 'Failure update must short-circuit hydration immediately');
+    assert.equal(failWatchRes.items[0].state, null);
+
+    const { normalizePluginConfig } = await import('../src/config.js');
+    const badRepoCfg = normalizePluginConfig({ apiKey: 'k_valid', defaultGitlabRepoUrl: 'not a valid url' });
+    assert.equal(badRepoCfg.defaultGitlabRepoUrl, '', 'Malformed optional defaultGitlabRepoUrl must be ignored, not crash runtime');
+    const sshRepoCfg = normalizePluginConfig({ apiKey: 'k_valid', defaultGitlabRepoUrl: 'git@gitlab.scutech.com:dbackup/dbackup2.git' });
+    assert.equal(sshRepoCfg.defaultGitlabRepoUrl, 'git@gitlab.scutech.com:dbackup/dbackup2.git');
+
+    // 4. trackMergeRequestInSession validation & execution
+    await assert.rejects(
+      () => bridge.trackMergeRequestInSession({ session: { id: 's-1' }, url: 'javascript:alert(1)' }),
+      (err) => err?.code === 'INVALID_MR_URL' && err?.statusCode === 400
+    );
+    const tracked = await bridge.trackMergeRequestInSession({
+      session: { id: 's-1' },
+      url: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/421/diffs',
+    });
+    assert.equal(tracked.tracked, true);
+    assert.equal(tracked.iid, 421);
+    assert.deepEqual(trackedCalls, ['https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/421']);
   });
 });

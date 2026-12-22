@@ -1,3 +1,4 @@
+import { RedmineForgeBridge } from './adapters/forge-bridge.js';
 import {
   PluginUpdateError,
   applyPluginUpdate,
@@ -88,6 +89,7 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
   }
 
   const securityGuard = options.securityGuard || new RouteSecurityGuard(options.securityOptions);
+  const forgeBridge = options.forgeBridge || new RedmineForgeBridge();
   const httpHandler = createRedmineHttpHandler({
     config,
     guardrails,
@@ -95,6 +97,8 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
     securityGuard,
     credentialActions: options.credentialActions || null,
     updaterActions: options.updaterActions || null,
+    forgeBridge,
+    resolveSessionObject: options.resolveSessionObject || null,
     getSecretsToScrub: options.getSecretsToScrub || null,
     webRootDir: options.webRootDir,
   });
@@ -109,6 +113,7 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
   const dispose = () => {
     client.invalidateCaches();
     guardrails.invalidateHoursCache();
+    forgeBridge.invalidateCaches();
     if (!options.sharedProjections) {
       projections.dispose();
     }
@@ -121,6 +126,7 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
     guardrails,
     projections,
     securityGuard,
+    forgeBridge,
     httpHandler,
     toolBridge,
     tools,
@@ -366,6 +372,24 @@ export async function apply(ctx, rawConfig = {}) {
     return null;
   };
 
+  const resolveRawSession = (sid) => {
+    try {
+      const agents = readOptionalService(ctx, 'agents');
+      if (agents && typeof agents.get === 'function') {
+        const agent = agents.get(sid);
+        if (agent) return agent.session || agent;
+      }
+      const sessions = readOptionalService(ctx, 'sessions');
+      if (sessions && typeof sessions.get === 'function') {
+        const s = sessions.get(sid);
+        if (s) return s;
+      }
+    } catch {
+      // ignore optional service lookup errors
+    }
+    return null;
+  };
+
   const securityGuard = new RouteSecurityGuard();
   const sharedProjections = new RedmineProjectionService({
     guardrails: null,
@@ -452,6 +476,13 @@ export async function apply(ctx, rawConfig = {}) {
   let liveAutoRefreshMinutes = 5;
   let liveDesktopNotifications = false;
   let liveUpdateManifestUrl = '';
+  let liveDefaultGitlabRepoUrl = '';
+
+  const sharedForgeBridge = new RedmineForgeBridge({
+    getForge: () => readOptionalService(ctx, 'forge'),
+    getForgeSession: () => readOptionalService(ctx, 'forgeSession'),
+    getDefaultGitlabRepoUrl: () => liveDefaultGitlabRepoUrl,
+  });
 
   const getLiveMeta = () => ({
     pluginVersion,
@@ -559,6 +590,7 @@ export async function apply(ctx, rawConfig = {}) {
       liveAutoRefreshMinutes = live.config.autoRefreshMinutes ?? 5;
       liveDesktopNotifications = Boolean(live.config.desktopNotifications);
       liveUpdateManifestUrl = live.config.updateManifestUrl || '';
+      liveDefaultGitlabRepoUrl = live.config.defaultGitlabRepoUrl || '';
     }
     if (!live.ok || !live.configured) {
       if (activeRuntime) {
@@ -572,9 +604,11 @@ export async function apply(ctx, rawConfig = {}) {
       if (activeRuntime) activeRuntime.dispose();
       activeRuntime = createRedminePluginRuntime(live.config, {
         resolveSession,
+        resolveSessionObject: resolveRawSession,
         resolveWorkspaceRoot: resolveWorkspaceForAgent,
         sharedProjections,
         securityGuard,
+        forgeBridge: sharedForgeBridge,
         getTheme: () => liveTheme,
         getLiveMeta,
         getSecretsToScrub: getActiveSecrets,
@@ -790,6 +824,7 @@ export async function apply(ctx, rawConfig = {}) {
       activeRuntime = null;
       activeFingerprint = null;
     }
+    sharedForgeBridge.invalidateCaches();
     sharedProjections.dispose();
   };
 
@@ -798,6 +833,7 @@ export async function apply(ctx, rawConfig = {}) {
 
 export {
   ScutechRedmineClient,
+  RedmineForgeBridge,
   TextileMacroCodec,
   HierarchyAggregator,
   TransitionValidator,
