@@ -45,7 +45,16 @@ const SAFE_ATTACHMENT_SRC_RE = /^\/api\/redmine\/attachments\/\d+$/;
 const SCOPE_LABELS = Object.freeze({
   sole: '仅我独担',
   collab: '含多人协作',
+  watched: '我关注的',
+  reported: '我报告的',
   all: '全项目',
+});
+
+const ACTIVITY_KIND_LABELS = Object.freeze({
+  status_and_comment: '状态变更与评论',
+  status: '状态变更',
+  comment: '新增评论',
+  updated: '单据更新',
 });
 
 const BRANCH_STATE_LABELS = Object.freeze({
@@ -166,9 +175,14 @@ export class RedmineWorkbenchView {
 
       activeModal: null,
       stagedTimesheet: [],
+      activityItems: [],
       bannerMessage: '',
       loadErrorMessage: '',
     };
+
+    this._onOwnIssueMutation = typeof opts.onOwnIssueMutation === 'function' ? opts.onOwnIssueMutation : null;
+    this._onMarkActivityRead = typeof opts.onMarkActivityRead === 'function' ? opts.onMarkActivityRead : null;
+    this._onMarkActivityIssueRead = typeof opts.onMarkActivityIssueRead === 'function' ? opts.onMarkActivityIssueRead : null;
 
     this._discoveredStatusesById = new Map();
     this._listAbortController = null;
@@ -215,6 +229,14 @@ export class RedmineWorkbenchView {
     this.state.themeOverride = normalized !== 'auto';
     this.state.theme = normalized === 'auto' ? this._detectHostTheme() : normalized;
     this._syncThemeDom();
+  }
+
+  setActivityItems(items) {
+    this.state.activityItems = Array.isArray(items) ? items : [];
+    if (this.state.activityItems.length === 0 && this.state.openMenuId === 'activity') {
+      this._closeOpenMenu({ restoreFocus: false });
+    }
+    this._renderActivityDropdown();
   }
 
   _readSavedDetailWidth() {
@@ -800,6 +822,9 @@ export class RedmineWorkbenchView {
         this.state.activeDetail = issue;
         this._renderDetailRegion();
       }
+      if (this._onOwnIssueMutation) {
+        this._onOwnIssueMutation(Number(issueId), issue?.updatedOnUtc || new Date().toISOString());
+      }
       this.state.bannerMessage = `单据 #${issueId} 已更新为 ${issue.status.displayLabelZh}`;
       await this.reloadIssues({ forceServerQuery: Boolean(this.state.serverSearchQuery) });
     } catch (err) {
@@ -1050,6 +1075,8 @@ export class RedmineWorkbenchView {
       this._renderTrackerDropdown(metrics);
     } else if (menuId === 'transition') {
       this._renderTransitionDropdown();
+    } else if (menuId === 'activity') {
+      this._renderActivityDropdown();
     }
   }
 
@@ -1074,6 +1101,7 @@ export class RedmineWorkbenchView {
 
   _toggleDropdownMenu(menuId, triggerEl) {
     if (!menuId) return;
+    if (menuId === 'activity' && this.state.activityItems.length === 0) return;
     if (this.state.openMenuId === menuId) {
       this.overlayStack.remove(`menu-${menuId}`, { restoreFocus: true });
       this.state.openMenuId = null;
@@ -1160,20 +1188,55 @@ export class RedmineWorkbenchView {
 
   _renderScopeListboxMarkup() {
     if (this.state.openMenuId !== 'scope') return '';
+    const renderOpts = (pairs) =>
+      pairs
+        .map(
+          ([sc, label]) => `
+        <button type="button" role="option" class="rm-listbox-option" aria-selected="${this.state.scope === sc}" data-action="set-scope" data-scope="${sc}">
+          <span>${label}</span>
+        </button>`
+        )
+        .join('');
+
     return `
       <div class="rm-listbox" role="listbox" data-menu-box="scope" aria-label="选择经办范围">
-        ${[
+        ${renderOpts([
           ['sole', '仅我独担'],
           ['collab', '含多人协作'],
-          ['all', '全项目'],
-        ]
-          .map(
-            ([sc, label]) => `
-          <button type="button" role="option" class="rm-listbox-option" aria-selected="${this.state.scope === sc}" data-action="set-scope" data-scope="${sc}">
-            <span>${label}</span>
-          </button>`
-          )
+        ])}
+        <div class="rm-listbox-divider" role="separator"></div>
+        ${renderOpts([
+          ['watched', '我关注的'],
+          ['reported', '我报告的'],
+        ])}
+        <div class="rm-listbox-divider" role="separator"></div>
+        ${renderOpts([['all', '全项目']])}
+      </div>
+    `;
+  }
+
+  _renderActivityListboxMarkup() {
+    if (this.state.openMenuId !== 'activity' || this.state.activityItems.length === 0) return '';
+    return `
+      <div class="rm-listbox rm-listbox-right" role="listbox" data-menu-box="activity" aria-label="未读工单动态">
+        ${this.state.activityItems
+          .map((item) => {
+            const kindLabel = ACTIVITY_KIND_LABELS[item.summaryKind] || '单据更新';
+            const actorText = item.actorName ? `${item.actorName} ` : '';
+            return `
+              <button type="button" role="option" class="rm-listbox-option" aria-selected="false" data-action="open-activity-issue" data-issue-id="${Number(item.id)}">
+                <span style="display:flex;flex-direction:column;gap:2px;min-width:0;flex:1">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">#${Number(item.id)} ${escapeHtml(item.subject)}</span>
+                  <span class="rm-status-sub">${escapeHtml(actorText + kindLabel)}</span>
+                </span>
+                ${item.status ? `<span class="rm-badge" data-tone="${statusBadgeTone(item.status)}">${escapeHtml(item.status.displayLabelZh || item.status.name)}</span>` : ''}
+              </button>`;
+          })
           .join('')}
+        <div class="rm-listbox-divider" role="separator"></div>
+        <button type="button" role="option" aria-selected="false" class="rm-listbox-option" data-action="mark-activity-read">
+          <span>全部标为已读</span>
+        </button>
       </div>
     `;
   }
@@ -1345,9 +1408,17 @@ export class RedmineWorkbenchView {
                             <button type="button" class="rm-card-title-btn" data-action="open-detail" data-issue-id="${iss.id}">
                               ${escapeHtml(iss.subject)}
                             </button>
-                            <div class="rm-group">
+                            <div class="rm-group" style="flex-wrap: wrap">
                               ${iss.customFields.cf_56 ? `<span class="rm-code">${escapeHtml(iss.customFields.cf_56)}</span>` : ''}
                               ${collabCount > 0 ? `<span class="rm-badge" data-tone="doing">+${collabCount} 人协作</span>` : ''}
+                              ${
+                                (this.state.scope === 'watched' || this.state.scope === 'reported') &&
+                                !iss.assignees.some((a) => a.isMe)
+                                  ? `<span class="rm-badge" data-tone="review">${iss.author?.isMe ? '我报告' : '关注中'}</span>${
+                                      iss.assignees[0]?.name ? `<span class="rm-code">经办 ${escapeHtml(iss.assignees[0].name)}</span>` : ''
+                                    }`
+                                  : ''
+                              }
                               <span class="rm-code">本人 ${iss.mySprintSpentHours}h / 总计 ${iss.issueTotalSpentHours}h</span>
                             </div>
                           </article>
@@ -1875,7 +1946,13 @@ export class RedmineWorkbenchView {
               <strong>DBackup 任务工作台</strong>
               <div class="rm-group" role="tablist" aria-label="视图模式" data-region="view-tabs"></div>
             </div>
-            <div class="rm-group" data-region="toolbar-stats"></div>
+            <div class="rm-group">
+              <div class="rm-dropdown" data-dropdown="activity" hidden>
+                <button type="button" class="rm-btn rm-btn-active" data-action="toggle-menu" data-menu="activity" data-region="activity-trigger" aria-haspopup="listbox" aria-expanded="false"></button>
+                <div data-region="activity-listbox-host"></div>
+              </div>
+              <div class="rm-group" data-region="toolbar-stats"></div>
+            </div>
           </div>
           <div class="rm-toolbar-row rm-filter-bar" role="search" aria-label="任务筛选器">
             <div class="rm-dropdown" data-dropdown="version">
@@ -1993,15 +2070,35 @@ export class RedmineWorkbenchView {
       : '';
   }
 
+  _renderActivityDropdown() {
+    if (!this._ensureShell()) return;
+    const unreadCount = this.state.activityItems.length;
+    const wrap = this.mountEl.querySelector('[data-dropdown="activity"]');
+    if (wrap) {
+      wrap.hidden = unreadCount === 0;
+    }
+    const trigger = this.mountEl.querySelector('[data-region="activity-trigger"]');
+    if (trigger) {
+      trigger.textContent = unreadCount > 0 ? `新动态 (${unreadCount > 99 ? '99+' : unreadCount})` : '';
+      trigger.setAttribute('aria-expanded', String(unreadCount > 0 && this.state.openMenuId === 'activity'));
+    }
+    const host = this.mountEl.querySelector('[data-region="activity-listbox-host"]');
+    if (host) {
+      host.innerHTML = this._renderActivityListboxMarkup();
+    }
+  }
+
   _renderToolbarStats(metrics = null) {
     if (!this._ensureShell()) return;
     const statsEl = this.mountEl.querySelector('[data-region="toolbar-stats"]');
     if (!statsEl) return;
     const derived = metrics || this._deriveDisplayMetrics();
     const daySummary = this.state.bootstrap?.activeDaySummary;
+    const progressLabel =
+      this.state.scope === 'sole' || this.state.scope === 'collab' ? '完成进度' : '当前范围已结单';
     statsEl.innerHTML = `
       ${this.state.isLoadingIssues ? `<span class="rm-loading-badge" role="status" aria-live="polite">加载中...</span>` : ''}
-      <span class="rm-code">完成进度 ${derived.sprintProgress.doneCount}/${derived.sprintProgress.totalCount}</span>
+      <span class="rm-code">${progressLabel} ${derived.sprintProgress.doneCount}/${derived.sprintProgress.totalCount}</span>
       ${daySummary ? `<span class="rm-code">今日工时 ${daySummary.loggedHours}h / ${daySummary.quotaHours}h</span>` : ''}
       <button type="button" class="rm-btn" data-action="open-timesheet-modal">
         待提交工时 (${this.state.stagedTimesheet.length})
@@ -2049,6 +2146,7 @@ export class RedmineWorkbenchView {
     this._renderStatusDropdown(derived);
     this._renderTrackerDropdown(derived);
     this._renderFilterReset();
+    this._renderActivityDropdown();
     this._renderToolbarStats(derived);
     this._renderViewTabs();
     this._renderBanner();
@@ -2082,6 +2180,27 @@ export class RedmineWorkbenchView {
     }
 
     const derived = metrics || this._deriveDisplayMetrics();
+    if (
+      (this.state.scope === 'watched' || this.state.scope === 'reported') &&
+      this.state.versionId !== 'all' &&
+      this.state.issues.length === 0 &&
+      !this.state.isLoadingIssues
+    ) {
+      const scopeLabel = SCOPE_LABELS[this.state.scope] || '当前范围';
+      mainEl.innerHTML = `
+        <div class="rm-card" style="max-width: 520px; margin: 40px auto; padding: 20px;" role="status">
+          <div style="font-size: 14px; font-weight: 600; margin-bottom: 6px">当前版本下暂无「${escapeHtml(scopeLabel)}」单据</div>
+          <p style="margin: 0 0 12px 0; font-size: 13px; color: var(--rm-text-secondary); line-height: 1.55;">
+            部分提报或跨组关注的缺陷尚未排入特定目标版本，可切换至「全部活跃迭代」查看完整列表。
+          </p>
+          <div>
+            <button type="button" class="rm-btn rm-btn-primary" data-action="pick-version" data-version-id="all">切换至全部版本查看</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
     if (this.state.viewMode === 'kanban') {
       mainEl.innerHTML = this._renderKanban(derived.visibleIssues);
     } else if (this.state.viewMode === 'list') {
@@ -2618,6 +2737,26 @@ export class RedmineWorkbenchView {
       case 'commit-staged-timesheet':
         await this.commitStagedTimesheet();
         return;
+
+      case 'open-activity-issue': {
+        const id = Number(targetEl.getAttribute('data-issue-id'));
+        this._closeOpenMenu({ restoreFocus: false });
+        if (Number.isInteger(id) && id > 0) {
+          this.state.activityItems = this.state.activityItems.filter((x) => Number(x.id) !== id);
+          if (this._onMarkActivityIssueRead) this._onMarkActivityIssueRead(id);
+          this._renderActivityDropdown();
+          await this.openIssueDetail(id, null);
+        }
+        return;
+      }
+
+      case 'mark-activity-read': {
+        this._closeOpenMenu({ restoreFocus: false });
+        this.state.activityItems = [];
+        if (this._onMarkActivityRead) this._onMarkActivityRead();
+        this._renderActivityDropdown();
+        return;
+      }
 
       case 'close-modal':
         if (targetEl.classList?.contains('rm-modal-backdrop') && event.target !== targetEl) {

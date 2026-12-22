@@ -2,6 +2,26 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.1.8] - 2026-12-22
+
+### New features
+- Integrated DSH `0.3.x` native credential storage (`ctx.credentials`, record key `dsh-redmine/default` in `~/.dsh/.credentials.yaml` with `0600` permissions shared across Desktop and Web profiles) with 4-tier credential resolution (`credentials` > legacy `settings` > `credentials-ref` > `REDMINE_API_KEY`), one-time silent auto-migration of legacy keys, live hot-reload on `credentials/record-updated` / `credentials/reference-updated`, and upstream-independent `GET / PUT / DELETE /api/redmine/credentials` management in **设置 → Redmine 工作台**.
+- Added **我关注的** (`scope=watched`, upstream `watcher_id=me`) and **我报告的** (`scope=reported`, upstream `author_id=me`) issue views in the workbench scope dropdown, preserving `author` metadata, contextual role badges on cards, accurate progress labels, and an empty-state CTA to switch to all open versions when a target version contains no watched/reported tickets.
+- Added lightweight background activity polling and unread badges: `GET /api/redmine/activity-digest` (45s TTL cache, single-flight coalescing, self-authored journal filtering via `getRawIssueDetail`, partial-failure non-caching) paired with a client-side `createActivityMonitor` (`autoRefreshMinutes` default `5`, pauses on `document.hidden`, exponential backoff on outage), styled sidebar unread count badge (`sidebar.panellist.trailing`), persistent toolbar **新动态** dropdown (`open-activity-issue`, `mark-activity-read`), and opt-in aggregated desktop `Notification` (`desktopNotifications: false` by default).
+- Added in-plugin online update checker & one-click updater (`src/adapters/plugin-updater.js`, `GET / POST /api/redmine/update`, Settings panel version card) consuming `https://raw.githubusercontent.com/catwithoutear/dsh-plugins/main/updates/dsh-redmine.json` with strict HTTPS-only/no-downgrade redirect checks, 10s timeout, 256 KiB cap, 40-char SHA & trusted-origin/subpath verification, `expectedVersion` TOCTOU confirmation, and graceful fallback instructions for local `.tgz` installations.
+- Added optional `repository_dispatch` (`plugin-released`) notification in `.github/workflows/release.yml` to sync new releases into the public `catwithoutear/dsh-plugins` metadata index whenever `PLUGIN_INDEX_DISPATCH_TOKEN` is configured.
+
+### Fixed bugs
+- None.
+
+### Other changes and upgrade steps
+- Rebuilt zero-dependency DSH client bundle (`client.js`) via `npm run build:client` (`"dependencies": {}` preserved).
+- Added `T-33` (`test/adversarial-regressions.test.js`) covering plugin updater manifest validation, SSRF redirect downgrade blocking, empty `expectedVersion` / missing `bundle.source` / `&path:` rejections, 4-tier credential priority & fingerprint isolation, `watched`/`reported` upstream query mapping, `getActivityDigest` self-filter + 45s cache + all-failure non-caching, `GET/PUT /api/redmine/credentials` status/validation/secret-scrubbing, and Cordis `apply()` auto-migration.
+- Extended headless Chromium E2E suite `test/browser/workbench-e2e.mjs` (`npm run test:e2e`) to exercise `watched`/`reported` scopes, `GET /api/redmine/activity-digest`, `GET /api/redmine/credentials`, persistent `activity` dropdown across toolbar refreshes, `open-activity-issue`, and `mark-activity-read` (`display: none`), passing with 40/40 actions, 0 browser errors, and 0 unexpected 5xx.
+- Verified all 5 local gates (`npm run check:dsh`, `npm run probe:self-test`, `npm test` 32/32 pass, `npm pack --dry-run --ignore-scripts`, `git diff --check`) plus `npm run test:e2e` and adversarial code re-review.
+- Concrete upgrade command:
+  已在 DSH 发现页接入 `https://raw.githubusercontent.com/catwithoutear/dsh-plugins/main/index.json` 的用户可直接在插件设置页点击「检查更新 → 立即升级」；本地包用户可执行 `dsh plugin --profile web add ./dsh-redmine-0.1.8.tgz`（或通过 DSH 桌面端插件管理界面安装）。
+
 ## [0.1.7] - 2026-12-22
 
 ### New features

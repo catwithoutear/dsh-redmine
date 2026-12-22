@@ -11,8 +11,9 @@ import { DomainValidationError, TransitionValidator } from './transition-validat
 import { TimesheetLedger } from './timesheet-ledger.js';
 import { TriageNoteStore } from './triage-note-store.js';
 
-const VALID_SCOPES = new Set(['sole', 'collab', 'all']);
+const VALID_SCOPES = new Set(['sole', 'collab', 'watched', 'reported', 'all']);
 const VALID_STATUS_COLUMNS = new Set(['todo', 'doing', 'review', 'done']);
+const ACTIVITY_DIGEST_TTL_MS = 45_000;
 
 function extractFirstWikiLink(textile) {
   const match = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/.exec(String(textile || ''));
@@ -36,6 +37,7 @@ export class DomainGuardrailService {
     this.codec = deps.codec;
     this.nowFn = deps.nowFn || (() => Date.now());
     this.getTheme = typeof deps.getTheme === 'function' ? deps.getTheme : () => this.client.config.theme || 'auto';
+    this.getLiveMeta = typeof deps.getLiveMeta === 'function' ? deps.getLiveMeta : () => ({});
     this.hierarchy = deps.hierarchyAggregator || new HierarchyAggregator(this.client);
     this.transitions = deps.transitionValidator || new TransitionValidator(this.client, this.codec);
     this.timesheet = deps.timesheetLedger || new TimesheetLedger(this.client, { nowFn: this.nowFn });
@@ -44,6 +46,8 @@ export class DomainGuardrailService {
     this._recentHoursCache = null; // { expiresAt, map: Map<number, number> }
     this._inFlightHoursPromise = null;
     this._hoursCacheEpoch = 0;
+    this._activityDigestCache = new Map();
+    this._inFlightDigest = new Map();
   }
 
   invalidateHoursCache() {
@@ -114,11 +118,16 @@ export class DomainGuardrailService {
       this.timesheet.getTimesheetRange(dayYmd, dayYmd),
     ]);
 
+    const liveMeta = this.getLiveMeta() || {};
     return {
       configured: true,
       configSource: this.client.config.configSource || 'settings',
       baseUrl: this.client.config.baseUrl,
       theme: this.getTheme(),
+      autoRefreshMinutes: liveMeta.autoRefreshMinutes ?? this.client.config.autoRefreshMinutes ?? 5,
+      desktopNotifications: liveMeta.desktopNotifications ?? Boolean(this.client.config.desktopNotifications),
+      ...(liveMeta.pluginVersion ? { pluginVersion: liveMeta.pluginVersion } : {}),
+      ...(liveMeta.credentialStorage ? { credentialStorage: liveMeta.credentialStorage } : {}),
       currentUser,
       openVersions: versionInfo.openVersions,
       archivedVersionsCount: versionInfo.archivedVersionsCount,
@@ -248,6 +257,134 @@ export class DomainGuardrailService {
       poolTruncated: pool.poolTruncated,
       totalUpstreamCount: pool.totalUpstreamCount,
     };
+  }
+
+  /**
+   * Single-flight coalesced, 45s-cached incremental activity digest across assigned/watched/reported issues.
+   * Excludes updates whose latest journal entry was authored by `currentUser.id` to avoid self-notification noise.
+   */
+  async getActivityDigest({ since = '' } = {}) {
+    const now = this.nowFn();
+    const serverTimeIso = new Date(now).toISOString();
+    const trimmedSince = String(since || '').trim();
+    const parsedSinceMs = trimmedSince ? Date.parse(trimmedSince) : NaN;
+    const effectiveSinceMs = Number.isFinite(parsedSinceMs) ? parsedSinceMs : now - 24 * 3600_000;
+    const sinceYmd = formatShanghaiDate(effectiveSinceMs - 86_400_000);
+    const cacheKey = `${sinceYmd}:${Number.isFinite(parsedSinceMs) ? Math.floor(parsedSinceMs / 1000) : 'init'}`;
+
+    const cached = this._activityDigestCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
+    }
+    const inflight = this._inFlightDigest.get(cacheKey);
+    if (inflight) {
+      return await inflight;
+    }
+
+    const promise = (async () => {
+      const currentUser = await this.client.getCurrentUser();
+      const settled = await Promise.allSettled([
+        this.client.fetchRecentUpdatedIssues({ sinceYmd, roleParam: 'assigned_to_id', limit: 30 }),
+        this.client.fetchRecentUpdatedIssues({ sinceYmd, roleParam: 'watcher_id', limit: 30 }),
+        this.client.fetchRecentUpdatedIssues({ sinceYmd, roleParam: 'author_id', limit: 30 }),
+      ]);
+      const failed = settled.filter((r) => r.status === 'rejected');
+      if (failed.length === settled.length) {
+        throw failed[0].reason;
+      }
+      const isPartial = failed.length > 0;
+      const [assignedList, watchedList, reportedList] = settled.map((r) => (r.status === 'fulfilled' ? r.value : []));
+
+      const byId = new Map();
+      const ingest = (list, roleHint) => {
+        for (const raw of list) {
+          const id = Number(raw?.id);
+          if (!Number.isInteger(id) || id <= 0) continue;
+          if (!byId.has(id)) {
+            byId.set(id, { raw, roleHint });
+          }
+        }
+      };
+      ingest(assignedList, 'assigned');
+      ingest(watchedList, 'watched');
+      ingest(reportedList, 'reported');
+
+      const candidates = [...byId.values()]
+        .filter(({ raw }) => {
+          const ts = Date.parse(String(raw.updated_on || ''));
+          if (!Number.isFinite(ts)) return false;
+          return Number.isFinite(parsedSinceMs) ? ts > parsedSinceMs : true;
+        })
+        .sort((a, b) => Date.parse(b.raw.updated_on || 0) - Date.parse(a.raw.updated_on || 0))
+        .slice(0, 15);
+
+      const items = [];
+      for (let i = 0; i < candidates.length; i += 1) {
+        const { raw, roleHint } = candidates[i];
+        const statusMeta = this.client.resolveStatusMetadata(raw.status);
+        let actorName = String(raw.author?.name || raw.assigned_to?.name || '');
+        let summaryKind = 'updated';
+        if (i < 5) {
+          try {
+            const detail = await this.client.getRawIssueDetail(raw.id);
+            const journals = Array.isArray(detail?.journals) ? detail.journals : [];
+            const lastJournal = journals.length > 0 ? journals[journals.length - 1] : null;
+            if (lastJournal) {
+              if (Number(lastJournal.user?.id) === currentUser.id) {
+                continue;
+              }
+              actorName = String(lastJournal.user?.name || actorName);
+              const hasNotes = Boolean(String(lastJournal.notes || '').trim());
+              const hasStatusChange =
+                Array.isArray(lastJournal.details) &&
+                lastJournal.details.some((d) => d.property === 'attr' && d.name === 'status_id');
+              summaryKind =
+                hasStatusChange && hasNotes
+                  ? 'status_and_comment'
+                  : hasStatusChange
+                    ? 'status'
+                    : hasNotes
+                      ? 'comment'
+                      : 'updated';
+            } else if (Number(raw.author?.id) === currentUser.id && trimmedSince && raw.created_on === raw.updated_on) {
+              continue;
+            }
+          } catch {
+            // Non-fatal fallback
+          }
+        }
+        items.push({
+          id: Number(raw.id),
+          subject: String(raw.subject || ''),
+          status: statusMeta,
+          updatedOnUtc: String(raw.updated_on || ''),
+          actorName,
+          summaryKind,
+          roleHint,
+        });
+      }
+
+      const result = { serverTimeIso, items, ...(isPartial ? { partial: true } : {}) };
+      if (!isPartial) {
+        if (this._activityDigestCache.size > 32) {
+          this._activityDigestCache.clear();
+        }
+        this._activityDigestCache.set(cacheKey, {
+          expiresAt: this.nowFn() + ACTIVITY_DIGEST_TTL_MS,
+          value: result,
+        });
+      }
+      return result;
+    })();
+
+    this._inFlightDigest.set(cacheKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this._inFlightDigest.get(cacheKey) === promise) {
+        this._inFlightDigest.delete(cacheKey);
+      }
+    }
   }
 
   async _hydrateRawDetail(rawIssue, { wikiPage, includeWiki = false, workspaceRoot = null } = {}) {

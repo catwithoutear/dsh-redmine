@@ -1,10 +1,18 @@
+import {
+  PluginUpdateError,
+  applyPluginUpdate,
+  checkForUpdate,
+  readLocalPluginVersion,
+} from './adapters/plugin-updater.js';
 import { ScutechRedmineClient } from './adapters/scutech-redmine-client.js';
 import { TextileMacroCodec } from './adapters/textile-macro-codec.js';
 import {
   buildSchemasteryConfig,
+  isValidApiKeyFormat,
   normalizePluginConfig,
   resolveHostSchemastery,
   tryReadLiveConfig,
+  unwrapVolatile,
 } from './config.js';
 import {
   CONTAINER_ISSUE_PRESETS,
@@ -18,14 +26,15 @@ import {
 import { DomainGuardrailService } from './domain/guardrail-service.js';
 import { HierarchyAggregator } from './domain/hierarchy-aggregator.js';
 import { TimesheetLedger } from './domain/timesheet-ledger.js';
-import { TransitionValidator } from './domain/transition-validator.js';
+import { DomainValidationError, TransitionValidator } from './domain/transition-validator.js';
 import { TriageNoteStore } from './domain/triage-note-store.js';
 import { RedmineProjectionService, convertAccumulatedSecToStagedHours } from './projections.js';
-import { createRedmineHttpHandler, registerRoutesWithHost } from './routes.js';
+import { createRedmineHttpHandler, readJsonBody, registerRoutesWithHost, sendJson } from './routes.js';
 import { RouteSecurityGuard, SecurityRejectionError } from './security.js';
 import { RedmineToolBridge } from './tools.js';
 
 export const name = 'dsh-redmine';
+export const CREDENTIAL_RECORD_KEY = 'dsh-redmine/default';
 
 // Sub-capabilities bind lazily via `ctx.inject(['settings'|'sessionProjections'|'webServer'|'tools'], ...)`
 // and optional host services (`agents`, `workingDirectory`) are queried safely via `ctx.get(...)`.
@@ -64,6 +73,7 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
     triageNoteStore,
     nowFn,
     getTheme: options.getTheme,
+    getLiveMeta: options.getLiveMeta,
   });
 
   const projections =
@@ -83,6 +93,9 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
     guardrails,
     projections,
     securityGuard,
+    credentialActions: options.credentialActions || null,
+    updaterActions: options.updaterActions || null,
+    getSecretsToScrub: options.getSecretsToScrub || null,
     webRootDir: options.webRootDir,
   });
   const toolBridge = new RedmineToolBridge({
@@ -115,7 +128,7 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
   };
 }
 
-function buildUnconfiguredBootstrap(config, errorMsg, nowMs) {
+function buildUnconfiguredBootstrap(config, errorMsg, nowMs, liveMeta = {}) {
   const spentOn = formatShanghaiDate(nowMs);
   const parsed = parseIsoDateStrict(spentOn);
   const weekday = parsed.valid ? new Date(Date.UTC(parsed.year, parsed.month - 1, parsed.day)).getUTCDay() : 1;
@@ -126,9 +139,13 @@ function buildUnconfiguredBootstrap(config, errorMsg, nowMs) {
     configSource: 'none',
     configMessage:
       errorMsg ||
-      '尚未配置 Redmine API 密钥，请在 DSH「设置 → Redmine 工作台」中填写 apiKey（或配置 REDMINE_API_KEY 环境变量）。',
+      '尚未配置 Redmine API 密钥，请在 DSH「设置 → Redmine 工作台」中填写 API 密钥（将保存在本机 DSH 凭据存储，或配置 REDMINE_API_KEY 环境变量）。',
     baseUrl: config?.baseUrl || '',
     theme: config?.theme || 'auto',
+    autoRefreshMinutes: liveMeta.autoRefreshMinutes ?? config?.autoRefreshMinutes ?? 5,
+    desktopNotifications: liveMeta.desktopNotifications ?? Boolean(config?.desktopNotifications),
+    ...(liveMeta.pluginVersion ? { pluginVersion: liveMeta.pluginVersion } : {}),
+    ...(liveMeta.credentialStorage ? { credentialStorage: liveMeta.credentialStorage } : {}),
     defaultProjectId: config?.defaultProjectId || 13,
     defaultProjectKey: config?.defaultProjectKey || 'dbackup2',
     currentUser: null,
@@ -149,23 +166,38 @@ function buildUnconfiguredBootstrap(config, errorMsg, nowMs) {
   };
 }
 
-function createUnconfiguredHttpHandler({ securityGuard, projections, getLiveState, webRootDir }) {
+function createUnconfiguredHttpHandler({
+  securityGuard,
+  projections,
+  getLiveState,
+  getLiveMeta,
+  getSecretsToScrub,
+  credentialActions,
+  updaterActions,
+  webRootDir,
+}) {
   // Reuse the static workbench handler from routes.js via a minimal placeholder runtime config
   const staticShimHandler = createRedmineHttpHandler({
     config: { apiKey: '' },
     guardrails: { nowFn: () => Date.now() },
     projections,
     securityGuard,
+    getSecretsToScrub,
     webRootDir,
   });
 
+  const collectSecrets = (extra = []) => {
+    const base = typeof getSecretsToScrub === 'function' ? getSecretsToScrub() : [];
+    return [...(Array.isArray(base) ? base : []), ...extra].filter((s) => typeof s === 'string' && s.length > 0);
+  };
+
   return async function handleUnconfiguredRequest(req, res) {
+    const reqSecrets = [];
     let parsedUrl;
     try {
       parsedUrl = new URL(req.url || '/', `http://${req.headers?.host || 'localhost'}`);
     } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ code: 'INVALID_URL', message: '非法请求路径' }));
+      sendJson(res, 400, { code: 'INVALID_URL', message: '非法请求路径' }, collectSecrets(reqSecrets));
       return true;
     }
 
@@ -178,48 +210,104 @@ function createUnconfiguredHttpHandler({ securityGuard, projections, getLiveStat
         await securityGuard.assertAuthorized(req);
       } catch (err) {
         if (err instanceof SecurityRejectionError) {
-          res.writeHead(err.statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ code: err.code, message: err.message }));
+          sendJson(res, err.statusCode, { code: err.code, message: err.message }, collectSecrets(reqSecrets));
           return true;
         }
         throw err;
       }
 
-      if (String(req.method || 'GET').toUpperCase() === 'GET' && parsedUrl.pathname === '/api/redmine/bootstrap') {
+      const method = String(req.method || 'GET').toUpperCase();
+
+      if (method === 'GET' && parsedUrl.pathname === '/api/redmine/bootstrap') {
         const live = getLiveState();
-        const dto = buildUnconfiguredBootstrap(live.config, live.error, Date.now());
-        res.writeHead(200, {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'no-store',
-        });
-        res.end(JSON.stringify(dto));
+        const dto = buildUnconfiguredBootstrap(live.config, live.error, Date.now(), getLiveMeta?.() || {});
+        sendJson(res, 200, dto, collectSecrets(reqSecrets));
         return true;
       }
 
+      if (parsedUrl.pathname === '/api/redmine/credentials' && credentialActions) {
+        try {
+          if (method === 'GET') {
+            const result = await credentialActions.getStatus();
+            sendJson(res, 200, result, collectSecrets(reqSecrets));
+            return true;
+          }
+          if (method === 'PUT') {
+            const body = await readJsonBody(req);
+            if (typeof body?.apiKey === 'string' && body.apiKey.trim()) {
+              reqSecrets.push(body.apiKey, body.apiKey.trim());
+            }
+            const result = await credentialActions.saveApiKey(body?.apiKey);
+            sendJson(res, 200, result, collectSecrets(reqSecrets));
+            return true;
+          }
+          if (method === 'DELETE') {
+            const result = await credentialActions.clearApiKey();
+            sendJson(res, 200, result, collectSecrets(reqSecrets));
+            return true;
+          }
+        } catch (err) {
+          const status = err instanceof DomainValidationError ? err.statusCode : err?.statusCode || 500;
+          sendJson(
+            res,
+            status,
+            { code: err?.code || 'CREDENTIAL_ERROR', message: err?.message || '凭据操作失败' },
+            collectSecrets(reqSecrets)
+          );
+          return true;
+        }
+      }
+
+      if (parsedUrl.pathname === '/api/redmine/update' && updaterActions) {
+        try {
+          if (method === 'GET') {
+            const result = await updaterActions.checkUpdate();
+            sendJson(res, 200, result, collectSecrets(reqSecrets));
+            return true;
+          }
+          if (method === 'POST') {
+            const body = await readJsonBody(req);
+            const result = await updaterActions.applyUpdate(body || {});
+            sendJson(res, 200, result, collectSecrets(reqSecrets));
+            return true;
+          }
+        } catch (err) {
+          const status =
+            err instanceof PluginUpdateError || err instanceof DomainValidationError ? err.statusCode : 500;
+          sendJson(
+            res,
+            status,
+            { code: err?.code || 'UPDATE_FAILED', message: err?.message || '检查或应用更新失败' },
+            collectSecrets(reqSecrets)
+          );
+          return true;
+        }
+      }
+
       const bindingMatch = /^\/api\/redmine\/sessions\/([^/]+)\/binding$/.exec(parsedUrl.pathname);
-      if (bindingMatch && String(req.method || 'GET').toUpperCase() === 'GET') {
+      if (bindingMatch && method === 'GET') {
         const sid = decodeURIComponent(bindingMatch[1]);
         const rec = projections.resolveSessionRecord(sid) || projections.ensureSession(sid);
-        res.writeHead(200, {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'no-store',
-        });
-        res.end(JSON.stringify({ projection: projections._snapshotProjection(rec.projection) }));
+        sendJson(
+          res,
+          200,
+          { projection: projections._snapshotProjection(rec.projection) },
+          collectSecrets(reqSecrets)
+        );
         return true;
       }
 
       const live = getLiveState();
-      res.writeHead(503, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
-      });
-      res.end(
-        JSON.stringify({
+      sendJson(
+        res,
+        503,
+        {
           code: 'REDMINE_NOT_CONFIGURED',
           message:
             live.error ||
             '尚未配置 Redmine API 密钥，请在 DSH「设置 → Redmine」中填写 apiKey（或配置 REDMINE_API_KEY 环境变量）。',
-        })
+        },
+        collectSecrets(reqSecrets)
       );
       return true;
     }
@@ -284,14 +372,193 @@ export async function apply(ctx, rawConfig = {}) {
     resolveSession,
   });
 
+  let isDisposed = false;
+  let injectedCredentialsService = null;
+  const pluginVersion = readLocalPluginVersion();
+  const credentialState = {
+    available: false,
+    writable: false,
+    hasStoredRecord: false,
+    recordKey: '',
+    refKey: '',
+    error: '',
+  };
+
+  const getCredentialService = () => injectedCredentialsService || readOptionalService(ctx, 'credentials');
+  const getActiveSecrets = () =>
+    [credentialState.recordKey, credentialState.refKey, unwrapVolatile(rawConfig?.apiKey), process.env.REDMINE_API_KEY]
+      .flatMap((s) => (typeof s === 'string' && s.trim().length > 0 ? [s, s.trim()] : []));
+
+  const syncCredentialsFromHost = async ({ allowAutoMigrate = false } = {}) => {
+    const creds = getCredentialService();
+    credentialState.available = Boolean(creds && typeof creds.readRecord === 'function');
+    credentialState.writable = Boolean(
+      creds && typeof creds.modifyRecord === 'function' && typeof creds.deleteRecord === 'function'
+    );
+    credentialState.error = '';
+
+    if (!credentialState.available) {
+      credentialState.hasStoredRecord = false;
+      credentialState.recordKey = '';
+      credentialState.refKey = '';
+      return;
+    }
+
+    try {
+      const rec = await creds.readRecord(CREDENTIAL_RECORD_KEY);
+      if (rec && rec.kind === 'api-key' && typeof rec.key === 'string' && rec.key.trim()) {
+        credentialState.recordKey = rec.key.trim();
+        credentialState.hasStoredRecord = true;
+      } else {
+        credentialState.recordKey = '';
+        credentialState.hasStoredRecord = false;
+      }
+    } catch (err) {
+      credentialState.recordKey = '';
+      credentialState.hasStoredRecord = false;
+      credentialState.error = String(err?.message || '读取 DSH 凭据存储失败');
+    }
+
+    // One-time silent migration of legacy volatile config apiKey into `~/.dsh/.credentials.yaml`
+    if (allowAutoMigrate && credentialState.writable && !credentialState.hasStoredRecord) {
+      const legacyVal = unwrapVolatile(rawConfig?.apiKey);
+      const legacyKey = typeof legacyVal === 'string' ? legacyVal.trim() : '';
+      if (isValidApiKeyFormat(legacyKey)) {
+        try {
+          await creds.modifyRecord(CREDENTIAL_RECORD_KEY, async (cur) => cur ?? { kind: 'api-key', key: legacyKey });
+          credentialState.recordKey = legacyKey;
+          credentialState.hasStoredRecord = true;
+        } catch (err) {
+          credentialState.error = String(err?.message || '自动迁移密钥至 DSH 凭据存储失败');
+        }
+      }
+    }
+
+    if (typeof creds.resolve === 'function') {
+      try {
+        const resolvedRef = await creds.resolve('REDMINE_API_KEY');
+        credentialState.refKey = typeof resolvedRef === 'string' ? resolvedRef.trim() : '';
+      } catch {
+        credentialState.refKey = '';
+      }
+    } else {
+      credentialState.refKey = '';
+    }
+  };
+
   let activeRuntime = null;
   let activeFingerprint = null;
   let liveTheme = 'auto';
+  let liveAutoRefreshMinutes = 5;
+  let liveDesktopNotifications = false;
+  let liveUpdateManifestUrl = '';
+
+  const getLiveMeta = () => ({
+    pluginVersion,
+    autoRefreshMinutes: liveAutoRefreshMinutes,
+    desktopNotifications: liveDesktopNotifications,
+    credentialStorage: {
+      available: credentialState.available,
+      writable: credentialState.writable,
+      hasStoredRecord: credentialState.hasStoredRecord,
+      recordKey: CREDENTIAL_RECORD_KEY,
+      ...(credentialState.error ? { error: credentialState.error } : {}),
+    },
+  });
+
+  const credentialActions = {
+    saveApiKey: async (rawKey) => {
+      const trimmed = typeof rawKey === 'string' ? rawKey.trim() : '';
+      if (!isValidApiKeyFormat(trimmed)) {
+        throw new DomainValidationError('Redmine API 密钥格式非法（仅允许无空格可打印 ASCII 字符）', {
+          statusCode: 400,
+          code: 'INVALID_API_KEY',
+        });
+      }
+      const creds = getCredentialService();
+      if (!creds || typeof creds.modifyRecord !== 'function') {
+        throw new DomainValidationError('当前 DSH 环境未提供可写的 credentials 凭据服务', {
+          statusCode: 503,
+          code: 'CREDENTIALS_UNAVAILABLE',
+        });
+      }
+      await creds.modifyRecord(CREDENTIAL_RECORD_KEY, async () => ({ kind: 'api-key', key: trimmed }));
+      await syncCredentialsFromHost({ allowAutoMigrate: false });
+      ensureLiveRuntime();
+      const live = tryReadLiveConfig(rawConfig, { resolvedCredential: credentialState });
+      return {
+        saved: true,
+        pluginVersion,
+        configSource: live.config?.configSource || 'none',
+        credentialStorage: getLiveMeta().credentialStorage,
+      };
+    },
+    clearApiKey: async () => {
+      const creds = getCredentialService();
+      if (creds && typeof creds.deleteRecord === 'function') {
+        await creds.deleteRecord(CREDENTIAL_RECORD_KEY);
+      }
+      await syncCredentialsFromHost({ allowAutoMigrate: false });
+      ensureLiveRuntime();
+      const live = tryReadLiveConfig(rawConfig, { resolvedCredential: credentialState });
+      return {
+        cleared: true,
+        pluginVersion,
+        configSource: live.config?.configSource || 'none',
+        credentialStorage: getLiveMeta().credentialStorage,
+      };
+    },
+    getStatus: async () => {
+      if (!credentialState.available && getCredentialService()) {
+        await syncCredentialsFromHost({ allowAutoMigrate: false });
+      }
+      const live = tryReadLiveConfig(rawConfig, { resolvedCredential: credentialState });
+      return {
+        pluginVersion,
+        configured: Boolean(live.ok && live.configured),
+        configSource: live.config?.configSource || 'none',
+        credentialStorage: getLiveMeta().credentialStorage,
+      };
+    },
+  };
+
+  const updaterActions = {
+    checkUpdate: async () => {
+      ensureLiveRuntime();
+      const pluginManager = readOptionalService(ctx, 'pluginManager');
+      return await checkForUpdate({
+        currentVersion: pluginVersion,
+        pluginManager,
+        manifestUrl: liveUpdateManifestUrl,
+      });
+    },
+    applyUpdate: async (body = {}) => {
+      ensureLiveRuntime();
+      const pluginManager = readOptionalService(ctx, 'pluginManager');
+      return await applyPluginUpdate({
+        currentVersion: pluginVersion,
+        expectedVersion: body?.expectedVersion,
+        pluginManager,
+        manifestUrl: liveUpdateManifestUrl,
+      });
+    },
+  };
 
   const ensureLiveRuntime = () => {
-    const live = tryReadLiveConfig(rawConfig);
+    if (isDisposed) {
+      if (activeRuntime) {
+        activeRuntime.dispose();
+        activeRuntime = null;
+        activeFingerprint = null;
+      }
+      return { runtime: null, live: { ok: false, configured: false, error: '插件已卸载' } };
+    }
+    const live = tryReadLiveConfig(rawConfig, { resolvedCredential: credentialState });
     if (live.ok && live.config) {
       liveTheme = live.config.theme || 'auto';
+      liveAutoRefreshMinutes = live.config.autoRefreshMinutes ?? 5;
+      liveDesktopNotifications = Boolean(live.config.desktopNotifications);
+      liveUpdateManifestUrl = live.config.updateManifestUrl || '';
     }
     if (!live.ok || !live.configured) {
       if (activeRuntime) {
@@ -309,6 +576,10 @@ export async function apply(ctx, rawConfig = {}) {
         sharedProjections,
         securityGuard,
         getTheme: () => liveTheme,
+        getLiveMeta,
+        getSecretsToScrub: getActiveSecrets,
+        credentialActions,
+        updaterActions,
       });
       activeFingerprint = live.fingerprint;
       // Prime currentUser cache asynchronously (non-blocking if intranet VPN is temporarily offline)
@@ -320,7 +591,11 @@ export async function apply(ctx, rawConfig = {}) {
   const unconfiguredHttpHandler = createUnconfiguredHttpHandler({
     securityGuard,
     projections: sharedProjections,
-    getLiveState: () => tryReadLiveConfig(rawConfig),
+    getLiveState: () => tryReadLiveConfig(rawConfig, { resolvedCredential: credentialState }),
+    getLiveMeta,
+    getSecretsToScrub: getActiveSecrets,
+    credentialActions,
+    updaterActions,
   });
 
   const liveHttpHandler = async (req, res) => {
@@ -358,7 +633,8 @@ export async function apply(ctx, rawConfig = {}) {
     return wrapped;
   };
 
-  // Prime runtime immediately if already configured via env or saved profile config
+  // Initial credential sync + optional silent migration before priming runtime
+  await syncCredentialsFromHost({ allowAutoMigrate: true });
   ensureLiveRuntime();
 
   const disposers = [];
@@ -382,7 +658,51 @@ export async function apply(ctx, rawConfig = {}) {
     return null;
   };
 
+  // Hot-reload client whenever ~/.dsh/.credentials.yaml changes across desktop/web profiles
+  if (typeof ctx?.on === 'function') {
+    const unsubRecord = ctx.on('credentials/record-updated', (key) => {
+      if (isDisposed) return;
+      if (!key || key === CREDENTIAL_RECORD_KEY) {
+        void syncCredentialsFromHost({ allowAutoMigrate: false })
+          .then(() => {
+            if (!isDisposed) ensureLiveRuntime();
+          })
+          .catch(() => {});
+      }
+    });
+    const unsubRef = ctx.on('credentials/reference-updated', (ref) => {
+      if (isDisposed) return;
+      if (!ref || ref === 'REDMINE_API_KEY') {
+        void syncCredentialsFromHost({ allowAutoMigrate: false })
+          .then(() => {
+            if (!isDisposed) ensureLiveRuntime();
+          })
+          .catch(() => {});
+      }
+    });
+    if (typeof unsubRecord === 'function') disposers.push(unsubRecord);
+    if (typeof unsubRef === 'function') disposers.push(unsubRef);
+  }
+
   if (typeof ctx?.inject === 'function') {
+    // Late-bind `credentials` if host mounts it after plugin activation
+    disposers.push(
+      ctx.inject(['credentials'], (scope) => {
+        injectedCredentialsService = scope?.credentials || readOptionalService(scope, 'credentials') || null;
+        if (!isDisposed && injectedCredentialsService) {
+          void syncCredentialsFromHost({ allowAutoMigrate: true })
+            .then(() => {
+              if (!isDisposed) ensureLiveRuntime();
+            })
+            .catch(() => {});
+        }
+        if (typeof scope?.effect === 'function') {
+          scope.effect(() => () => {
+            injectedCredentialsService = null;
+          });
+        }
+      })
+    );
     // Suppress duplicate auto-generated settings form; `client.js` registers dedicated `settings.section` (`设置 → Redmine`).
     disposers.push(
       ctx.inject(['settings'], (scope) => {
@@ -462,10 +782,13 @@ export async function apply(ctx, rawConfig = {}) {
   }
 
   const cleanup = () => {
+    isDisposed = true;
+    injectedCredentialsService = null;
     for (const d of disposers) runDisposer(d);
     if (activeRuntime) {
       activeRuntime.dispose();
       activeRuntime = null;
+      activeFingerprint = null;
     }
     sharedProjections.dispose();
   };

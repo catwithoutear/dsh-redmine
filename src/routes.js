@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PluginUpdateError } from './adapters/plugin-updater.js';
 import { RedmineHttpError } from './adapters/scutech-redmine-client.js';
 import { formatShanghaiDate, scrubSecretFromText } from './constants.js';
 import { DomainValidationError } from './domain/transition-validator.js';
@@ -79,7 +80,7 @@ async function readStreamBuffer(req, maxBytes) {
   return Buffer.concat(chunks);
 }
 
-async function readJsonBody(req, maxBytes = JSON_BODY_LIMIT_BYTES) {
+export async function readJsonBody(req, maxBytes = JSON_BODY_LIMIT_BYTES) {
   if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
     const sizeCheck = Buffer.byteLength(JSON.stringify(req.body), 'utf8');
     if (sizeCheck > maxBytes) {
@@ -107,7 +108,7 @@ async function readJsonBody(req, maxBytes = JSON_BODY_LIMIT_BYTES) {
   }
 }
 
-function sendJson(res, statusCode, payload, secretsToScrub = []) {
+export function sendJson(res, statusCode, payload, secretsToScrub = []) {
   const safeBody = scrubSecretFromText(JSON.stringify(payload), secretsToScrub);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -126,16 +127,26 @@ export function createRedmineHttpHandler({
   guardrails,
   projections,
   securityGuard,
+  credentialActions = null,
+  updaterActions = null,
+  getSecretsToScrub = null,
   webRootDir = WEB_ROOT_DIR,
 }) {
-  const secrets = [config.apiKey];
+  const baseSecrets = [config.apiKey];
+  const collectSecrets = (extra = []) => {
+    const dynamic = typeof getSecretsToScrub === 'function' ? getSecretsToScrub() : [];
+    return [...baseSecrets, ...(Array.isArray(dynamic) ? dynamic : []), ...extra].filter(
+      (s) => typeof s === 'string' && s.length > 0
+    );
+  };
 
-  const handleApiRequest = async (req, res, parsedUrl) => {
+  const handleApiRequest = async (req, res, parsedUrl, reqSecrets) => {
     await securityGuard.assertAuthorized(req);
 
     const method = String(req.method || 'GET').toUpperCase();
     const pathname = parsedUrl.pathname;
     const sp = parsedUrl.searchParams;
+    const secrets = collectSecrets(reqSecrets);
 
     // 1. GET /api/redmine/bootstrap
     if (method === 'GET' && pathname === '/api/redmine/bootstrap') {
@@ -320,6 +331,52 @@ export function createRedmineHttpHandler({
       }
     }
 
+    // 14. GET /api/redmine/activity-digest
+    if (method === 'GET' && pathname === '/api/redmine/activity-digest') {
+      const since = sp.get('since') || '';
+      const digest = await guardrails.getActivityDigest({ since });
+      sendJson(res, 200, digest, secrets);
+      return true;
+    }
+
+    // 15. GET / PUT / DELETE /api/redmine/credentials
+    if (pathname === '/api/redmine/credentials' && credentialActions) {
+      if (method === 'GET') {
+        const result = await credentialActions.getStatus();
+        sendJson(res, 200, result, collectSecrets(reqSecrets));
+        return true;
+      }
+      if (method === 'PUT') {
+        const body = await readJsonBody(req);
+        if (typeof body?.apiKey === 'string' && body.apiKey.trim()) {
+          reqSecrets.push(body.apiKey, body.apiKey.trim());
+        }
+        const result = await credentialActions.saveApiKey(body?.apiKey);
+        sendJson(res, 200, result, collectSecrets(reqSecrets));
+        return true;
+      }
+      if (method === 'DELETE') {
+        const result = await credentialActions.clearApiKey();
+        sendJson(res, 200, result, collectSecrets(reqSecrets));
+        return true;
+      }
+    }
+
+    // 16. GET / POST /api/redmine/update
+    if (pathname === '/api/redmine/update' && updaterActions) {
+      if (method === 'GET') {
+        const result = await updaterActions.checkUpdate();
+        sendJson(res, 200, result, secrets);
+        return true;
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req);
+        const result = await updaterActions.applyUpdate(body || {});
+        sendJson(res, 200, result, secrets);
+        return true;
+      }
+    }
+
     return false;
   };
 
@@ -349,14 +406,14 @@ export function createRedmineHttpHandler({
 
     const candidate = path.resolve(webRootDir, relPath);
     if (candidate !== webRootDir && !candidate.startsWith(`${webRootDir}${path.sep}`)) {
-      sendJson(res, 403, { code: 'FORBIDDEN_PATH', message: '拒绝越界静态资源访问' }, secrets);
+      sendJson(res, 403, { code: 'FORBIDDEN_PATH', message: '拒绝越界静态资源访问' }, collectSecrets());
       return true;
     }
 
     try {
       const lst = await fs.lstat(candidate);
       if (!lst.isFile() || lst.isSymbolicLink()) {
-        sendJson(res, 404, { code: 'NOT_FOUND', message: '静态资源不存在' }, secrets);
+        sendJson(res, 404, { code: 'NOT_FOUND', message: '静态资源不存在' }, collectSecrets());
         return true;
       }
       const ext = path.extname(candidate).toLowerCase();
@@ -371,25 +428,26 @@ export function createRedmineHttpHandler({
       res.end(method === 'HEAD' ? undefined : content);
       return true;
     } catch {
-      sendJson(res, 404, { code: 'NOT_FOUND', message: '静态资源不存在' }, secrets);
+      sendJson(res, 404, { code: 'NOT_FOUND', message: '静态资源不存在' }, collectSecrets());
       return true;
     }
   };
 
   return async function handleHttpRequest(req, res) {
+    const reqSecrets = [];
     let parsedUrl;
     try {
       parsedUrl = new URL(req.url || '/', `http://${req.headers?.host || 'localhost'}`);
     } catch {
-      sendJson(res, 400, { code: 'INVALID_URL', message: '非法请求路径' }, secrets);
+      sendJson(res, 400, { code: 'INVALID_URL', message: '非法请求路径' }, collectSecrets(reqSecrets));
       return true;
     }
 
     try {
       if (parsedUrl.pathname.startsWith('/api/redmine/')) {
-        const matched = await handleApiRequest(req, res, parsedUrl);
+        const matched = await handleApiRequest(req, res, parsedUrl, reqSecrets);
         if (!matched) {
-          sendJson(res, 404, { code: 'ROUTE_NOT_FOUND', message: `未知接口: ${parsedUrl.pathname}` }, secrets);
+          sendJson(res, 404, { code: 'ROUTE_NOT_FOUND', message: `未知接口: ${parsedUrl.pathname}` }, collectSecrets(reqSecrets));
         }
         return true;
       }
@@ -398,8 +456,9 @@ export function createRedmineHttpHandler({
       }
       return false;
     } catch (err) {
+      const allSecrets = collectSecrets(reqSecrets);
       if (err instanceof SecurityRejectionError) {
-        sendJson(res, err.statusCode, { code: err.code, message: err.message }, secrets);
+        sendJson(res, err.statusCode, { code: err.code, message: err.message }, allSecrets);
         return true;
       }
       if (err instanceof DomainValidationError) {
@@ -407,15 +466,19 @@ export function createRedmineHttpHandler({
           err.payload && Object.keys(err.payload).length > 0
             ? err.payload
             : { code: err.code, message: err.message };
-        sendJson(res, err.statusCode, payload, secrets);
+        sendJson(res, err.statusCode, payload, allSecrets);
         return true;
       }
       if (err instanceof RedmineHttpError) {
-        sendJson(res, err.statusCode, { code: err.code, message: err.message }, secrets);
+        sendJson(res, err.statusCode, { code: err.code, message: err.message }, allSecrets);
         return true;
       }
-      const safeMessage = scrubSecretFromText(err?.message || '内部服务错误', secrets);
-      sendJson(res, 500, { code: 'INTERNAL_ERROR', message: safeMessage }, secrets);
+      if (err instanceof PluginUpdateError) {
+        sendJson(res, err.statusCode, { code: err.code, message: err.message }, allSecrets);
+        return true;
+      }
+      const safeMessage = scrubSecretFromText(err?.message || '内部服务错误', allSecrets);
+      sendJson(res, 500, { code: 'INTERNAL_ERROR', message: safeMessage }, allSecrets);
       return true;
     }
   };
@@ -439,6 +502,12 @@ export const DSH_ROUTE_DESCRIPTORS = Object.freeze([
   { method: 'POST', path: '/api/redmine/timesheet/commit', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
   { method: 'GET', path: '/api/redmine/sessions/:sid/binding' },
   { method: 'PUT', path: '/api/redmine/sessions/:sid/binding', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'GET', path: '/api/redmine/activity-digest' },
+  { method: 'GET', path: '/api/redmine/credentials' },
+  { method: 'PUT', path: '/api/redmine/credentials', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'DELETE', path: '/api/redmine/credentials' },
+  { method: 'GET', path: '/api/redmine/update' },
+  { method: 'POST', path: '/api/redmine/update', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
 ]);
 
 export const DSH_WEBSERVER_PREFIXES = Object.freeze(['/api/redmine', '/redmine-workbench']);

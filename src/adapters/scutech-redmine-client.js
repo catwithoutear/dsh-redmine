@@ -694,6 +694,13 @@ export class ScutechRedmineClient {
       version: rawIssue.fixed_version?.id
         ? { id: Number(rawIssue.fixed_version.id), name: String(rawIssue.fixed_version.name ?? '') }
         : undefined,
+      author: rawIssue.author?.id
+        ? {
+            id: Number(rawIssue.author.id),
+            name: String(rawIssue.author.name ?? ''),
+            isMe: Number(rawIssue.author.id) === currentUserId,
+          }
+        : undefined,
       assignees,
       parentId: typeof rawIssue.parent?.id === 'number' ? rawIssue.parent.id : null,
       customFields,
@@ -761,6 +768,10 @@ export class ScutechRedmineClient {
       params.set('just_assigned_to_id', 'me');
     } else if (scope === 'collab') {
       params.set('assigned_to_id', 'me');
+    } else if (scope === 'watched') {
+      params.set('watcher_id', 'me');
+    } else if (scope === 'reported') {
+      params.set('author_id', 'me');
     }
 
     const inflightPromise = (async () => {
@@ -797,6 +808,25 @@ export class ScutechRedmineClient {
         this._inFlightPools.delete(cacheKey);
       }
     }
+  }
+
+  /**
+   * Lightweight recent-activity query for `GET /api/redmine/activity-digest`.
+   */
+  async fetchRecentUpdatedIssues({ sinceYmd = '', roleParam = 'assigned_to_id', limit = 30 } = {}) {
+    const params = new URLSearchParams();
+    params.set('project_id', String(this.config.defaultProjectId));
+    params.set('status_id', '*');
+    params.set('sort', 'updated_on:desc');
+    params.set('limit', String(Math.min(50, Math.max(1, Number(limit) || 30))));
+    if (roleParam === 'assigned_to_id' || roleParam === 'watcher_id' || roleParam === 'author_id') {
+      params.set(roleParam, 'me');
+    }
+    if (sinceYmd) {
+      params.set('updated_on', `>=${sinceYmd}`);
+    }
+    const { data } = await this.requestJson(`issues.json?${params.toString()}`);
+    return Array.isArray(data?.issues) ? data.issues : [];
   }
 
   /**
