@@ -24,6 +24,10 @@ const KANBAN_COLUMNS = Object.freeze([
   { key: 'done', title: '已关闭', defaultTargetStatusId: 5 },
 ]);
 
+const KANBAN_COL_PAGE_SIZE = 50;
+const LIST_PAGE_SIZE = 100;
+const SEARCH_DEBOUNCE_MS = 120;
+
 const BRANCH_STATE_LABELS = Object.freeze({
   root: '主任务分支',
   aligned: '与父单分支一致',
@@ -33,9 +37,26 @@ const BRANCH_STATE_LABELS = Object.freeze({
   unknown: '父单无权限核对',
 });
 
+function createDefaultColumnLimits() {
+  return {
+    todo: KANBAN_COL_PAGE_SIZE,
+    doing: KANBAN_COL_PAGE_SIZE,
+    review: KANBAN_COL_PAGE_SIZE,
+    done: KANBAN_COL_PAGE_SIZE,
+  };
+}
+
+function isStatusDone(statusObj) {
+  if (!statusObj) return false;
+  const id = Number(statusObj.id);
+  return id === 3 || id === 5 || Boolean(statusObj.isClosed);
+}
+
 /**
- * Dual-mode DBackup Redmine Workbench (`web/views/workbench.js` — §5.1).
+ * Dual-mode DBackup Redmine Workbench (`web/views/workbench.js`).
  * Zero native HTML select controls, zero emojis, zero `U+00B7` glyphs, zero hardcoded hex/rgb colors.
+ * Uses a persistent partitioned DOM shell, single delegated listeners, AbortController request cancellation,
+ * local debounced search, and per-column/list progressive rendering.
  */
 export class RedmineWorkbenchView {
   /**
@@ -43,6 +64,8 @@ export class RedmineWorkbenchView {
    *   mountEl: HTMLElement,
    *   apiClient: import('../core/api-client.js').RedmineWorkbenchApiClient,
    *   sessionId?: string | null,
+   *   initialTheme?: 'light' | 'dark',
+   *   onOpenSettings?: (() => void) | null,
    * }} opts
    */
   constructor(opts) {
@@ -59,11 +82,20 @@ export class RedmineWorkbenchView {
       theme: opts.initialTheme === 'light' ? 'light' : 'dark',
       viewMode: 'kanban', // 'kanban' | 'list' | 'hierarchy'
       versionId: 'all',
+      includeClosed: false, // false by default under 'all' active sprints; auto-switches on 'all' <-> version transition
       showArchivedVersions: false,
       scope: 'sole', // 'sole' | 'collab' | 'all'
       trackerFilter: 0, // 0 = 全部
       searchQuery: '',
-      openMenuId: null, // 'version' | 'scope' | 'status' | 'activity' | null
+      serverSearchQuery: '',
+      openMenuId: null, // 'version' | null
+
+      isLoadingIssues: false,
+      poolTruncated: false,
+      totalUpstreamCount: 0,
+      loadedHierarchyKey: null,
+      columnLimits: createDefaultColumnLimits(),
+      listLimit: LIST_PAGE_SIZE,
 
       bootstrap: null,
       issues: [],
@@ -76,88 +108,274 @@ export class RedmineWorkbenchView {
       activeDetail: null,
       activeDetailTab: 'overview', // 'overview' | 'relations' | 'wiki' | 'triage' | 'comments'
 
-      /** @type {Map<number, string>} Per-issue isolated unsent comment drafts (`INV-3`) */
+      /** @type {Map<number, string>} Per-issue isolated unsent comment drafts */
       draftCommentsByIssue: new Map(),
       commentPreviewHtml: '',
 
-      /**
-       * Active modal state:
-       * null | { type: 'missing_fields', issueId, targetStatusId, missingFields, values: Record<string,string> }
-       *      | { type: 'timesheet', batchIdempotencyKey: string }
-       *      | { type: 'test_subissue', parentId: number, subject: string, cf_56: string, cf_127: string }
-       */
       activeModal: null,
-
-      /** @type {Array<{ clientEntryId: string, spentOn: string, issueId: number, subject: string, hours: number, activityId: number, comments: string, forceCreate: boolean, duplicateHint?: string }>} */
       stagedTimesheet: [],
       bannerMessage: '',
+      loadErrorMessage: '',
     };
 
+    this._listAbortController = null;
+    this._listRequestSeq = 0;
+    this._bootstrapRequestSeq = 0;
+    this._searchDebounceTimer = null;
+    this._delegatedBound = false;
+
     this._onGlobalKeyDown = this._handleShortcuts.bind(this);
+    this._onDelegatedClick = this._handleDelegatedClick.bind(this);
+    this._onDelegatedInput = this._handleDelegatedInput.bind(this);
+    this._onDelegatedChange = this._handleDelegatedChange.bind(this);
+    this._onDelegatedKeyDown = this._handleDelegatedKeyDown.bind(this);
   }
 
   async init() {
     const doc = this.mountEl?.ownerDocument || globalThis.document;
-    if (doc) {
+    if (doc && typeof doc.addEventListener === 'function') {
       doc.addEventListener('keydown', this._onGlobalKeyDown);
     }
+    this._ensureDelegatedListeners();
     await this.loadBootstrapAndIssues();
   }
 
   dispose() {
+    this._listRequestSeq += 1;
+    this._bootstrapRequestSeq += 1;
+    if (this._listAbortController) {
+      try {
+        this._listAbortController.abort();
+      } catch {
+        // ignore abort failure
+      }
+      this._listAbortController = null;
+    }
+    if (this._searchDebounceTimer) {
+      clearTimeout(this._searchDebounceTimer);
+      this._searchDebounceTimer = null;
+    }
     const doc = this.mountEl?.ownerDocument || globalThis.document;
-    if (doc) {
+    if (doc && typeof doc.removeEventListener === 'function') {
       doc.removeEventListener('keydown', this._onGlobalKeyDown);
+    }
+    if (this._delegatedBound && this.mountEl && typeof this.mountEl.removeEventListener === 'function') {
+      this.mountEl.removeEventListener('click', this._onDelegatedClick);
+      this.mountEl.removeEventListener('input', this._onDelegatedInput);
+      this.mountEl.removeEventListener('change', this._onDelegatedChange);
+      this.mountEl.removeEventListener('keydown', this._onDelegatedKeyDown);
+      this._delegatedBound = false;
     }
     if (this.overlayStack && typeof this.overlayStack.dispose === 'function') {
       this.overlayStack.dispose();
     }
   }
 
+  _ensureDelegatedListeners() {
+    if (this._delegatedBound) return;
+    if (!this.mountEl || typeof this.mountEl.addEventListener !== 'function') return;
+    this.mountEl.addEventListener('click', this._onDelegatedClick);
+    this.mountEl.addEventListener('input', this._onDelegatedInput);
+    this.mountEl.addEventListener('change', this._onDelegatedChange);
+    this.mountEl.addEventListener('keydown', this._onDelegatedKeyDown);
+    this._delegatedBound = true;
+  }
+
+  _currentHierarchyKey(queryStr = this.state.searchQuery.trim()) {
+    return `${this.state.versionId}:${this.state.scope}:${this.state.includeClosed ? '1' : '0'}:${queryStr}`;
+  }
+
   async loadBootstrapAndIssues() {
+    const reqSeq = ++this._bootstrapRequestSeq;
     const bootstrap = await this.api.getBootstrap({
       includeClosedVersions: this.state.showArchivedVersions,
     });
+    if (reqSeq !== this._bootstrapRequestSeq) return;
     this.state.bootstrap = bootstrap;
     if (bootstrap && bootstrap.configured === false) {
+      this._listRequestSeq += 1;
+      if (this._listAbortController) {
+        try {
+          this._listAbortController.abort();
+        } catch {
+          // ignore
+        }
+        this._listAbortController = null;
+      }
+      this.state.isLoadingIssues = false;
+      this.state.loadErrorMessage = '';
       this.state.issues = [];
       this.state.trackerCounts = { 0: 0 };
       this.state.sprintProgress = { doneCount: 0, totalCount: 0 };
       this.state.hierarchyRoots = [];
+      this.state.loadedHierarchyKey = null;
       this.render();
       return;
     }
     await this.reloadIssues();
   }
 
-  async reloadIssues() {
-    const listDto = await this.api.listIssues({
-      versionId: this.state.versionId,
-      scope: this.state.scope,
-      q: this.state.searchQuery,
-      includeHierarchy: this.state.viewMode === 'hierarchy',
-    });
-    this.state.issues = listDto.issues;
-    this.state.trackerCounts = listDto.trackerCounts;
-    this.state.sprintProgress = listDto.sprintProgress;
-    this.state.hierarchyRoots = listDto.hierarchyRoots || [];
-    this.render();
+  async reloadIssues({ forceServerQuery = false } = {}) {
+    const seq = ++this._listRequestSeq;
+    if (this._listAbortController) {
+      try {
+        this._listAbortController.abort();
+      } catch {
+        // ignore
+      }
+      this._listAbortController = null;
+    }
+
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    this._listAbortController = controller;
+
+    const wantHierarchy = this.state.viewMode === 'hierarchy';
+    const trimmedQuery = String(this.state.searchQuery || '').trim();
+    const qParam = wantHierarchy || forceServerQuery ? trimmedQuery : '';
+    const requestHierarchyKey = this._currentHierarchyKey(qParam);
+
+    this.state.isLoadingIssues = true;
+    this.state.loadErrorMessage = '';
+    this._syncToolbarAndBanner();
+
+    try {
+      const listDto = await this.api.listIssues({
+        versionId: this.state.versionId,
+        scope: this.state.scope,
+        q: qParam,
+        includeHierarchy: wantHierarchy,
+        includeClosed: this.state.includeClosed,
+        signal: controller ? controller.signal : undefined,
+      });
+
+      if (seq !== this._listRequestSeq) return;
+      if (this._listAbortController === controller) {
+        this._listAbortController = null;
+      }
+
+      this.state.issues = Array.isArray(listDto.issues) ? listDto.issues : [];
+      this.state.trackerCounts = listDto.trackerCounts || { 0: this.state.issues.length };
+      this.state.sprintProgress = listDto.sprintProgress || { doneCount: 0, totalCount: this.state.issues.length };
+      this.state.poolTruncated = Boolean(listDto.poolTruncated);
+      this.state.totalUpstreamCount = Number(listDto.totalUpstreamCount || this.state.issues.length);
+      this.state.serverSearchQuery = qParam;
+
+      if (wantHierarchy) {
+        this.state.hierarchyRoots = listDto.hierarchyRoots || [];
+        this.state.loadedHierarchyKey = requestHierarchyKey;
+      } else {
+        this.state.hierarchyRoots = [];
+        this.state.loadedHierarchyKey = null;
+      }
+
+      this.state.columnLimits = createDefaultColumnLimits();
+      this.state.listLimit = LIST_PAGE_SIZE;
+      this.state.isLoadingIssues = false;
+      this.state.loadErrorMessage = '';
+
+      this._syncToolbarAndBanner();
+      this._renderMainStage();
+    } catch (err) {
+      if (this._listAbortController === controller) {
+        this._listAbortController = null;
+      }
+      if (err?.name === 'AbortError' || seq !== this._listRequestSeq) {
+        return;
+      }
+      this.state.isLoadingIssues = false;
+      this.state.loadErrorMessage = err?.message || '加载单据列表失败';
+      this._syncToolbarAndBanner();
+    }
+  }
+
+  _matchesLocalQuery(iss, queryLower) {
+    if (!queryLower) return true;
+    if (String(iss.id).includes(queryLower) || `#${iss.id}` === queryLower) return true;
+    if (String(iss.subject || '').toLowerCase().includes(queryLower)) return true;
+    if (String(iss.tracker?.name || '').toLowerCase().includes(queryLower)) return true;
+    if (String(iss.status?.displayLabelZh || '').toLowerCase().includes(queryLower)) return true;
+    if (String(iss.version?.name || '').toLowerCase().includes(queryLower)) return true;
+    if (Array.isArray(iss.assignees)) {
+      for (const a of iss.assignees) {
+        if (String(a?.name || '').toLowerCase().includes(queryLower)) return true;
+      }
+    }
+    const cfs = iss.customFields;
+    if (cfs && typeof cfs === 'object') {
+      for (const [key, val] of Object.entries(cfs)) {
+        if (key === 'extraFields' && val && typeof val === 'object') {
+          for (const extraVal of Object.values(val)) {
+            const text = Array.isArray(extraVal) ? extraVal.join(' ') : String(extraVal ?? '');
+            if (text.toLowerCase().includes(queryLower)) return true;
+          }
+          continue;
+        }
+        const text = Array.isArray(val) ? val.join(' ') : String(val ?? '');
+        if (text.toLowerCase().includes(queryLower)) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Derives single-source `searchMatched`, `visibleIssues`, `trackerCounts`, and `sprintProgress`.
+   * Skips redundant local filtering when `viewMode === 'hierarchy'` or when `serverSearchQuery` already
+   * matches `searchQuery.trim()` (preserving server-side description matches).
+   */
+  _deriveDisplayMetrics() {
+    const trimmed = String(this.state.searchQuery || '').trim();
+    const useLocalFilter =
+      this.state.viewMode !== 'hierarchy' &&
+      Boolean(trimmed) &&
+      !(this.state.serverSearchQuery && this.state.serverSearchQuery === trimmed);
+
+    const searchMatched = useLocalFilter
+      ? this.state.issues.filter((iss) => this._matchesLocalQuery(iss, trimmed.toLowerCase()))
+      : this.state.issues;
+
+    const trackerCounts = { 0: searchMatched.length };
+    for (const t of this.state.bootstrap?.trackers || []) {
+      trackerCounts[t.id] = 0;
+    }
+    let doneCount = 0;
+    for (const iss of searchMatched) {
+      const tid = Number(iss.tracker?.id || 0);
+      trackerCounts[tid] = (trackerCounts[tid] || 0) + 1;
+      if (isStatusDone(iss.status)) {
+        doneCount += 1;
+      }
+    }
+
+    const visibleIssues =
+      this.state.trackerFilter === 0
+        ? searchMatched
+        : searchMatched.filter((iss) => iss.tracker.id === this.state.trackerFilter);
+
+    return {
+      searchMatched,
+      visibleIssues,
+      trackerCounts,
+      sprintProgress: {
+        doneCount,
+        totalCount: searchMatched.length,
+      },
+    };
   }
 
   getFilteredIssues() {
-    if (this.state.trackerFilter === 0) return this.state.issues;
-    return this.state.issues.filter((iss) => iss.tracker.id === this.state.trackerFilter);
+    return this._deriveDisplayMetrics().visibleIssues;
   }
 
   async openIssueDetail(issueId, triggerEl = null) {
     this.state.selectedIssueId = Number(issueId);
     this.state.commentPreviewHtml = '';
+    this._syncSelectedCardHighlight();
     const { issue } = await this.api.getIssueDetail(issueId, {
       sessionId: this.sessionId || undefined,
       includeSubtree: true,
     });
     this.state.activeDetail = issue;
-    this.render();
+    this._renderDetailRegion();
 
     const drawerEl = this.mountEl.querySelector('[data-role="detail-panel"]');
     this.overlayStack.push({
@@ -169,7 +387,8 @@ export class RedmineWorkbenchView {
       onClose: () => {
         this.state.activeDetail = null;
         this.state.selectedIssueId = null;
-        this.render();
+        this._syncSelectedCardHighlight();
+        this._renderDetailRegion();
       },
     });
   }
@@ -178,24 +397,24 @@ export class RedmineWorkbenchView {
     this.overlayStack.remove('detail-drawer', { restoreFocus: true });
     this.state.activeDetail = null;
     this.state.selectedIssueId = null;
-    this.render();
+    this._syncSelectedCardHighlight();
+    this._renderDetailRegion();
   }
 
   /**
-   * Attempts status transition or update; on `422 MISSING_REQUIRED_FIELDS`, opens authentic empty-field modal
-   * (`values[field.key] = ""` — NEVER prefilling fake default values, `INV-3` & `G2`).
+   * Attempts status transition or update; on 422 missing required fields, opens empty-field modal
+   * (`values[field.key] = ""` without prefilling fake default values).
    */
   async submitIssueUpdate(issueId, patch, triggerEl = null) {
     try {
       const { issue } = await this.api.updateIssue(issueId, {
         ...patch,
         sessionId: this.sessionId || undefined,
-        expectedUpdatedOnUtc: this.state.activeDetail?.id === issueId
-          ? this.state.activeDetail.updatedOnUtc
-          : undefined,
+        expectedUpdatedOnUtc:
+          this.state.activeDetail?.id === issueId ? this.state.activeDetail.updatedOnUtc : undefined,
       });
 
-      // Clear per-issue comment draft ONLY when a comment submission succeeded with HTTP 200 (`INV-3`)
+      // Clear per-issue comment draft ONLY when a comment submission succeeded with HTTP 200
       if (patch.commentMd && String(patch.commentMd).trim()) {
         this.state.draftCommentsByIssue.delete(Number(issueId));
         this.state.commentPreviewHtml = '';
@@ -203,15 +422,16 @@ export class RedmineWorkbenchView {
 
       if (this.state.activeDetail?.id === Number(issueId)) {
         this.state.activeDetail = issue;
+        this._renderDetailRegion();
       }
       this.state.bannerMessage = `单据 #${issueId} 已更新为 ${issue.status.displayLabelZh}`;
-      await this.reloadIssues();
+      await this.reloadIssues({ forceServerQuery: Boolean(this.state.serverSearchQuery) });
     } catch (err) {
       if (err?.status === 422 && err?.payload?.code === 'MISSING_REQUIRED_FIELDS') {
         const missingFields = err.payload.missingFields || [];
         const emptyValues = {};
         for (const f of missingFields) {
-          emptyValues[f.key] = ''; // Strictly empty initial value!
+          emptyValues[f.key] = ''; // Strictly empty initial value
         }
         this.state.activeModal = {
           type: 'missing_fields',
@@ -220,7 +440,7 @@ export class RedmineWorkbenchView {
           missingFields,
           values: emptyValues,
         };
-        this.render();
+        this._renderModalRegion();
         const modalEl = this.mountEl.querySelector('[data-role="active-modal"]');
         this.overlayStack.push({
           id: 'modal-missing-fields',
@@ -230,7 +450,7 @@ export class RedmineWorkbenchView {
           trapFocus: true,
           onClose: () => {
             this.state.activeModal = null;
-            this.render();
+            this._renderModalRegion();
           },
         });
         return;
@@ -239,19 +459,22 @@ export class RedmineWorkbenchView {
       if (err?.status === 409 && err?.payload?.latestIssue) {
         if (this.state.activeDetail?.id === Number(issueId)) {
           this.state.activeDetail = err.payload.latestIssue;
+          this._renderDetailRegion();
         }
         this.state.bannerMessage = err.payload.message || '单据状态发生冲突，已同步最新远端详情（本地未发草稿已保留）';
-        await this.reloadIssues();
+        await this.reloadIssues({ forceServerQuery: Boolean(this.state.serverSearchQuery) });
         return;
       }
 
       this.state.bannerMessage = err?.message || '更新单据失败';
-      this.render();
+      this._renderBanner();
     }
   }
 
   stageTimesheetEntry({ spentOn, issueId, subject, hours, activityId = 27, comments = '' }) {
-    const today = this.state.bootstrap?.activeDaySummary?.spentOn || new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+    const today =
+      this.state.bootstrap?.activeDaySummary?.spentOn ||
+      new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
     const clientEntryId = `ce-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     this.state.stagedTimesheet.push({
       clientEntryId,
@@ -263,6 +486,7 @@ export class RedmineWorkbenchView {
       comments: String(comments || ''),
       forceCreate: false,
     });
+    this._renderToolbarStats();
     this.openTimesheetModal();
   }
 
@@ -275,29 +499,28 @@ export class RedmineWorkbenchView {
       type: 'timesheet',
       batchIdempotencyKey: existingBatchKey,
     };
-    this.render();
+    this._renderModalRegion();
     const modalEl = this.mountEl.querySelector('[data-role="active-modal"]');
     this.overlayStack.push({
       id: 'modal-timesheet',
       containerEl: modalEl,
-          getContainerEl: () => this.mountEl.querySelector('[data-role="active-modal"]'),
+      getContainerEl: () => this.mountEl.querySelector('[data-role="active-modal"]'),
       triggerEl,
       trapFocus: true,
       onClose: () => {
         this.state.activeModal = null;
-        this.render();
+        this._renderModalRegion();
       },
     });
   }
 
   /**
-   * Submits staged timesheet entries and removes ONLY `committed[].clientEntryId` (`INV-4`),
-   * leaving `potentialDuplicates` (with opt-in `forceCreate`) and `failed` entries intact in the staging queue.
+   * Submits staged timesheet entries and removes ONLY committed clientEntryIds,
+   * leaving potentialDuplicates (with opt-in forceCreate) and failed entries intact in the staging queue.
    */
   async commitStagedTimesheet({ allowOverQuota = false } = {}) {
     if (this.state.stagedTimesheet.length === 0) return;
-    const batchKey =
-      this.state.activeModal?.batchIdempotencyKey || `batch-${Date.now()}`;
+    const batchKey = this.state.activeModal?.batchIdempotencyKey || `batch-${Date.now()}`;
 
     try {
       const res = await this.api.commitTimesheet({
@@ -341,10 +564,29 @@ export class RedmineWorkbenchView {
       this.state.bannerMessage = `已成功提交 ${res.committed.length} 笔工时${
         this.state.stagedTimesheet.length > 0 ? `，剩余 ${this.state.stagedTimesheet.length} 笔待核对` : ''
       }`;
+      this._renderModalRegion();
+      this._renderToolbarStats();
       await this.loadBootstrapAndIssues();
     } catch (err) {
       this.state.bannerMessage = err?.payload?.message || err?.message || '工时提交未通过预检';
-      this.render();
+      this._renderBanner();
+    }
+  }
+
+  _syncSelectedCardHighlight() {
+    if (!this.mountEl || typeof this.mountEl.querySelectorAll !== 'function') return;
+    const mainEl = this.mountEl.querySelector('[data-region="main"]') || this.mountEl;
+    const prevSelected = mainEl.querySelectorAll('[data-issue-card][data-selected="true"]');
+    for (const el of prevSelected) {
+      if (Number(el.getAttribute('data-issue-card')) !== this.state.selectedIssueId) {
+        el.setAttribute('data-selected', 'false');
+      }
+    }
+    if (this.state.selectedIssueId !== null) {
+      const targetEl = mainEl.querySelector(`[data-issue-card="${this.state.selectedIssueId}"]`);
+      if (targetEl) {
+        targetEl.setAttribute('data-selected', 'true');
+      }
     }
   }
 
@@ -355,7 +597,7 @@ export class RedmineWorkbenchView {
     if (isInputFocused) return;
 
     if (event.key === '/') {
-      const searchInput = this.mountEl.querySelector('[data-role="search-input"]');
+      const searchInput = this.mountEl?.querySelector('[data-role="search-input"]');
       if (searchInput) {
         event.preventDefault();
         searchInput.focus();
@@ -364,20 +606,25 @@ export class RedmineWorkbenchView {
     }
 
     if (event.key === 'j' || event.key === 'k') {
-      const visible = this.getFilteredIssues();
-      if (visible.length === 0) return;
-      const curIdx = visible.findIndex((x) => x.id === this.state.selectedIssueId);
+      const mainEl = this.mountEl?.querySelector('[data-region="main"]');
+      const renderedEls = mainEl && typeof mainEl.querySelectorAll === 'function'
+        ? [...mainEl.querySelectorAll('[data-issue-card]')]
+        : [];
+      if (renderedEls.length === 0) return;
+
+      const renderedIds = renderedEls.map((el) => Number(el.getAttribute('data-issue-card')));
+      const curIdx = renderedIds.indexOf(this.state.selectedIssueId);
       const nextIdx =
         event.key === 'j'
-          ? Math.min(visible.length - 1, curIdx + 1)
+          ? Math.min(renderedEls.length - 1, curIdx + 1)
           : Math.max(0, curIdx <= 0 ? 0 : curIdx - 1);
-      const target = visible[nextIdx];
-      if (target) {
-        this.state.selectedIssueId = target.id;
-        this.render();
-        const cardEl = this.mountEl.querySelector(`[data-issue-card="${target.id}"]`);
-        if (cardEl && typeof cardEl.scrollIntoView === 'function') {
-          cardEl.scrollIntoView({ block: 'nearest' });
+      const targetEl = renderedEls[nextIdx];
+      const targetId = renderedIds[nextIdx];
+      if (targetEl && Number.isFinite(targetId)) {
+        this.state.selectedIssueId = targetId;
+        this._syncSelectedCardHighlight();
+        if (typeof targetEl.scrollIntoView === 'function') {
+          targetEl.scrollIntoView({ block: 'nearest' });
         }
       }
     }
@@ -387,67 +634,67 @@ export class RedmineWorkbenchView {
     if (this.state.openMenuId === menuId) {
       this.overlayStack.remove(`menu-${menuId}`, { restoreFocus: true });
       this.state.openMenuId = null;
-      this.render();
+      this._renderVersionDropdown();
       return;
     }
     if (this.state.openMenuId) {
       this.overlayStack.remove(`menu-${this.state.openMenuId}`, { restoreFocus: false });
     }
     this.state.openMenuId = menuId;
-    this.render();
-    const menuEl = this.mountEl.querySelector(`[data-menu-box="${menuId}"]`);
+    this._renderVersionDropdown();
+    const menuEl = this.mountEl?.querySelector(`[data-menu-box="${menuId}"]`) || null;
+    const stableTrigger =
+      triggerEl || this.mountEl?.querySelector('[data-region="version-trigger"]') || null;
     this.overlayStack.push({
       id: `menu-${menuId}`,
       containerEl: menuEl,
-      triggerEl,
+      getContainerEl: () => this.mountEl?.querySelector(`[data-menu-box="${menuId}"]`) || null,
+      triggerEl: stableTrigger,
       trapFocus: false,
       dismissOnViewportChange: true,
       onClose: () => {
         if (this.state.openMenuId === menuId) {
           this.state.openMenuId = null;
-          this.render();
+          this._renderVersionDropdown();
         }
       },
     });
   }
 
-  _renderVersionListbox() {
+  _getSelectedVersionLabel() {
     const boot = this.state.bootstrap;
-    const versions = this.state.showArchivedVersions && boot?.allVersions
-      ? boot.allVersions
-      : boot?.openVersions || [];
-    const selectedName =
-      this.state.versionId === 'all'
-        ? '全部活跃迭代'
-        : versions.find((v) => String(v.id) === String(this.state.versionId))?.name || `迭代 #${this.state.versionId}`;
-    const isOpen = this.state.openMenuId === 'version';
+    const versions =
+      this.state.showArchivedVersions && boot?.allVersions ? boot.allVersions : boot?.openVersions || [];
+    if (this.state.versionId === 'all') return '全部活跃迭代';
+    return (
+      versions.find((v) => String(v.id) === String(this.state.versionId))?.name ||
+      `迭代 #${this.state.versionId}`
+    );
+  }
+
+  _renderVersionListboxMarkup() {
+    if (this.state.openMenuId !== 'version') return '';
+    const boot = this.state.bootstrap;
+    const versions =
+      this.state.showArchivedVersions && boot?.allVersions ? boot.allVersions : boot?.openVersions || [];
 
     return `
-      <div class="rm-dropdown">
-        <button type="button" class="rm-btn" data-action="toggle-menu" data-menu="version" aria-haspopup="listbox" aria-expanded="${isOpen}">
-          目标版本：${escapeHtml(selectedName)}
+      <div class="rm-listbox" role="listbox" data-menu-box="version" aria-label="选择目标版本">
+        <button type="button" role="option" class="rm-listbox-option" aria-selected="${this.state.versionId === 'all'}" data-action="pick-version" data-version-id="all">
+          <span>全部活跃迭代</span>
         </button>
-        ${
-          isOpen
-            ? `<div class="rm-listbox" role="listbox" data-menu-box="version" aria-label="选择目标版本">
-                <button type="button" role="option" class="rm-listbox-option" aria-selected="${this.state.versionId === 'all'}" data-action="pick-version" data-version-id="all">
-                  <span>全部活跃迭代</span>
-                </button>
-                ${versions
-                  .map(
-                    (v) => `
-                  <button type="button" role="option" class="rm-listbox-option" aria-selected="${String(this.state.versionId) === String(v.id)}" data-action="pick-version" data-version-id="${Number(v.id)}">
-                    <span>${escapeHtml(v.name)}</span>
-                    ${v.status !== 'open' ? `<span class="rm-badge" data-tone="todo">${v.status === 'locked' ? '已锁定' : '已归档'}</span>` : ''}
-                  </button>`
-                  )
-                  .join('')}
-                <button type="button" class="rm-listbox-option" data-action="toggle-archived-versions">
-                  <span>${this.state.showArchivedVersions ? '仅显示活跃版本' : `显示历史归档版本 (${Number(boot?.archivedVersionsCount || 0)})`}</span>
-                </button>
-              </div>`
-            : ''
-        }
+        ${versions
+          .map(
+            (v) => `
+          <button type="button" role="option" class="rm-listbox-option" aria-selected="${String(this.state.versionId) === String(v.id)}" data-action="pick-version" data-version-id="${Number(v.id)}">
+            <span>${escapeHtml(v.name)}</span>
+            ${v.status !== 'open' ? `<span class="rm-badge" data-tone="todo">${v.status === 'locked' ? '已锁定' : '已归档'}</span>` : ''}
+          </button>`
+          )
+          .join('')}
+        <button type="button" class="rm-listbox-option" data-action="toggle-archived-versions">
+          <span>${this.state.showArchivedVersions ? '仅显示活跃版本' : `显示历史归档版本 (${Number(boot?.archivedVersionsCount || 0)})`}</span>
+        </button>
       </div>
     `;
   }
@@ -457,6 +704,9 @@ export class RedmineWorkbenchView {
       <div class="rm-kanban-grid" role="region" aria-label="单行四列任务看板">
         ${KANBAN_COLUMNS.map((col) => {
           const cards = filteredIssues.filter((iss) => iss.status.columnKey === col.key);
+          const limit = this.state.columnLimits[col.key] || KANBAN_COL_PAGE_SIZE;
+          const visibleCards = cards.slice(0, limit);
+          const remaining = cards.length - visibleCards.length;
           return `
             <section class="rm-kanban-col" data-column-key="${col.key}">
               <div class="rm-kanban-col-header">
@@ -466,7 +716,7 @@ export class RedmineWorkbenchView {
               ${
                 cards.length === 0
                   ? `<div class="rm-code">暂无单据</div>`
-                  : cards
+                  : visibleCards
                       .map((iss) => {
                         const collabCount = Math.max(0, iss.assignees.length - 1);
                         return `
@@ -489,6 +739,13 @@ export class RedmineWorkbenchView {
                       })
                       .join('')
               }
+              ${
+                remaining > 0
+                  ? `<button type="button" class="rm-btn rm-load-more-btn" data-action="load-more-column" data-column-key="${col.key}">
+                      加载更多（剩余 ${remaining} 条）
+                    </button>`
+                  : ''
+              }
             </section>
           `;
         }).join('')}
@@ -497,6 +754,10 @@ export class RedmineWorkbenchView {
   }
 
   _renderListTable(filteredIssues) {
+    const limit = this.state.listLimit || LIST_PAGE_SIZE;
+    const visibleRows = filteredIssues.slice(0, limit);
+    const remaining = filteredIssues.length - visibleRows.length;
+
     return `
       <table class="rm-table" aria-label="任务列表">
         <thead>
@@ -511,10 +772,10 @@ export class RedmineWorkbenchView {
           </tr>
         </thead>
         <tbody>
-          ${filteredIssues
+          ${visibleRows
             .map(
               (iss) => `
-            <tr data-issue-card="${iss.id}">
+            <tr data-issue-card="${iss.id}" data-selected="${this.state.selectedIssueId === iss.id}">
               <td class="rm-code">#${iss.id}</td>
               <td>${escapeHtml(iss.tracker.name)}</td>
               <td><span class="rm-badge" data-tone="${statusBadgeTone(iss.status)}">${escapeHtml(iss.status.displayLabelZh)}</span></td>
@@ -531,6 +792,15 @@ export class RedmineWorkbenchView {
             .join('')}
         </tbody>
       </table>
+      ${
+        remaining > 0
+          ? `<div style="margin-top: 10px">
+              <button type="button" class="rm-btn rm-load-more-btn" data-action="load-more-list">
+                加载更多（剩余 ${remaining} 条）
+              </button>
+            </div>`
+          : ''
+      }
     `;
   }
 
@@ -885,10 +1155,12 @@ export class RedmineWorkbenchView {
     return '';
   }
 
-  render() {
-    if (!this.mountEl) return;
-    const filtered = this.getFilteredIssues();
-    const daySummary = this.state.bootstrap?.activeDaySummary;
+  _ensureShell() {
+    if (!this.mountEl) return false;
+    this._ensureDelegatedListeners();
+    if (typeof this.mountEl.querySelector === 'function' && this.mountEl.querySelector('[data-region="main"]')) {
+      return true;
+    }
 
     this.mountEl.innerHTML = `
       <div class="rm-root" data-theme="${escapeHtml(this.state.theme)}">
@@ -896,242 +1168,428 @@ export class RedmineWorkbenchView {
           <div class="rm-toolbar-row">
             <div class="rm-group">
               <strong>DBackup 任务工作台</strong>
-              ${this._renderVersionListbox()}
-              <div class="rm-group" role="group" aria-label="经办范围">
-                ${[
-                  ['sole', '仅我独担'],
-                  ['collab', '含多人协作'],
-                  ['all', '全项目'],
-                ]
-                  .map(
-                    ([sc, label]) => `
-                  <button type="button" class="rm-btn ${this.state.scope === sc ? 'rm-btn-active' : ''}" data-action="set-scope" data-scope="${sc}">
-                    ${label}
-                  </button>`
-                  )
-                  .join('')}
+              <div class="rm-dropdown">
+                <button type="button" class="rm-btn" data-action="toggle-menu" data-menu="version" data-region="version-trigger" aria-haspopup="listbox" aria-expanded="false"></button>
+                <div data-region="version-listbox-host"></div>
               </div>
-              <input type="search" class="rm-input" data-role="search-input" value="${escapeHtml(this.state.searchQuery)}" placeholder="搜索单号、标题、分支名称..." aria-label="搜索单据" />
+              <div class="rm-group" role="group" aria-label="经办范围" data-region="scope-group"></div>
+              <button type="button" class="rm-btn" data-action="toggle-include-closed" data-region="closed-toggle" aria-pressed="false"></button>
+              <input type="search" class="rm-input" data-role="search-input" placeholder="搜索单号、标题、分支名称..." aria-label="搜索单据" />
             </div>
-
-            <div class="rm-group">
-              <span class="rm-code">完成进度 ${this.state.sprintProgress.doneCount}/${this.state.sprintProgress.totalCount}</span>
-              ${daySummary ? `<span class="rm-code">今日工时 ${daySummary.loggedHours}h / ${daySummary.quotaHours}h</span>` : ''}
-              <button type="button" class="rm-btn" data-action="open-timesheet-modal">
-                待提交工时 (${this.state.stagedTimesheet.length})
-              </button>
-              <button type="button" class="rm-btn" data-action="toggle-theme">
-                ${this.state.theme === 'dark' ? '浅色主题' : '深色主题'}
-              </button>
-            </div>
+            <div class="rm-group" data-region="toolbar-stats"></div>
           </div>
-
           <div class="rm-toolbar-row">
-            <div class="rm-group" role="tablist" aria-label="视图模式">
-              ${[
-                ['kanban', '看板'],
-                ['list', '列表'],
-                ['hierarchy', '层级'],
-              ]
-                .map(
-                  ([vm, label]) => `
-                <button type="button" role="tab" class="rm-btn ${this.state.viewMode === vm ? 'rm-btn-active' : ''}" aria-selected="${this.state.viewMode === vm}" data-action="set-view" data-view="${vm}">
-                  ${label}
-                </button>`
-                )
-                .join('')}
-            </div>
-
-            <div class="rm-group" role="group" aria-label="任务类型筛选">
-              <button type="button" class="rm-btn ${this.state.trackerFilter === 0 ? 'rm-btn-active' : ''}" data-action="set-tracker" data-tracker="0">
-                全部 (${this.state.trackerCounts[0] || 0})
-              </button>
-              ${(this.state.bootstrap?.trackers || [])
-                .map(
-                  (t) => `
-                <button type="button" class="rm-btn ${this.state.trackerFilter === t.id ? 'rm-btn-active' : ''}" data-action="set-tracker" data-tracker="${t.id}">
-                  ${escapeHtml(t.name)} (${this.state.trackerCounts[t.id] || 0})
-                </button>`
-                )
-                .join('')}
-            </div>
+            <div class="rm-group" role="tablist" aria-label="视图模式" data-region="view-tabs"></div>
+            <div class="rm-group" role="group" aria-label="任务类型筛选" data-region="tracker-bar"></div>
           </div>
         </div>
-
-        ${this.state.bannerMessage ? `<div style="padding: 8px 16px; background: var(--rm-accent-primary-bg); color: var(--rm-text-primary); font-size: 13px" role="status">${escapeHtml(this.state.bannerMessage)}</div>` : ''}
-
+        <div data-region="banner"></div>
         <div class="rm-workspace">
-          <main class="rm-main-stage">
-            ${
-              this.state.bootstrap?.configured === false
-                ? `<div class="rm-card" style="max-width: 560px; margin: 48px auto; padding: 24px;" role="status">
-                    <h2 style="margin: 0 0 8px 0; font-size: 16px;">尚未配置 Redmine 连接</h2>
-                    <p style="margin: 0 0 16px 0; color: var(--rm-text-secondary); line-height: 1.6;">
-                      ${escapeHtml(this.state.bootstrap.configMessage || '请先在 DSH「设置 → Redmine」中填写 API 密钥（或设置 REDMINE_API_KEY 环境变量）。')}
-                    </p>
-                    <div class="rm-group">
-                      ${this.onOpenSettings ? '<button type="button" class="rm-btn rm-btn-primary" data-action="open-redmine-settings">前往 Redmine 设置</button>' : ''}
-                      <button type="button" class="rm-btn" data-action="retry-bootstrap">重新检测连接</button>
-                    </div>
-                  </div>`
-                : this.state.viewMode === 'kanban'
-                  ? this._renderKanban(filtered)
-                  : this.state.viewMode === 'list'
-                    ? this._renderListTable(filtered)
-                    : this._renderHierarchyTreegrid()
-            }
-          </main>
-          ${this._renderDetailPanel()}
+          <main class="rm-main-stage" data-region="main"></main>
+          <div data-region="detail" style="display: contents"></div>
         </div>
-
-        ${this._renderActiveModal()}
+        <div data-region="modal"></div>
       </div>
     `;
 
-    this._bindDomEvents();
+    return Boolean(typeof this.mountEl.querySelector === 'function' && this.mountEl.querySelector('[data-region="main"]'));
   }
 
-  _bindDomEvents() {
-    const root = this.mountEl;
-    if (!root) return;
+  _renderVersionDropdown() {
+    if (!this._ensureShell()) return;
+    const trigger = this.mountEl.querySelector('[data-region="version-trigger"]');
+    if (trigger) {
+      trigger.textContent = `目标版本：${this._getSelectedVersionLabel()}`;
+      trigger.setAttribute('aria-expanded', String(this.state.openMenuId === 'version'));
+    }
+    const host = this.mountEl.querySelector('[data-region="version-listbox-host"]');
+    if (host) {
+      host.innerHTML = this._renderVersionListboxMarkup();
+    }
+  }
 
-    root.querySelectorAll('[data-action="toggle-menu"]').forEach((btn) => {
-      btn.addEventListener('click', () => this._toggleDropdownMenu(btn.getAttribute('data-menu'), btn));
-    });
+  _renderScopeAndClosedToggle() {
+    if (!this._ensureShell()) return;
+    const scopeEl = this.mountEl.querySelector('[data-region="scope-group"]');
+    if (scopeEl) {
+      scopeEl.innerHTML = [
+        ['sole', '仅我独担'],
+        ['collab', '含多人协作'],
+        ['all', '全项目'],
+      ]
+        .map(
+          ([sc, label]) => `
+        <button type="button" class="rm-btn ${this.state.scope === sc ? 'rm-btn-active' : ''}" data-action="set-scope" data-scope="${sc}">
+          ${label}
+        </button>`
+        )
+        .join('');
+    }
 
-    root.querySelectorAll('[data-action="pick-version"]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        this.state.versionId = btn.getAttribute('data-version-id') || 'all';
+    const closedBtn = this.mountEl.querySelector('[data-region="closed-toggle"]');
+    if (closedBtn) {
+      closedBtn.textContent = this.state.includeClosed ? '已含已关闭' : '包含已关闭';
+      closedBtn.setAttribute('aria-pressed', String(Boolean(this.state.includeClosed)));
+      if (this.state.includeClosed) {
+        closedBtn.classList?.add('rm-btn-active');
+      } else {
+        closedBtn.classList?.remove('rm-btn-active');
+      }
+    }
+  }
+
+  _renderToolbarStats(metrics = null) {
+    if (!this._ensureShell()) return;
+    const statsEl = this.mountEl.querySelector('[data-region="toolbar-stats"]');
+    if (!statsEl) return;
+    const derived = metrics || this._deriveDisplayMetrics();
+    const daySummary = this.state.bootstrap?.activeDaySummary;
+    statsEl.innerHTML = `
+      ${this.state.isLoadingIssues ? `<span class="rm-loading-badge" role="status" aria-live="polite">加载中...</span>` : ''}
+      <span class="rm-code">完成进度 ${derived.sprintProgress.doneCount}/${derived.sprintProgress.totalCount}</span>
+      ${daySummary ? `<span class="rm-code">今日工时 ${daySummary.loggedHours}h / ${daySummary.quotaHours}h</span>` : ''}
+      <button type="button" class="rm-btn" data-action="open-timesheet-modal">
+        待提交工时 (${this.state.stagedTimesheet.length})
+      </button>
+      <button type="button" class="rm-btn" data-action="toggle-theme" data-region="theme-toggle">
+        ${this.state.theme === 'dark' ? '浅色主题' : '深色主题'}
+      </button>
+    `;
+  }
+
+  _renderViewTabs() {
+    if (!this._ensureShell()) return;
+    const viewEl = this.mountEl.querySelector('[data-region="view-tabs"]');
+    if (!viewEl) return;
+    viewEl.innerHTML = [
+      ['kanban', '看板'],
+      ['list', '列表'],
+      ['hierarchy', '层级'],
+    ]
+      .map(
+        ([vm, label]) => `
+      <button type="button" role="tab" class="rm-btn ${this.state.viewMode === vm ? 'rm-btn-active' : ''}" aria-selected="${this.state.viewMode === vm}" data-action="set-view" data-view="${vm}">
+        ${label}
+      </button>`
+      )
+      .join('');
+  }
+
+  _renderTrackerBar(metrics = null) {
+    if (!this._ensureShell()) return;
+    const barEl = this.mountEl.querySelector('[data-region="tracker-bar"]');
+    if (!barEl) return;
+    const derived = metrics || this._deriveDisplayMetrics();
+    barEl.innerHTML = `
+      <button type="button" class="rm-btn ${this.state.trackerFilter === 0 ? 'rm-btn-active' : ''}" data-action="set-tracker" data-tracker="0">
+        全部 (${derived.trackerCounts[0] || 0})
+      </button>
+      ${(this.state.bootstrap?.trackers || [])
+        .map(
+          (t) => `
+        <button type="button" class="rm-btn ${this.state.trackerFilter === t.id ? 'rm-btn-active' : ''}" data-action="set-tracker" data-tracker="${t.id}">
+          ${escapeHtml(t.name)} (${derived.trackerCounts[t.id] || 0})
+        </button>`
+        )
+        .join('')}
+    `;
+  }
+
+  _renderBanner() {
+    if (!this._ensureShell()) return;
+    const bannerEl = this.mountEl.querySelector('[data-region="banner"]');
+    if (!bannerEl) return;
+    const parts = [];
+    if (this.state.loadErrorMessage) {
+      parts.push(`<div class="rm-banner-bar" data-tone="danger" role="alert">${escapeHtml(this.state.loadErrorMessage)}</div>`);
+    }
+    if (this.state.bannerMessage) {
+      parts.push(`<div class="rm-banner-bar" role="status">${escapeHtml(this.state.bannerMessage)}</div>`);
+    }
+    bannerEl.innerHTML = parts.join('');
+  }
+
+  _syncToolbarAndBanner(metrics = null) {
+    if (!this._ensureShell()) return;
+    const derived = metrics || this._deriveDisplayMetrics();
+    this._renderVersionDropdown();
+    this._renderScopeAndClosedToggle();
+    this._renderToolbarStats(derived);
+    this._renderViewTabs();
+    this._renderTrackerBar(derived);
+    this._renderBanner();
+
+    const mainEl = this.mountEl.querySelector('[data-region="main"]');
+    if (mainEl) {
+      mainEl.setAttribute('data-loading', String(Boolean(this.state.isLoadingIssues)));
+    }
+  }
+
+  _renderMainStage(metrics = null) {
+    if (!this._ensureShell()) return;
+    const mainEl = this.mountEl.querySelector('[data-region="main"]');
+    if (!mainEl) return;
+    mainEl.setAttribute('data-loading', String(Boolean(this.state.isLoadingIssues)));
+
+    if (this.state.bootstrap?.configured === false) {
+      mainEl.innerHTML = `
+        <div class="rm-card" style="max-width: 560px; margin: 48px auto; padding: 24px;" role="status">
+          <h2 style="margin: 0 0 8px 0; font-size: 16px;">尚未配置 Redmine 连接</h2>
+          <p style="margin: 0 0 16px 0; color: var(--rm-text-secondary); line-height: 1.6;">
+            ${escapeHtml(this.state.bootstrap.configMessage || '请先在 DSH「设置 → Redmine」中填写 API 密钥（或设置 REDMINE_API_KEY 环境变量）。')}
+          </p>
+          <div class="rm-group">
+            ${this.onOpenSettings ? '<button type="button" class="rm-btn rm-btn-primary" data-action="open-redmine-settings">前往 Redmine 设置</button>' : ''}
+            <button type="button" class="rm-btn" data-action="retry-bootstrap">重新检测连接</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const derived = metrics || this._deriveDisplayMetrics();
+    if (this.state.viewMode === 'kanban') {
+      mainEl.innerHTML = this._renderKanban(derived.visibleIssues);
+    } else if (this.state.viewMode === 'list') {
+      mainEl.innerHTML = this._renderListTable(derived.visibleIssues);
+    } else {
+      mainEl.innerHTML = this._renderHierarchyTreegrid();
+    }
+  }
+
+  _renderDetailRegion() {
+    if (!this._ensureShell()) return;
+    const detailEl = this.mountEl.querySelector('[data-region="detail"]');
+    if (detailEl) {
+      detailEl.innerHTML = this._renderDetailPanel();
+    }
+  }
+
+  _renderModalRegion() {
+    if (!this._ensureShell()) return;
+    const modalEl = this.mountEl.querySelector('[data-region="modal"]');
+    if (modalEl) {
+      modalEl.innerHTML = this._renderActiveModal();
+    }
+  }
+
+  _syncThemeDom() {
+    if (!this._ensureShell()) return;
+    const rootEl = this.mountEl.querySelector('.rm-root');
+    if (rootEl) {
+      rootEl.setAttribute('data-theme', this.state.theme);
+    }
+    const themeBtn = this.mountEl.querySelector('[data-region="theme-toggle"]');
+    if (themeBtn) {
+      themeBtn.textContent = this.state.theme === 'dark' ? '浅色主题' : '深色主题';
+    }
+  }
+
+  /**
+   * Non-destructively synchronizes all partitioned regions while preserving persistent shell elements
+   * (`search-input` and `version-trigger`). Safe on minimal stub `mountEl` objects without DOM query support.
+   */
+  render() {
+    if (!this.mountEl) return;
+    if (!this._ensureShell()) return;
+    this._syncThemeDom();
+
+    const searchInput = this.mountEl.querySelector('[data-role="search-input"]');
+    const doc = this.mountEl.ownerDocument || globalThis.document;
+    if (searchInput && doc?.activeElement !== searchInput && searchInput.value !== this.state.searchQuery) {
+      searchInput.value = this.state.searchQuery;
+    }
+
+    const metrics = this._deriveDisplayMetrics();
+    this._syncToolbarAndBanner(metrics);
+    this._renderMainStage(metrics);
+    this._renderDetailRegion();
+    this._renderModalRegion();
+  }
+
+  async _handleToggleArchivedVersions() {
+    const reqSeq = ++this._bootstrapRequestSeq;
+    this.state.showArchivedVersions = !this.state.showArchivedVersions;
+    if (this.state.openMenuId === 'version') {
+      this._renderVersionDropdown();
+    }
+    try {
+      const bootstrap = await this.api.getBootstrap({
+        includeClosedVersions: this.state.showArchivedVersions,
+      });
+      if (reqSeq !== this._bootstrapRequestSeq) return;
+      this.state.bootstrap = bootstrap;
+      this._renderToolbarStats();
+      if (this.state.openMenuId === 'version') {
+        this._renderVersionDropdown();
+      }
+    } catch (err) {
+      if (reqSeq !== this._bootstrapRequestSeq) return;
+      this.state.loadErrorMessage = err?.message || '加载历史版本列表失败';
+      this._renderBanner();
+    }
+  }
+
+  async _handleDelegatedClick(event) {
+    const targetEl = event.target?.closest ? event.target.closest('[data-action]') : null;
+    if (!targetEl || (this.mountEl.contains && !this.mountEl.contains(targetEl))) return;
+    const action = targetEl.getAttribute('data-action');
+    if (!action) return;
+
+    switch (action) {
+      case 'edit-staged-hours':
+      case 'edit-staged-comment':
+      case 'toggle-force-create':
+        // Handled exclusively via input/change listeners
+        return;
+
+      case 'toggle-menu':
+        this._toggleDropdownMenu(targetEl.getAttribute('data-menu'), targetEl);
+        return;
+
+      case 'pick-version': {
+        const nextVersionId = targetEl.getAttribute('data-version-id') || 'all';
+        const prevVersionId = this.state.versionId;
+        this.state.versionId = nextVersionId;
+        if ((prevVersionId === 'all') !== (nextVersionId === 'all')) {
+          this.state.includeClosed = nextVersionId !== 'all';
+        }
         this.overlayStack.remove('menu-version', { restoreFocus: true });
         this.state.openMenuId = null;
-        await this.reloadIssues();
-      });
-    });
+        await this.reloadIssues({ forceServerQuery: Boolean(this.state.serverSearchQuery) });
+        return;
+      }
 
-    const archBtn = root.querySelector('[data-action="toggle-archived-versions"]');
-    if (archBtn) {
-      archBtn.addEventListener('click', async () => {
-        this.state.showArchivedVersions = !this.state.showArchivedVersions;
-        await this.loadBootstrapAndIssues();
-      });
-    }
+      case 'toggle-archived-versions':
+        await this._handleToggleArchivedVersions();
+        return;
 
-    root.querySelectorAll('[data-action="set-scope"]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        this.state.scope = btn.getAttribute('data-scope') || 'sole';
-        await this.reloadIssues();
-      });
-    });
+      case 'set-scope':
+        this.state.scope = targetEl.getAttribute('data-scope') || 'sole';
+        await this.reloadIssues({ forceServerQuery: Boolean(this.state.serverSearchQuery) });
+        return;
 
-    root.querySelectorAll('[data-action="set-view"]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        this.state.viewMode = btn.getAttribute('data-view') || 'kanban';
-        await this.reloadIssues();
-      });
-    });
+      case 'toggle-include-closed':
+        this.state.includeClosed = !this.state.includeClosed;
+        await this.reloadIssues({ forceServerQuery: Boolean(this.state.serverSearchQuery) });
+        return;
 
-    root.querySelectorAll('[data-action="set-tracker"]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.state.trackerFilter = Number(btn.getAttribute('data-tracker') || 0);
-        this.render();
-      });
-    });
+      case 'set-view': {
+        const nextView = targetEl.getAttribute('data-view') || 'kanban';
+        const prevView = this.state.viewMode;
+        if (nextView === prevView) return;
+        this.state.viewMode = nextView;
 
-    const searchInput = root.querySelector('[data-role="search-input"]');
-    if (searchInput) {
-      searchInput.addEventListener('keydown', async (e) => {
-        if (isImeComposing(e)) return;
-        if (e.key === 'Enter') {
-          this.state.searchQuery = searchInput.value;
-          await this.reloadIssues();
+        if (nextView === 'hierarchy') {
+          const expectedKey = this._currentHierarchyKey(this.state.searchQuery.trim());
+          if (this.state.loadedHierarchyKey === expectedKey) {
+            const metrics = this._deriveDisplayMetrics();
+            this._renderViewTabs();
+            this._renderToolbarStats(metrics);
+            this._renderTrackerBar(metrics);
+            this._renderMainStage(metrics);
+          } else {
+            await this.reloadIssues();
+          }
+          return;
         }
-      });
-    }
 
-    const retryBtn = root.querySelector('[data-action="retry-bootstrap"]');
-    if (retryBtn) {
-      retryBtn.addEventListener('click', () => {
+        // Switching between kanban and list, or leaving hierarchy when pool already matches search
+        if (prevView === 'hierarchy' && this.state.serverSearchQuery !== this.state.searchQuery.trim()) {
+          await this.reloadIssues({ forceServerQuery: Boolean(this.state.searchQuery.trim()) });
+          return;
+        }
+        const metrics = this._deriveDisplayMetrics();
+        this._renderViewTabs();
+        this._renderToolbarStats(metrics);
+        this._renderTrackerBar(metrics);
+        this._renderMainStage(metrics);
+        return;
+      }
+
+      case 'set-tracker': {
+        this.state.trackerFilter = Number(targetEl.getAttribute('data-tracker') || 0);
+        this.state.columnLimits = createDefaultColumnLimits();
+        this.state.listLimit = LIST_PAGE_SIZE;
+        const metrics = this._deriveDisplayMetrics();
+        this._renderTrackerBar(metrics);
+        this._renderMainStage(metrics);
+        return;
+      }
+
+      case 'load-more-column': {
+        const colKey = targetEl.getAttribute('data-column-key');
+        if (colKey) {
+          this.state.columnLimits[colKey] = (this.state.columnLimits[colKey] || KANBAN_COL_PAGE_SIZE) + KANBAN_COL_PAGE_SIZE;
+          this._renderMainStage();
+        }
+        return;
+      }
+
+      case 'load-more-list':
+        this.state.listLimit = (this.state.listLimit || LIST_PAGE_SIZE) + LIST_PAGE_SIZE;
+        this._renderMainStage();
+        return;
+
+      case 'retry-bootstrap':
         this.loadBootstrapAndIssues().catch((err) => {
-          this.state.bannerMessage = err?.message || '连接检测失败';
-          this.render();
+          this.state.loadErrorMessage = err?.message || '连接检测失败';
+          this._renderBanner();
         });
-      });
-    }
+        return;
 
-    const openSettingsBtn = root.querySelector('[data-action="open-redmine-settings"]');
-    if (openSettingsBtn && this.onOpenSettings) {
-      openSettingsBtn.addEventListener('click', () => this.onOpenSettings());
-    }
+      case 'open-redmine-settings':
+        if (this.onOpenSettings) this.onOpenSettings();
+        return;
 
-    const themeBtn = root.querySelector('[data-action="toggle-theme"]');
-    if (themeBtn) {
-      themeBtn.addEventListener('click', () => {
+      case 'toggle-theme':
         this.state.theme = this.state.theme === 'dark' ? 'light' : 'dark';
-        this.render();
-      });
-    }
+        this._syncThemeDom();
+        return;
 
-    root.querySelectorAll('[data-action="open-detail"]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = Number(btn.getAttribute('data-issue-id'));
-        this.openIssueDetail(id, btn);
-      });
-    });
+      case 'open-detail': {
+        const id = Number(targetEl.getAttribute('data-issue-id'));
+        await this.openIssueDetail(id, targetEl);
+        return;
+      }
 
-    root.querySelectorAll('[data-action="close-detail"]').forEach((btn) => {
-      btn.addEventListener('click', () => this.closeIssueDetail());
-    });
+      case 'close-detail':
+        this.closeIssueDetail();
+        return;
 
-    root.querySelectorAll('[data-action="switch-detail-tab"]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.state.activeDetailTab = btn.getAttribute('data-tab') || 'overview';
-        this.render();
-      });
-    });
+      case 'switch-detail-tab':
+        this.state.activeDetailTab = targetEl.getAttribute('data-tab') || 'overview';
+        this._renderDetailRegion();
+        return;
 
-    root.querySelectorAll('[data-action="transition-status"]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const issueId = Number(btn.getAttribute('data-issue-id'));
-        const statusId = Number(btn.getAttribute('data-status-id'));
-        this.submitIssueUpdate(issueId, { statusId }, btn);
-      });
-    });
+      case 'transition-status': {
+        const issueId = Number(targetEl.getAttribute('data-issue-id'));
+        const statusId = Number(targetEl.getAttribute('data-status-id'));
+        await this.submitIssueUpdate(issueId, { statusId }, targetEl);
+        return;
+      }
 
-    const draftInput = root.querySelector('[data-role="comment-draft-input"]');
-    if (draftInput) {
-      draftInput.addEventListener('input', () => {
-        const id = Number(draftInput.getAttribute('data-issue-id'));
-        this.state.draftCommentsByIssue.set(id, draftInput.value);
-      });
-    }
-
-    const previewBtn = root.querySelector('[data-action="preview-comment"]');
-    if (previewBtn) {
-      previewBtn.addEventListener('click', async () => {
-        const id = Number(previewBtn.getAttribute('data-issue-id'));
+      case 'preview-comment': {
+        const id = Number(targetEl.getAttribute('data-issue-id'));
         const md = this.state.draftCommentsByIssue.get(id) || '';
         if (!md.trim()) return;
         const res = await this.api.previewMarkdown(md, { appendAiNote: false });
         this.state.commentPreviewHtml = res.renderedHtml;
-        this.render();
-      });
-    }
+        this._renderDetailRegion();
+        return;
+      }
 
-    const submitCommentBtn = root.querySelector('[data-action="submit-comment"]');
-    if (submitCommentBtn) {
-      submitCommentBtn.addEventListener('click', () => {
-        const id = Number(submitCommentBtn.getAttribute('data-issue-id'));
+      case 'submit-comment': {
+        const id = Number(targetEl.getAttribute('data-issue-id'));
         const md = this.state.draftCommentsByIssue.get(id) || '';
         if (!md.trim()) return;
-        this.submitIssueUpdate(id, { commentMd: md, appendAiNote: false }, submitCommentBtn);
-      });
-    }
+        await this.submitIssueUpdate(id, { commentMd: md, appendAiNote: false }, targetEl);
+        return;
+      }
 
-    const saveTriageBtn = root.querySelector('[data-action="save-triage-note"]');
-    if (saveTriageBtn) {
-      saveTriageBtn.addEventListener('click', async () => {
-        const id = Number(saveTriageBtn.getAttribute('data-issue-id'));
-        const ta = root.querySelector('[data-role="triage-note-input"]');
+      case 'save-triage-note': {
+        const id = Number(targetEl.getAttribute('data-issue-id'));
+        const ta = this.mountEl.querySelector('[data-role="triage-note-input"]');
         const contentMd = ta ? ta.value : '';
         const { triageNote } = await this.api.saveTriageNote(id, {
           sessionId: this.sessionId || undefined,
@@ -1143,82 +1601,45 @@ export class RedmineWorkbenchView {
           this.state.activeDetail.triageNote = triageNote;
         }
         this.state.bannerMessage = `单据 #${id} 排查笔记已保存`;
-        this.render();
-      });
-    }
+        this._renderBanner();
+        this._renderDetailRegion();
+        return;
+      }
 
-    // Treegrid expand/collapse & arrow keys
-    root.querySelectorAll('[data-action="toggle-tree-node"]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = Number(btn.getAttribute('data-issue-id'));
+      case 'toggle-tree-node': {
+        const id = Number(targetEl.getAttribute('data-issue-id'));
         if (this.state.collapsedNodeIds.has(id)) this.state.collapsedNodeIds.delete(id);
         else this.state.collapsedNodeIds.add(id);
-        this.render();
-      });
-    });
-
-    root.querySelectorAll('[data-tree-issue-id]').forEach((rowEl) => {
-      rowEl.addEventListener('keydown', (e) => {
-        if (isImeComposing(e)) return;
-        const id = Number(rowEl.getAttribute('data-tree-issue-id'));
-        if (e.key === 'ArrowLeft' && !this.state.collapsedNodeIds.has(id)) {
-          e.preventDefault();
-          this.state.collapsedNodeIds.add(id);
-          this.render();
-        } else if (e.key === 'ArrowRight' && this.state.collapsedNodeIds.has(id)) {
-          e.preventDefault();
-          this.state.collapsedNodeIds.delete(id);
-          this.render();
-        } else if (e.key === 'Enter') {
-          e.preventDefault();
-          this.openIssueDetail(id, rowEl);
-        }
-      });
-    });
-
-    // Missing fields modal events
-    root.querySelectorAll('[data-missing-key]').forEach((inp) => {
-      if (inp.tagName.toLowerCase() === 'input') {
-        inp.addEventListener('input', () => {
-          const k = inp.getAttribute('data-missing-key');
-          if (this.state.activeModal?.values && k) {
-            this.state.activeModal.values[k] = inp.value;
-          }
-        });
+        this._renderMainStage();
+        return;
       }
-    });
 
-    root.querySelectorAll('[data-action="apply-field-suggestion"]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const k = btn.getAttribute('data-missing-key');
-        const sug = btn.getAttribute('data-suggestion') || '';
+      case 'apply-field-suggestion': {
+        const k = targetEl.getAttribute('data-missing-key');
+        const sug = targetEl.getAttribute('data-suggestion') || '';
         if (this.state.activeModal?.values && k) {
           this.state.activeModal.values[k] = sug;
-          this.render();
+          this._renderModalRegion();
         }
-      });
-    });
+        return;
+      }
 
-    const confirmMissingBtn = root.querySelector('[data-action="confirm-missing-fields"]');
-    if (confirmMissingBtn) {
-      confirmMissingBtn.addEventListener('click', async () => {
+      case 'confirm-missing-fields': {
         const m = this.state.activeModal;
         if (!m || m.type !== 'missing_fields') return;
         const customFields = { ...(m.pendingPatch?.customFields || {}), ...m.values };
         this.overlayStack.remove('modal-missing-fields', { restoreFocus: false });
         this.state.activeModal = null;
+        this._renderModalRegion();
         await this.submitIssueUpdate(m.issueId, { ...m.pendingPatch, customFields });
-      });
-    }
+        return;
+      }
 
-    // Timesheet modal events
-    const openTsBtn = root.querySelector('[data-action="open-timesheet-modal"]');
-    if (openTsBtn) {
-      openTsBtn.addEventListener('click', () => this.openTimesheetModal(openTsBtn));
-    }
+      case 'open-timesheet-modal':
+        this.openTimesheetModal(targetEl);
+        return;
 
-    root.querySelectorAll('[data-action="stage-issue-hour"]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      case 'stage-issue-hour': {
         const d = this.state.activeDetail;
         if (!d) return;
         this.stageTimesheetEntry({
@@ -1227,70 +1648,168 @@ export class RedmineWorkbenchView {
           hours: 2.0,
           activityId: d.tracker.id === 5 ? 17 : 27,
         });
-      });
-    });
+        return;
+      }
 
-    root.querySelectorAll('[data-action="add-preset-entry"]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      case 'add-preset-entry':
         this.stageTimesheetEntry({
-          issueId: Number(btn.getAttribute('data-issue-id')),
-          subject: btn.getAttribute('data-title') || '',
-          hours: Number(btn.getAttribute('data-hours') || 1.0),
-          activityId: Number(btn.getAttribute('data-activity-id') || 34),
+          issueId: Number(targetEl.getAttribute('data-issue-id')),
+          subject: targetEl.getAttribute('data-title') || '',
+          hours: Number(targetEl.getAttribute('data-hours') || 1.0),
+          activityId: Number(targetEl.getAttribute('data-activity-id') || 34),
         });
-      });
-    });
+        return;
 
-    root.querySelectorAll('[data-action="remove-staged-entry"]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const idx = Number(btn.getAttribute('data-index'));
+      case 'remove-staged-entry': {
+        const idx = Number(targetEl.getAttribute('data-index'));
         this.state.stagedTimesheet.splice(idx, 1);
-        this.render();
-      });
-    });
+        this._renderToolbarStats();
+        this._renderModalRegion();
+        return;
+      }
 
-    root.querySelectorAll('[data-action="edit-staged-hours"]').forEach((inp) => {
-      inp.addEventListener('change', () => {
-        const idx = Number(inp.getAttribute('data-index'));
-        if (this.state.stagedTimesheet[idx]) {
-          this.state.stagedTimesheet[idx].hours = Number(inp.value) || 0.5;
-        }
-      });
-    });
+      case 'commit-staged-timesheet':
+        await this.commitStagedTimesheet();
+        return;
 
-    root.querySelectorAll('[data-action="edit-staged-comment"]').forEach((inp) => {
-      inp.addEventListener('input', () => {
-        const idx = Number(inp.getAttribute('data-index'));
-        if (this.state.stagedTimesheet[idx]) {
-          this.state.stagedTimesheet[idx].comments = inp.value;
-        }
-      });
-    });
+      case 'close-modal':
+        this.overlayStack.popTop();
+        return;
 
-    root.querySelectorAll('[data-action="toggle-force-create"]').forEach((chk) => {
-      chk.addEventListener('change', () => {
-        const idx = Number(chk.getAttribute('data-index'));
-        if (this.state.stagedTimesheet[idx]) {
-          this.state.stagedTimesheet[idx].forceCreate = chk.checked;
-        }
-      });
-    });
-
-    const commitTsBtn = root.querySelector('[data-action="commit-staged-timesheet"]');
-    if (commitTsBtn) {
-      commitTsBtn.addEventListener('click', () => this.commitStagedTimesheet());
+      default:
+        return;
     }
-
-    root.querySelectorAll('[data-action="close-modal"]').forEach((btn) => {
-      btn.addEventListener('click', () => this.overlayStack.popTop());
-    });
   }
 
-  dispose() {
-    const doc = this.mountEl?.ownerDocument || globalThis.document;
-    if (doc) {
-      doc.removeEventListener('keydown', this._onGlobalKeyDown);
+  _handleDelegatedInput(event) {
+    const el = event.target;
+    if (!el || typeof el.getAttribute !== 'function') return;
+
+    const role = el.getAttribute('data-role');
+    if (role === 'search-input') {
+      this.state.searchQuery = el.value;
+      if (this._searchDebounceTimer) {
+        clearTimeout(this._searchDebounceTimer);
+        this._searchDebounceTimer = null;
+      }
+      this._searchDebounceTimer = setTimeout(() => {
+        this._searchDebounceTimer = null;
+        this._applyDebouncedSearch();
+      }, SEARCH_DEBOUNCE_MS);
+      return;
     }
-    this.overlayStack.dispose();
+
+    if (role === 'comment-draft-input') {
+      const id = Number(el.getAttribute('data-issue-id'));
+      this.state.draftCommentsByIssue.set(id, el.value);
+      return;
+    }
+
+    const missingKey = el.getAttribute('data-missing-key');
+    if (missingKey && String(el.tagName || '').toLowerCase() === 'input') {
+      if (this.state.activeModal?.values) {
+        this.state.activeModal.values[missingKey] = el.value;
+      }
+      return;
+    }
+
+    const action = el.getAttribute('data-action');
+    if (action === 'edit-staged-comment') {
+      const idx = Number(el.getAttribute('data-index'));
+      if (this.state.stagedTimesheet[idx]) {
+        this.state.stagedTimesheet[idx].comments = el.value;
+      }
+    }
+  }
+
+  _applyDebouncedSearch() {
+    const trimmed = String(this.state.searchQuery || '').trim();
+    if (this.state.viewMode === 'hierarchy') {
+      if (trimmed === '' && this.state.serverSearchQuery !== '') {
+        void this.reloadIssues();
+      }
+      return;
+    }
+
+    // In kanban/list: if a prior Enter server search narrowed `this.state.issues`, restore or refresh from cached server pool
+    if (this.state.serverSearchQuery) {
+      if (trimmed === '') {
+        void this.reloadIssues({ forceServerQuery: false });
+      } else if (trimmed !== this.state.serverSearchQuery) {
+        void this.reloadIssues({ forceServerQuery: true });
+      }
+      return;
+    }
+
+    // Normal fast path: zero-network instant local filter without touching search-input
+    this.state.columnLimits = createDefaultColumnLimits();
+    this.state.listLimit = LIST_PAGE_SIZE;
+    const metrics = this._deriveDisplayMetrics();
+    this._renderToolbarStats(metrics);
+    this._renderTrackerBar(metrics);
+    this._renderMainStage(metrics);
+  }
+
+  _handleDelegatedChange(event) {
+    const el = event.target;
+    if (!el || typeof el.getAttribute !== 'function') return;
+    const action = el.getAttribute('data-action');
+    if (action === 'edit-staged-hours') {
+      const idx = Number(el.getAttribute('data-index'));
+      if (this.state.stagedTimesheet[idx]) {
+        this.state.stagedTimesheet[idx].hours = Number(el.value) || 0.5;
+      }
+      return;
+    }
+    if (action === 'toggle-force-create') {
+      const idx = Number(el.getAttribute('data-index'));
+      if (this.state.stagedTimesheet[idx]) {
+        this.state.stagedTimesheet[idx].forceCreate = Boolean(el.checked);
+      }
+    }
+  }
+
+  _handleDelegatedKeyDown(event) {
+    if (isImeComposing(event)) return;
+    const target = event.target;
+    if (!target || typeof target.getAttribute !== 'function') return;
+
+    if (target.getAttribute('data-role') === 'search-input' && event.key === 'Enter') {
+      if (this._searchDebounceTimer) {
+        clearTimeout(this._searchDebounceTimer);
+        this._searchDebounceTimer = null;
+      }
+      this.state.searchQuery = target.value;
+      const trimmed = String(this.state.searchQuery || '').trim();
+      if (this.state.viewMode === 'hierarchy') {
+        void this.reloadIssues();
+      } else if (trimmed) {
+        void this.reloadIssues({ forceServerQuery: true });
+      } else if (this.state.serverSearchQuery) {
+        void this.reloadIssues({ forceServerQuery: false });
+      } else {
+        this._applyDebouncedSearch();
+      }
+      return;
+    }
+
+    const rowEl = target.closest ? target.closest('[data-tree-issue-id]') : null;
+    if (rowEl) {
+      const id = Number(rowEl.getAttribute('data-tree-issue-id'));
+      if (event.key === 'ArrowLeft' && !this.state.collapsedNodeIds.has(id)) {
+        event.preventDefault();
+        this.state.collapsedNodeIds.add(id);
+        this._renderMainStage();
+      } else if (event.key === 'ArrowRight' && this.state.collapsedNodeIds.has(id)) {
+        event.preventDefault();
+        this.state.collapsedNodeIds.delete(id);
+        this._renderMainStage();
+      } else if (event.key === 'Enter') {
+        // Do not hijack Enter when focus is on an interactive child button (e.g., toggle-tree-node or open-detail)
+        if (target.closest && target.closest('button')) return;
+        event.preventDefault();
+        void this.openIssueDetail(id, rowEl);
+      }
+    }
   }
 }

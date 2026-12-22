@@ -153,11 +153,15 @@ export function createRedmineHttpHandler({
       const scope = sp.get('scope') || 'sole';
       const q = sp.get('q') || '';
       const includeHierarchy = sp.get('includeHierarchy') === '1';
+      const includeClosedParam = sp.get('includeClosed');
+      const includeClosed =
+        includeClosedParam === null ? true : includeClosedParam !== '0' && includeClosedParam !== 'false';
       const dto = await guardrails.listIssues({
         versionId,
         scope,
         q,
         includeHierarchy,
+        includeClosed,
       });
       sendJson(res, 200, dto, secrets);
       return true;
