@@ -2,6 +2,29 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.1.5] - 2026-12-22
+
+### New features
+- None.
+
+### Fixed bugs
+- **在 DSH 中热升级或重载插件后，点击单据查看详情报 `cannot get required service "agents" in inactive context`**
+  - **现象**：通过 DSH 插件管理热升级/重载 `dsh-redmine` 后点击任意单据，详情抽屉返回 HTTP 500 `cannot get required service "agents" in inactive context`。
+  - **原因**：`@deepseek-ai/cordis` v4 不存在 `ctx.on('dispose')` / `scope.on('dispose')` 生命周期事件，必须通过 `scope.effect()` / `ctx.effect()` 注册清理函数；旧版 `src/index.js` 使用 `on('dispose')` 导致卸载时 `webServer`（`/api/redmine`、`/redmine-workbench`）、`tools`（5 个工具）与 `sessionProjections` 未注销，热升级后的请求继续落入已失效（inactive）的旧 fiber 闭包并触发 `ctx.agents` 代理抛错。
+  - **影响版本**：`<= v0.1.4`。已将 `webServer`、`tools`、`sessionProjections` 与根清理全部迁移为 Cordis v4 原生 `effect()` 清理；并移除顶层 `export const inject = { ...: { required: false } }` 的误用（改为 `export const inject = []`，由各 `ctx.inject([...])` 子作用域按需绑定）。
+- **空闲/未注册 DSH 会话查询单据详情或伴随栏绑定时触发 `cannot get property "sessions" without inject`**
+  - **现象**：在尚未激活 agent 的空闲 DSH 会话中打开工作台或点击单据，`resolveSession()` 访问 `ctx.agents.get(sid)` 未命中后继续读取未注入的 `ctx.sessions`，触发 Cordis v4 代理抛出 HTTP 500 `cannot get property "sessions" without inject`。
+  - **原因**：`src/index.js` 的 `resolveSession` 与 `resolveWorkspaceForAgent` 直接通过属性访问 `ctx.agents` / `ctx.sessions` / `ctx.workingDirectory`，未通过 Cordis v4 无异常的 `ctx.get(...)` 接口读取可选宿主服务。
+  - **影响版本**：`<= v0.1.4`。已改用安全包装的 `ctx.get('agents' | 'workingDirectory' | 'sessions')` 并附带 `try/catch` 兜底，空闲会话与活跃会话均可稳定返回 200。
+
+### Other changes and upgrade steps
+- Added `T-30` (`test/adversarial-regressions.test.js`) verifying strict Cordis v4 proxy guards and zero-leak `effect()` teardown across `webServer` routes, `tools`, and `sessionProjections`.
+- Added full headless browser E2E suite `test/browser/workbench-e2e.mjs` (`npm run test:e2e`, zero runtime npm dependencies, excluded from `.tgz` tarball) covering Cordis v4 hot-reload (mount #1 → zero-leak `effect()` dispose → mount #2), standalone `/redmine-workbench/` and embedded DSH host frame (`.rm-dsh-host-frame` + CompanionBar + idle session + unconfigured recovery), and all 36 `data-action` buttons in `web/views/*.js` with static coverage diff gating.
+- Verified all 5 local gates (`npm run check:dsh`, `npm run probe:self-test`, `npm test` 29/29 pass, `npm pack --dry-run --ignore-scripts` 32 files, `git diff --check`) plus `npm run test:e2e` (36/36 actions exercised, 0 unexpected 5xx, 0 browser errors).
+- **升级注意事项**：从 `<= v0.1.4` 升级到 `v0.1.5` 后，因旧版本进程内已存在历史泄漏路由，请**重启一次 DSH** 清空旧进程残留路由；自 `v0.1.5` 起后续热升级/重载插件可自动干净卸载，不再需要重启。
+- Concrete upgrade command:
+  `dsh plugin --profile web add ./dsh-redmine-0.1.5.tgz`（Desktop profile 可在插件管理中安装 `./dsh-redmine-0.1.5.tgz` 或使用 `dsh plugin --profile desktop add ./dsh-redmine-0.1.5.tgz`）
+
 ## [0.1.4] - 2026-12-22
 
 ### New features

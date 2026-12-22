@@ -27,14 +27,9 @@ import { RedmineToolBridge } from './tools.js';
 
 export const name = 'dsh-redmine';
 
-export const inject = {
-  sessionProjections: { required: false },
-  tools: { required: false },
-  webServer: { required: false },
-  agents: { required: false },
-  workingDirectory: { required: false },
-  settings: { required: false },
-};
+// Sub-capabilities bind lazily via `ctx.inject(['settings'|'sessionProjections'|'webServer'|'tools'], ...)`
+// and optional host services (`agents`, `workingDirectory`) are queried safely via `ctx.get(...)`.
+export const inject = [];
 
 export const Config = buildSchemasteryConfig(resolveHostSchemastery());
 
@@ -237,10 +232,22 @@ function createUnconfiguredHttpHandler({ securityGuard, projections, getLiveStat
  * and hot-reloads the Redmine client transparently whenever volatile settings change.
  */
 export async function apply(ctx, rawConfig = {}) {
+  const readOptionalService = (targetCtx, serviceName) => {
+    if (!targetCtx) return undefined;
+    try {
+      if (typeof targetCtx.get === 'function') {
+        return targetCtx.get(serviceName);
+      }
+      return targetCtx[serviceName];
+    } catch {
+      return undefined;
+    }
+  };
+
   const resolveWorkspaceForAgent = (agent) => {
     if (!agent) return null;
     try {
-      const wd = ctx?.workingDirectory;
+      const wd = readOptionalService(ctx, 'workingDirectory');
       if (wd && typeof wd.get === 'function') {
         const dir = wd.get(agent);
         if (typeof dir === 'string' && dir) return dir;
@@ -252,13 +259,19 @@ export async function apply(ctx, rawConfig = {}) {
   };
 
   const resolveSession = (sid) => {
-    if (typeof ctx?.agents?.get === 'function') {
-      const agent = ctx.agents.get(sid);
-      if (agent) return { id: sid, workspaceRoot: resolveWorkspaceForAgent(agent) };
-    }
-    if (typeof ctx?.sessions?.get === 'function') {
-      const s = ctx.sessions.get(sid);
-      if (s) return { id: sid, workspaceRoot: s.workspaceRoot || s.cwd || null };
+    try {
+      const agents = readOptionalService(ctx, 'agents');
+      if (agents && typeof agents.get === 'function') {
+        const agent = agents.get(sid);
+        if (agent) return { id: sid, workspaceRoot: resolveWorkspaceForAgent(agent) };
+      }
+      const sessions = readOptionalService(ctx, 'sessions');
+      if (sessions && typeof sessions.get === 'function') {
+        const s = sessions.get(sid);
+        if (s) return { id: sid, workspaceRoot: s.workspaceRoot || s.cwd || null };
+      }
+    } catch {
+      // Never leak Cordis inactive-context or missing-inject errors into HTTP responses
     }
     return null;
   };
@@ -352,6 +365,16 @@ export async function apply(ctx, rawConfig = {}) {
     return undefined;
   };
 
+  const registerCleanup = (targetCtx, fn) => {
+    if (typeof targetCtx?.effect === 'function') {
+      return targetCtx.effect(() => fn);
+    }
+    if (typeof targetCtx?.on === 'function') {
+      targetCtx.on('dispose', fn);
+    }
+    return null;
+  };
+
   if (typeof ctx?.inject === 'function') {
     // Suppress duplicate auto-generated settings form; `client.js` registers dedicated `settings.section` (`设置 → Redmine`).
     disposers.push(
@@ -362,32 +385,62 @@ export async function apply(ctx, rawConfig = {}) {
       })
     );
     disposers.push(
-      ctx.inject(['sessionProjections'], async (scope) => {
-        const handle = await sharedProjections.registerWithHost(scope);
-        if (handle && typeof handle.dispose === 'function' && typeof scope.on === 'function') {
-          scope.on('dispose', () => {
-            void handle.dispose();
+      ctx.inject(['sessionProjections'], (scope) => {
+        if (typeof scope?.effect === 'function') {
+          scope.effect(async () => {
+            const handle = await sharedProjections.registerWithHost(scope);
+            return () => {
+              if (handle && typeof handle.dispose === 'function') {
+                return handle.dispose();
+              }
+            };
+          });
+        } else {
+          void sharedProjections.registerWithHost(scope).then((handle) => {
+            if (handle && typeof handle.dispose === 'function' && typeof scope?.on === 'function') {
+              scope.on('dispose', () => {
+                void handle.dispose();
+              });
+            }
           });
         }
       })
     );
     disposers.push(
       ctx.inject(['webServer'], (scope) => {
-        const routeDisposers = registerRoutesWithHost(scope, liveHttpHandler);
-        if (typeof scope.on === 'function') {
-          scope.on('dispose', () => {
-            for (const fn of routeDisposers) runDisposer(fn);
+        if (typeof scope?.effect === 'function') {
+          scope.effect(() => {
+            const routeDisposers = registerRoutesWithHost(scope, liveHttpHandler);
+            return () => {
+              for (const fn of routeDisposers) runDisposer(fn);
+            };
           });
+        } else {
+          const routeDisposers = registerRoutesWithHost(scope, liveHttpHandler);
+          if (typeof scope?.on === 'function') {
+            scope.on('dispose', () => {
+              for (const fn of routeDisposers) runDisposer(fn);
+            });
+          }
         }
       })
     );
     disposers.push(
       ctx.inject(['tools'], (scope) => {
-        const { disposers: toolDisposers } = toolShell.registerWithHost(scope);
-        if (typeof scope.on === 'function') {
-          scope.on('dispose', () => {
-            for (const fn of toolDisposers) runDisposer(fn);
+        if (typeof scope?.effect === 'function') {
+          scope.effect(() => {
+            const { disposers: toolDisposers } = toolShell.registerWithHost(scope);
+            return () => {
+              for (const fn of toolDisposers) runDisposer(fn);
+            };
           });
+        } else {
+          const { disposers: toolDisposers } = toolShell.registerWithHost(scope);
+          if (typeof scope?.on === 'function') {
+            scope.on('dispose', () => {
+              for (const fn of toolDisposers) runDisposer(fn);
+            });
+          }
         }
       })
     );
@@ -410,9 +463,7 @@ export async function apply(ctx, rawConfig = {}) {
     sharedProjections.dispose();
   };
 
-  if (typeof ctx?.on === 'function') {
-    ctx.on('dispose', cleanup);
-  }
+  registerCleanup(ctx, cleanup);
 }
 
 export {

@@ -1,6 +1,6 @@
 {
   "name": "dsh-redmine",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "description": "Scutech Redmine (DBackup / dbackup2) dual-mode workbench, protocol guardrails, and conversational agent tools for DeepSeek Harness 0.3.x",
   "repository": {
@@ -49,6 +49,7 @@
   "scripts": {
     "build:client": "node scripts/build-client.mjs",
     "test": "node --test test/*.test.js",
+    "test:e2e": "node test/browser/workbench-e2e.mjs",
     "probe": "node scripts/probe-scutech-instance.mjs",
     "probe:self-test": "node scripts/probe-scutech-instance.mjs --self-test",
     "check:dsh": "node scripts/sync-dsh-version.mjs --self-check",
