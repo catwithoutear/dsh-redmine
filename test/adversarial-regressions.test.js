@@ -1551,4 +1551,264 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
     assert.equal(registeredTools.length, 0, 'All agent tools must unregister via scope.effect() on unload');
     assert.equal(projectionDisposed, 1, 'sessionProjections handle must dispose via scope.effect() on unload');
   });
+
+  await t.test('T-31: Redmine Textile two-phase rendering (CJK lists, inline raster attachments, nested lists, pipe-safe tables, collapse, opaque-sentinel safety)', async () => {
+    const { DomainGuardrailService } = await import('../src/domain/guardrail-service.js');
+    const { ScutechRedmineClient } = await import('../src/adapters/scutech-redmine-client.js');
+    const { normalizePluginConfig } = await import('../src/config.js');
+    const codec = new TextileMacroCodec({});
+
+    const sampleAttachments = [
+      { id: 101, filename: 'clipboard-202608041745-vxlth.png', contentType: 'image/png', createdOnUtc: '2026-08-04T09:00:00Z' },
+      { id: 102, filename: 'clipboard-202608041745-vxlth.png', contentType: 'image/png', createdOnUtc: '2026-08-05T09:00:00Z' }, // newer duplicate -> must win!
+      { id: 103, filename: 'clipboard-202608041745-m4t3z.png', contentType: 'image/png; charset=binary', createdOnUtc: '2026-08-04T09:01:00Z' },
+      { id: 104, filename: 'A&B.png', contentType: 'application/octet-stream', createdOnUtc: '2026-08-04T09:02:00Z' },
+      { id: 105, filename: 'shot 1.png', contentType: 'image/png', createdOnUtc: '2026-08-04T09:03:00Z' },
+      { id: 106, filename: 'malicious-payload.svg', contentType: 'image/svg+xml', createdOnUtc: '2026-08-04T09:04:00Z' },
+      { id: 107, filename: 'compressed.svgz', contentType: 'image/png', createdOnUtc: '2026-08-04T09:05:00Z' }, // disguised MIME -> still blocked by .svgz!
+      { id: 108, filename: 'crash.log', contentType: 'text/plain', createdOnUtc: '2026-08-04T09:06:00Z' },
+    ];
+
+    // 1. Exact reproduction of real Scutech Redmine bug ticket screenshot + no-blank-line screenshot continuation
+    const bugTicket = [
+      '* *Bug 现象概述* ：重删池即时恢复后副本管理页卸载异常',
+      '* *预期结果* ：显示为卸载状态',
+      '* *实际结果* ：副本管理页仍显示“挂载”状态',
+      'h2. 二、Bug 重现步骤',
+      '# 步骤：创建 CNware 重删池即时恢复作业',
+      '# 步骤：在副本管理页面卸载',
+      'h2. 三、日志&截图',
+      '复现截图如下：',
+      '!{width: 1550px}.clipboard-202608041745-vxlth.png!',
+      '点击确定后报错。',
+      '!{width: 1491px}.clipboard-202608041745-m4t3z.png(卸载后状态)!',
+    ].join('\n');
+
+    const bugRes = await codec.renderTextileToSafeHtml(bugTicket, { attachments: sampleAttachments });
+    assert.ok(
+      bugRes.renderedHtml.includes(
+        '<ul class="redmine-ul"><li><strong>Bug 现象概述</strong> ：重删池即时恢复后副本管理页卸载异常</li><li><strong>预期结果</strong> ：显示为卸载状态</li><li><strong>实际结果</strong> ：副本管理页仍显示“挂载”状态</li></ul>'
+      ),
+      `Expected unified <ul> with 3 bold Chinese list items, got:\n${bugRes.renderedHtml}`
+    );
+    assert.equal(bugRes.renderedHtml.includes('预期结果*'), false, 'Must not leave stray trailing *');
+    assert.equal(bugRes.renderedHtml.includes('!{width:'), false, 'Must not expose raw Textile image syntax');
+    assert.equal(bugRes.renderedHtml.includes('style='), false, 'Must never inject raw style attributes');
+    assert.ok(
+      bugRes.renderedHtml.includes(
+        '<p class="redmine-p">复现截图如下：</p>\n<figure class="redmine-inline-figure"><a class="redmine-inline-img-link" href="/api/redmine/attachments/102" download="clipboard-202608041745-vxlth.png"'
+      ),
+      'Standalone raster image after paragraph without blank line must flush <p> and resolve newer duplicate #102'
+    );
+    assert.ok(bugRes.renderedHtml.includes('<p class="redmine-p">点击确定后报错。</p>'));
+    assert.ok(
+      bugRes.renderedHtml.includes('src="/api/redmine/attachments/103" alt="卸载后状态"'),
+      'Image alt text and MIME with charset parameter must resolve cleanly'
+    );
+    assert.equal(bugRes.renderedHtml.includes('target="_blank"'), false, 'Inline attachment download links must omit target="_blank"');
+
+    // 2. Attachment edge cases: A&B.png, URL-encoded shot%201.png, SVG/SVGZ/log downgrade, external URL, missing img, CJK `!` before image, JS pseudo-protocol
+    const imgCases = [
+      '含符号：!A&B.png! 与 !shot%201.png!',
+      '注意!请看!clipboard-202608041745-m4t3z.png!',
+      '危险附件：!malicious-payload.svg! 和 !compressed.svgz! 和 !crash.log!',
+      '外链图：!https://evil.example.test/pixel.png(外链)!',
+      '缺失图：!deleted-shot.png!',
+      '英文感叹句：Failed! Please retry! 伪协议：!javascript:alert(1)!',
+    ].join('\n\n');
+
+    const imgRes = await codec.renderTextileToSafeHtml(imgCases, { attachments: sampleAttachments });
+    assert.ok(imgRes.renderedHtml.includes('src="/api/redmine/attachments/104"'), 'A&B.png must match after entity unescape');
+    assert.ok(imgRes.renderedHtml.includes('src="/api/redmine/attachments/105"'), 'shot%201.png must match after decodeURIComponent');
+    assert.ok(imgRes.renderedHtml.includes('注意!请看<span class="redmine-inline-img-wrap">'), 'Preceding CJK ! must not swallow opening ! of image');
+    assert.equal(imgRes.renderedHtml.includes('src="/api/redmine/attachments/106"'), false, 'SVG must NEVER inline as <img>');
+    assert.equal(imgRes.renderedHtml.includes('src="/api/redmine/attachments/107"'), false, 'SVGZ must NEVER inline as <img>');
+    assert.ok(imgRes.renderedHtml.includes('<a class="redmine-attachment-ref" href="/api/redmine/attachments/106" download="malicious-payload.svg">'));
+    assert.ok(imgRes.renderedHtml.includes('<a class="redmine-attachment-ref" href="/api/redmine/attachments/107" download="compressed.svgz">'));
+    assert.ok(imgRes.renderedHtml.includes('<a class="redmine-attachment-ref" href="/api/redmine/attachments/108" download="crash.log">'));
+    assert.equal(imgRes.renderedHtml.includes('<img src="https://evil.example.test'), false, 'External image URL must NOT render <img>');
+    assert.ok(imgRes.renderedHtml.includes('<a href="https://evil.example.test/pixel.png" class="redmine-ext-link"'));
+    assert.ok(imgRes.renderedHtml.includes('<span class="redmine-missing-img">图片附件未找到：deleted-shot.png</span>'));
+    assert.ok(imgRes.renderedHtml.includes('Failed! Please retry!'), 'English exclamation punctuation must stay literal');
+    assert.ok(imgRes.renderedHtml.includes('!javascript:alert(1)!'), 'javascript: scheme must stay literal text');
+
+    // 3. Opaque `\u0000` sentinel exclusion across URLs, image alts, and Wiki links (R2-01)
+    const opaqueAttack = [
+      'https://example.com/<code>foo</code>',
+      '"Click":https://example.com<code>x</code>',
+      '!https://example.com<code>x</code>!',
+      '!clipboard-202608041745-vxlth.png(@term@)!',
+      '[[Page@x@]]',
+    ].join('\n\n');
+    const opaqueRes = await codec.renderTextileToSafeHtml(opaqueAttack, { attachments: sampleAttachments });
+    assert.equal(opaqueRes.renderedHtml.includes('\u0000'), false, 'Zero raw null-byte opaque sentinels may leak');
+    assert.equal(opaqueRes.renderedHtml.includes('OPAQUE'), false, 'Zero raw OPAQUE tokens may leak');
+    assert.equal(/href="[^"]*<code/.test(opaqueRes.renderedHtml), false, '<code> must never break into href attribute');
+    assert.equal(/alt="[^"]*<code/.test(opaqueRes.renderedHtml), false, '<code> must never break into alt attribute');
+    assert.equal(/data-wiki-page="[^"]*<code/.test(opaqueRes.renderedHtml), false, '<code> must never break into data-wiki-page');
+
+    // 4. Multi-level nested lists with markerLen sibling preservation & 7-level clamp (R2-02)
+    const docStartDouble = await codec.renderTextileToSafeHtml('** Item A\n** Item B');
+    assert.equal(docStartDouble.renderedHtml, '<ul class="redmine-ul"><li>Item A</li><li>Item B</li></ul>');
+
+    const jumpSiblings = await codec.renderTextileToSafeHtml('* L1\n*** Sub A\n*** Sub B\n* L2');
+    assert.equal(
+      jumpSiblings.renderedHtml,
+      '<ul class="redmine-ul"><li>L1<ul class="redmine-ul"><li>Sub A</li><li>Sub B</li></ul></li><li>L2</li></ul>'
+    );
+
+    const switchType = await codec.renderTextileToSafeHtml('* L1\n## Num A\n## Num B');
+    assert.equal(
+      switchType.renderedHtml,
+      '<ul class="redmine-ul"><li>L1</li></ul><ol class="redmine-ol"><li>Num A</li><li>Num B</li></ol>'
+    );
+
+    const mixedSubList = await codec.renderTextileToSafeHtml('* L1\n** Sub UL\n*# Sub OL');
+    assert.equal(
+      mixedSubList.renderedHtml,
+      '<ul class="redmine-ul"><li>L1<ul class="redmine-ul"><li>Sub UL</li></ul><ol class="redmine-ol"><li>Sub OL</li></ol></li></ul>'
+    );
+
+    const sevenDeep = await codec.renderTextileToSafeHtml('******* Deep7');
+    assert.equal(sevenDeep.renderedHtml, '<ul class="redmine-ul"><li>Deep7</li></ul>');
+
+    // 5. Pipe-aware table splitting: wiki pipes, inline code pipes, dual emails/SSH, and @mention rows (F-01, R2-03, R3-02)
+    const tableSrc = [
+      '|_. 模块 |_. 文档 |_. 命令或地址 |',
+      '| CDP | [[CDP_Design_Spec|设计文档]] | @ps aux | grep dbackup@ |',
+      '| git@gitlab.scutech.com:a/b.git | dev@scutech.com | >. 100 |',
+      '| @alice | user@a.com | @bob@ |',
+    ].join('\n');
+    const tableRes = await codec.renderTextileToSafeHtml(tableSrc);
+    assert.ok(tableRes.renderedHtml.includes('<thead><tr><th>模块</th><th>文档</th><th>命令或地址</th></tr></thead>'));
+    assert.ok(
+      tableRes.renderedHtml.includes(
+        '<td>CDP</td><td><a href="#wiki:CDP_Design_Spec" class="redmine-wiki-link" data-wiki-page="CDP_Design_Spec">设计文档</a></td><td><code class="redmine-term">ps aux | grep dbackup</code></td>'
+      )
+    );
+    assert.ok(
+      tableRes.renderedHtml.includes(
+        '<td>git@gitlab.scutech.com:a/b.git</td><td>dev@scutech.com</td><td class="redmine-align-right">100</td>'
+      )
+    );
+    assert.ok(
+      tableRes.renderedHtml.includes(
+        '<td>@alice</td><td>user@a.com</td><td><code class="redmine-term">bob</code></td>'
+      )
+    );
+
+    // 6. Single-line `<code>` round-trip via previewMarkdown & inline token stays inside `<p>` (F-02)
+    const rtPreview = await codec.previewMarkdown('`{{a}}`\n下一行', { appendAiNote: true });
+    assert.ok(
+      rtPreview.renderedHtml.includes('<p class="redmine-p"><code class="redmine-term">{{a}}</code><br />下一行</p>'),
+      `Inline <code> round-trip failed: ${rtPreview.renderedHtml}`
+    );
+    assert.ok(rtPreview.renderedHtml.includes('<em>由 DSH Redmine 助手根据会话上下文辅助整理</em>'));
+
+    // 7. `{{collapse}}`: entity preservation, nested parameterless collapse, inner single-line macro, unclosed fallback (R2-05)
+    const collapseSrc = [
+      '{{collapse(日志 & 堆栈)',
+      '{{toc}}',
+      '{{collapse',
+      '内层详情',
+      '}}',
+      '}}',
+      '',
+      '{{collapse(未闭合',
+      '保留正文',
+    ].join('\n');
+    const colRes = await codec.renderTextileToSafeHtml(collapseSrc);
+    assert.ok(colRes.renderedHtml.includes('<summary class="redmine-collapse-summary">日志 &amp; 堆栈</summary>'));
+    assert.equal(colRes.renderedHtml.includes('&amp;amp;'), false, 'Must not double-escape collapse summary');
+    assert.ok(colRes.renderedHtml.includes('<summary class="redmine-collapse-summary">展开详情</summary>'));
+    assert.ok(colRes.renderedHtml.includes('<p class="redmine-p">内层详情</p>'));
+    assert.ok(colRes.renderedHtml.includes('{{collapse(未闭合'), 'Unclosed collapse must remain literal without looping');
+
+    // 8. URLs (&amp;, trailing &, multi-char punctuation, empty-host guard, CJK punctuation) & CJK emphasis with opaque-token italic & self-delimiter guards
+    const urlAndEmSrc = [
+      '见 https://example.com/view?a=1&b=2，请核对',
+      '尾符号：https://example.com?a=1& 以及 (https://example.com/a). 和 ("文档":https://example.com/doc) 与空主机 https://... 省略',
+      '代码保护：__init__ --flag-- ++x++ snake_case 2026-08-04 CNware-副本管理-卸载 C++ 2 * 3 * 4',
+      '正常修饰："_斜体_"、-已废弃-、+新增内容+、_hello @x@ world_、_[[WikiPage]]_',
+      'bq. 引用首行\n引用续行',
+      '> 邮件引用一\n> 邮件引用二',
+    ].join('\n\n');
+    const ueRes = await codec.renderTextileToSafeHtml(urlAndEmSrc);
+    assert.ok(ueRes.renderedHtml.includes('href="https://example.com/view?a=1&amp;b=2"'), 'Query & must survive as &amp;');
+    assert.ok(ueRes.renderedHtml.includes('</a>，请核对'), 'CJK punctuation + prose must not be swallowed into href');
+    assert.ok(ueRes.renderedHtml.includes('href="https://example.com?a=1&amp;"'), 'Trailing &amp; must not be torn by ; trim');
+    assert.ok(ueRes.renderedHtml.includes('(<a href="https://example.com/a" class="redmine-ext-link" target="_blank" rel="noopener noreferrer">https://example.com/a</a>).'), 'Multi-char suffix ). must preserve order');
+    assert.ok(ueRes.renderedHtml.includes('(<a href="https://example.com/doc" class="redmine-ext-link" target="_blank" rel="noopener noreferrer">文档</a>)'), '"label":url must trim unbalanced )');
+    assert.equal(ueRes.renderedHtml.includes('href="https://"'), false, 'Empty-host https://... must not become an empty-host link');
+    assert.ok(ueRes.renderedHtml.includes('__init__ --flag-- ++x++ snake_case 2026-08-04 CNware-副本管理-卸载 C++ 2 * 3 * 4'));
+    assert.ok(ueRes.renderedHtml.includes('&quot;<em>斜体</em>&quot;、<del>已废弃</del>、<ins>新增内容</ins>'));
+    assert.ok(ueRes.renderedHtml.includes('<em>hello <code class="redmine-term">x</code> world</em>'), 'Italic wrapping @term@ opaque token must render <em>');
+    assert.ok(ueRes.renderedHtml.includes('<em><a href="#wiki:WikiPage" class="redmine-wiki-link" data-wiki-page="WikiPage">WikiPage</a></em>'), 'Italic wrapping [[Wiki]] opaque token must render <em>');
+    assert.ok(ueRes.renderedHtml.includes('<blockquote class="redmine-bq">引用首行<br />引用续行</blockquote>'));
+    assert.ok(ueRes.renderedHtml.includes('<blockquote class="redmine-bq">邮件引用一<br />邮件引用二</blockquote>'));
+
+    // 8b. Kroki diagram containing inline `<code>foo</code>` HTML label must NOT be corrupted by single-line `<code>` freezing
+    const krokiWithCode = [
+      '{{kroki(mermaid/svg)',
+      'graph TD',
+      '  A["<code>foo</code>"] --> B',
+      '}}',
+    ].join('\n');
+    const krokiCodeRes = await codec.renderTextileToSafeHtml(krokiWithCode);
+    assert.equal(krokiCodeRes.krokiFallbackBlocks.length, 1);
+    assert.equal(krokiCodeRes.krokiFallbackBlocks[0].source.includes('<code>foo</code>'), true, 'Kroki fallback source must preserve literal <code>foo</code>');
+    assert.equal(krokiCodeRes.krokiFallbackBlocks[0].source.includes('\u0000'), false, 'Kroki source must not leak opaque sentinels');
+    assert.equal(krokiCodeRes.krokiFallbackBlocks[0].source.includes('OPAQUE'), false);
+    assert.ok(krokiCodeRes.renderedHtml.includes('&lt;code&gt;foo&lt;/code&gt;'), 'Kroki fallback HTML must escape inner <code> label');
+    assert.equal(krokiCodeRes.renderedHtml.includes('<code class="redmine-term">foo</code>'), false, 'Fallback <pre><code> must not inject live nested <code>');
+
+    // 9. End-to-end DomainGuardrailService.getIssueDetail propagates attachments to description, journal comments, and linkedWiki
+    const seenWikiUrls = [];
+    const wireCfg = normalizePluginConfig({ baseUrl: 'http://127.0.0.1:19997/redmine/', apiKey: 'secret_t31' });
+    const wireClient = new ScutechRedmineClient(wireCfg, {
+      fetchImpl: async (url) => {
+        const u = new URL(String(url));
+        const json = (obj) => new Response(JSON.stringify(obj), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        if (u.pathname.endsWith('/users/current.json')) return json({ user: { id: 7, login: 'dev', firstname: '工', lastname: '张' } });
+        if (u.pathname.endsWith('/time_entries.json')) return json({ time_entries: [], total_count: 0 });
+        if (u.pathname.endsWith('/issue_statuses.json')) return json({ issue_statuses: [{ id: 2, name: 'In Progress', is_closed: false }] });
+        if (u.pathname.endsWith('/issues/777.json')) {
+          return json({
+            issue: {
+              id: 777,
+              project: { id: 13 },
+              tracker: { id: 1, name: 'Bug' },
+              status: { id: 2, name: 'In Progress' },
+              subject: 'Inline Image E2E',
+              description: '参见 [[WikiWithImg]]\n!{width: 1200px}.shot.png!',
+              attachments: [{ id: 501, filename: 'shot.png', filesize: 128, content_type: 'image/png', created_on: '2026-12-22T01:00:00Z' }],
+              journals: [{ id: 901, user: { id: 7, name: '张工' }, notes: '评论截图：!shot.png!', created_on: '2026-12-22T02:00:00Z', details: [] }],
+              relations: [],
+              allowed_statuses: [{ id: 2, name: 'In Progress' }],
+            },
+          });
+        }
+        if (u.pathname.endsWith('/wiki/WikiWithImg.json')) {
+          seenWikiUrls.push(u.pathname + u.search);
+          return json({
+            wiki_page: {
+              title: 'WikiWithImg',
+              version: 2,
+              updated_on: '2026-12-22T01:00:00Z',
+              author: { id: 7, name: '张工' },
+              text: 'h2. 架构图\n!arch.png!',
+              attachments: [{ id: 601, filename: 'arch.png', filesize: 256, content_type: 'image/png', created_on: '2026-12-22T01:00:00Z' }],
+            },
+          });
+        }
+        return json({});
+      },
+    });
+    const svc = new DomainGuardrailService({ client: wireClient, codec });
+    const { issue } = await svc.getIssueDetail(777, { includeWiki: true });
+    assert.ok(issue.renderedDescriptionHtml.includes('src="/api/redmine/attachments/501"'), 'Issue description must resolve issue attachment #501');
+    assert.ok(issue.journals[0].renderedNotesHtml.includes('src="/api/redmine/attachments/501"'), 'Journal comment must resolve issue attachment #501');
+    assert.ok(seenWikiUrls.some((u) => u.includes('include=attachments')), 'getWikiPage must pass ?include=attachments');
+    assert.ok(issue.linkedWiki?.renderedHtml.includes('src="/api/redmine/attachments/601"'), 'Linked wiki must resolve wiki attachment #601');
+  });
 });

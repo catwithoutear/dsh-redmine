@@ -1331,7 +1331,7 @@ export class RedmineWorkbenchView {
                 ? d.linkedWiki
                   ? `<div>
                       <div style="font-weight: 600; margin-bottom: 8px">${escapeHtml(d.linkedWiki.pageTitle)} (v${d.linkedWiki.version})</div>
-                      <div>${d.linkedWiki.renderedHtml}</div>
+                      <div class="rm-prose">${d.linkedWiki.renderedHtml}</div>
                     </div>`
                   : '<p>任务描述未引用关联 Wiki 页面</p>'
                 : ''
@@ -1361,7 +1361,7 @@ export class RedmineWorkbenchView {
                     <button type="button" class="rm-btn" data-action="preview-comment" data-issue-id="${d.id}">预览格式</button>
                     <button type="button" class="rm-btn rm-btn-primary" data-action="submit-comment" data-issue-id="${d.id}">发表评论</button>
                   </div>
-                  ${this.state.commentPreviewHtml ? `<div class="rm-card" style="margin-top: 8px">${this.state.commentPreviewHtml}</div>` : ''}
+                  ${this.state.commentPreviewHtml ? `<div class="rm-card" style="margin-top: 8px"><div class="rm-prose">${this.state.commentPreviewHtml}</div></div>` : ''}
                 </div>
                 <div>
                   ${d.journals
@@ -1370,7 +1370,7 @@ export class RedmineWorkbenchView {
                       (j) => `
                     <div class="rm-card" style="margin-bottom: 8px">
                       <div class="rm-code">${escapeHtml(j.user.name)} / ${escapeHtml(j.createdOnUtc)}</div>
-                      ${j.renderedNotesHtml ? `<div>${j.renderedNotesHtml}</div>` : ''}
+                      ${j.renderedNotesHtml ? `<div class="rm-prose">${j.renderedNotesHtml}</div>` : ''}
                     </div>`
                     )
                     .join('')}

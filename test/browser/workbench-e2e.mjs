@@ -137,7 +137,25 @@ function startMockRedmineServer() {
             ]
           : [],
       subject: isChild ? `E2E 子任务 #${id}` : `E2E 全动作单据 #${id} (${st.name})`,
-      description: `单据 #${id} 的正文描述内容。`,
+      description:
+        id === 160000
+          ? [
+              '* *Bug 现象概述* ：重删池即时恢复后副本管理页卸载异常',
+              '* *预期结果* ：显示为卸载状态',
+              '* *实际结果* ：副本管理页仍显示“挂载”状态',
+              '',
+              'h2. 二、日志&截图',
+              '复现截图如下：',
+              '!{width: 1550px}.clipboard-e2e.png!',
+              '',
+              '|_. 模块 |_. 状态 |',
+              '| CNware | %{color:red}error% |',
+              '',
+              '{{collapse(排查日志)',
+              '@state: "error"@',
+              '}}',
+            ].join('\n')
+          : `单据 #${id} 的正文描述内容。`,
       spent_hours: 1.0,
       total_spent_hours: 2.0,
       updated_on: '2026-12-22T02:00:00Z',
@@ -157,7 +175,19 @@ function startMockRedmineServer() {
           details: [],
         },
       ],
-      attachments: [],
+      attachments:
+        id === 160000
+          ? [
+              {
+                id: 7701,
+                filename: 'clipboard-e2e.png',
+                filesize: 68,
+                content_type: 'image/png',
+                created_on: '2026-12-22T01:30:00Z',
+                author: { id: 7, name: '张工' },
+              },
+            ]
+          : [],
       allowed_statuses: STATUSES.map((s) => ({ id: s.id, name: s.name })),
     };
   });
@@ -294,6 +324,27 @@ function startMockRedmineServer() {
         target.updated_on = new Date(Date.now() + 1000).toISOString();
         res.writeHead(204);
         res.end();
+        return;
+      }
+      if (req.method === 'GET' && u.pathname === '/redmine/attachments/7701.json') {
+        const port = server.address().port;
+        return send(200, {
+          attachment: {
+            id: 7701,
+            filename: 'clipboard-e2e.png',
+            filesize: 68,
+            content_type: 'image/png',
+            content_url: `http://127.0.0.1:${port}/redmine/attachments/download/7701/clipboard-e2e.png`,
+          },
+        });
+      }
+      if (req.method === 'GET' && u.pathname === '/redmine/attachments/download/7701/clipboard-e2e.png') {
+        const png1x1 = Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+          'base64'
+        );
+        res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': String(png1x1.length) });
+        res.end(png1x1);
         return;
       }
       return send(200, {});
@@ -786,12 +837,58 @@ async function main() {
     markAction('retry-detail');
     await runAgentBrowser(['wait', '[data-action="switch-detail-tab"]']);
 
-    // Verify full-height right drawer geometry at 1280x760
+    // Verify full-height right drawer geometry at 1280x760 + real Redmine Textile prose & inline PNG rendering
     const detailRect = await evalJson(`(() => {
       const r = document.querySelector('[data-role="detail-panel"]').getBoundingClientRect();
       return { width: Math.round(r.width), height: Math.round(r.height), bottom: Math.round(r.bottom) };
     })()`);
     assert.ok(detailRect.width >= 400 && detailRect.height >= 400, `Unexpected detail rect: ${JSON.stringify(detailRect)}`);
+
+    // Poll cleanly until lazy-loaded inline PNG decodes (avoiding fixed-delay flakiness)
+    await runAgentBrowser([
+      'wait',
+      '--fn',
+      '(() => { const img = document.querySelector(\'[data-role="detail-panel"] .rm-prose img.redmine-inline-img\'); return Boolean(img && img.complete && img.naturalWidth === 1); })()',
+    ]);
+    const proseCheck = await evalJson(`(() => {
+      const panel = document.querySelector('[data-role="detail-panel"]');
+      const prose = panel.querySelector('.rm-prose');
+      const strongs = [...prose.querySelectorAll('ul.redmine-ul > li > strong')].map((el) => el.textContent.trim());
+      const img = prose.querySelector('img.redmine-inline-img');
+      const h2 = prose.querySelector('h2.redmine-h2');
+      const collapse = prose.querySelector('details.redmine-collapse');
+      const table = prose.querySelector('table.redmine-table');
+      const h2Size = h2 ? parseFloat(getComputedStyle(h2).fontSize) : 0;
+      return {
+        strongs,
+        hasRawSyntax: prose.textContent.includes('!{width:') || prose.textContent.includes('预期结果*'),
+        imgLoaded: Boolean(img && img.complete && img.naturalWidth === 1),
+        imgOverflow: img ? img.getBoundingClientRect().width > panel.getBoundingClientRect().width : true,
+        proseOverflow: prose.scrollWidth > prose.clientWidth + 2,
+        h2Size,
+        hasCollapse: Boolean(collapse),
+        hasTable: Boolean(table),
+      };
+    })()`);
+    assert.deepEqual(proseCheck.strongs, ['Bug 现象概述', '预期结果', '实际结果']);
+    assert.equal(proseCheck.hasRawSyntax, false, 'Detail prose must not leak raw Textile image syntax or stray *');
+    assert.equal(proseCheck.imgLoaded, true, `Inline PNG must decode via /api/redmine/attachments/7701: ${JSON.stringify(proseCheck)}`);
+    assert.equal(proseCheck.imgOverflow, false, 'Inline PNG must not overflow detail drawer');
+    assert.equal(proseCheck.proseOverflow, false, 'Detail prose must not overflow horizontally');
+    assert.ok(proseCheck.h2Size >= 14 && proseCheck.h2Size <= 16.5, `Styled h2 must be ~15px, got ${proseCheck.h2Size}`);
+    assert.equal(proseCheck.hasCollapse, true, 'Collapse macro must render <details>');
+    assert.equal(proseCheck.hasTable, true, 'Textile table must render <table>');
+
+    // Toggle theme while detail panel is open to verify Light/Dark prose rendering with zero horizontal overflow
+    await runAgentBrowser(['click', '[data-action="toggle-theme"]']);
+    await runAgentBrowser(['wait', '80']);
+    const otherThemeOverflow = await evalJson(`(() => {
+      const prose = document.querySelector('[data-role="detail-panel"] .rm-prose');
+      return prose ? prose.scrollWidth > prose.clientWidth + 2 : true;
+    })()`);
+    assert.equal(otherThemeOverflow, false, 'Detail prose must not overflow after theme switch');
+    await runAgentBrowser(['click', '[data-action="toggle-theme"]']);
+    await runAgentBrowser(['wait', '80']);
 
     // Switch tabs: comments -> preview-comment -> submit-comment
     await runAgentBrowser(['click', '[data-action="switch-detail-tab"][data-tab="comments"]']);
