@@ -2,6 +2,31 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.1.2] - 2026-12-22
+
+### New features
+- Added native DeepSeek Harness Desktop/Web client bundle (`client.js`, built zero-dependency via `scripts/build-client.mjs` from `web/` + `src/client-entry.js`) with plugin icon (`icon.svg`) and bilingual metadata (`locale/zh.json`, `locale/en.json`).
+- Registered 4 native DSH UI slots:
+  - Left sidebar entry (`sidebar.panellist`) & built-in main workbench panel (`main`) with live auto-reload after saving settings.
+  - Per-conversation Redmine tab (`conversation.view`) combining the session-bound Companion Bar (`redmineSession`) with the embedded workbench.
+  - Dedicated **Settings → Redmine Workbench** (`settings.section`) page wired to `ctx.configForms.get('dsh-redmine')`, supporting masked `apiKey` input, live connection testing, daily quota settings, and one-click navigation to the workbench without restarting DSH.
+
+### Fixed bugs
+- **DSH 设置页中看不到 `dsh-redmine` 的任何可配置项**
+  - **现象**：安装插件后在 DSH Desktop/Web 设置中找不到 Redmine 配置项或表单不可写。
+  - **原因**：`src/index.js` 原先使用插件相对路径 `import('@deepseek-ai/schemastery')`，在 DSH profile 隔离目录下解析失败并静默回落为普通函数，未能向宿主导出 Schemastery Schema；同时缺少原生 `settings.section` 客户端槽位。
+  - **影响版本**：`<= v0.1.1`。已改用 `createRequire(process.argv[1])('@deepseek-ai/schemastery')` 从运行中的宿主解析 Schemastery，将全部配置字段声明为 `.volatile()`，并新增原生 `settings.section` 设置页。
+- **未在环境变量设置 `REDMINE_API_KEY` 时插件在 Desktop 启动阶段崩溃**
+  - **现象**：从桌面图标启动 DSH Desktop（未继承 `.bashrc` 的 `REDMINE_API_KEY`）时，`apply()` 直接抛出 `Redmine apiKey is required` 导致插件无法激活，陷入无法先打开设置填写密钥的死循环。
+  - **原因**：`apply()` 启动时强校验 `apiKey` 非空且未支持运行时动态读取 volatile 配置。
+  - **影响版本**：`<= v0.1.1`。已支持无密钥时优雅激活，工作台展示设置引导卡，在「设置 → Redmine 工作台」保存后立即热生效且自动刷新工作台，无需重启 DSH。
+
+### Other changes and upgrade steps
+- Verified full unconfigured-boot → native sidebar → Settings hot-config → live 181-card workbench rendering end-to-end on both `@deepseek-ai/dsh@0.3.0-rc.1` and `@deepseek-ai/dsh@0.3.0-rc.4` (Node 24, Playwright Chromium, zero errors).
+- Added `npm run build:client` freshness check in `npm run check:dsh` and T-25 regression test covering graceful unconfigured activation, volatile hot-reload, and 4-slot client registration.
+- Concrete upgrade command:
+  `dsh plugin --profile web add ./dsh-redmine-0.1.2.tgz`（Desktop profile 可在插件管理中安装 `./dsh-redmine-0.1.2.tgz` 或使用 `dsh plugin --profile desktop add ./dsh-redmine-0.1.2.tgz`）
+
 ## [0.1.1] - 2026-12-21
 
 ### New features
