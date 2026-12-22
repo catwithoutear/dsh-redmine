@@ -1811,4 +1811,404 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
     assert.ok(seenWikiUrls.some((u) => u.includes('include=attachments')), 'getWikiPage must pass ?include=attachments');
     assert.ok(issue.linkedWiki?.renderedHtml.includes('src="/api/redmine/attachments/601"'), 'Linked wiki must resolve wiki attachment #601');
   });
+
+  await t.test('T-32: Workbench UX overhaul & reverse-proxy attachment HTTPS upgrade, lightbox, transition dropdown, resizable/expandable drawer, volatile theme, and unified filter bar', async () => {
+    const { normalizePluginConfig, tryReadLiveConfig } = await import('../src/config.js');
+    const { ScutechRedmineClient } = await import('../src/adapters/scutech-redmine-client.js');
+    const { DomainGuardrailService } = await import('../src/domain/guardrail-service.js');
+    const { TransitionValidator } = await import('../src/domain/transition-validator.js');
+    const { RedmineWorkbenchView } = await import('../web/views/workbench.js');
+
+    // 1. Reverse-proxy HTTP -> HTTPS safe attachment upgrade & strict SSRF / traversal guards
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    const fetchedUrls = [];
+    const httpsCfg = normalizePluginConfig({
+      baseUrl: 'https://redmine.scutech.com/redmine/',
+      apiKey: 'secret_t32',
+    });
+
+    const makeAttachmentClient = (contentUrlToReturn) =>
+      new ScutechRedmineClient(httpsCfg, {
+        fetchImpl: async (url) => {
+          const s = String(url);
+          fetchedUrls.push(s);
+          if (s.endsWith('/attachments/444098.json')) {
+            return new Response(
+              JSON.stringify({
+                attachment: {
+                  id: 444098,
+                  filename: 'shot.png',
+                  filesize: pngBytes.length,
+                  content_type: 'image/png',
+                  content_url: contentUrlToReturn,
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return new Response(pngBytes, { status: 200, headers: { 'Content-Type': 'image/png' } });
+        },
+      });
+
+    // 1a. Same-host default-port http:// -> upgraded to https://
+    fetchedUrls.length = 0;
+    const upgraded = await makeAttachmentClient(
+      'http://redmine.scutech.com/redmine/attachments/download/444098/shot.png'
+    ).downloadAttachment(444098);
+    assert.equal(upgraded.statusCode, 200);
+    assert.equal(upgraded.headers['Content-Type'], 'image/png');
+    assert.equal(upgraded.headers['X-Content-Type-Options'], 'nosniff');
+    assert.equal(upgraded.headers['Content-Security-Policy'], 'sandbox');
+    assert.ok(upgraded.headers['Content-Disposition'].startsWith('attachment;'));
+    assert.equal(
+      fetchedUrls[1],
+      'https://redmine.scutech.com/redmine/attachments/download/444098/shot.png',
+      'Same-host http:// content_url must upgrade to https://'
+    );
+
+    // 1b. Security rejections -> 502 ATTACHMENT_ORIGIN_MISMATCH
+    const badContentUrls = [
+      'http://evil.example/redmine/attachments/download/444098/shot.png', // cross-host
+      'http://redmine.scutech.com:8080/redmine/attachments/download/444098/shot.png', // non-default port
+      'http://user:pass@redmine.scutech.com/redmine/attachments/download/444098/shot.png', // embedded credentials
+      'https://redmine.scutech.com/other-app/secret.png', // wrong path prefix
+      'https://redmine.scutech.com/redmine/attachments/%2e%2e/secret.png', // encoded traversal
+      'https://redmine.scutech.com/redmine/attachments/%2e./secret.png', // mixed-encoded traversal
+      'https://redmine.scutech.com/redmine/attachments/download%2f444098', // encoded slash
+      'https://redmine.scutech.com/redmine/attachments/download%00444098', // null byte
+    ];
+    for (const badUrl of badContentUrls) {
+      await assert.rejects(
+        () => makeAttachmentClient(badUrl).downloadAttachment(444098),
+        (err) => err?.statusCode === 502 && err?.code === 'ATTACHMENT_ORIGIN_MISMATCH',
+        `Must reject unsafe content_url with 502 ATTACHMENT_ORIGIN_MISMATCH: ${badUrl}`
+      );
+    }
+
+    // 1c. Never downgrade https content_url when baseUrl is http://
+    const httpBaseClient = new ScutechRedmineClient(
+      normalizePluginConfig({ baseUrl: 'http://redmine.internal/redmine/', apiKey: 'secret_t32' }),
+      {
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              attachment: {
+                id: 1,
+                filename: 'a.png',
+                filesize: 10,
+                content_type: 'image/png',
+                content_url: 'https://redmine.internal/redmine/attachments/download/1/a.png',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          ),
+      }
+    );
+    await assert.rejects(
+      () => httpBaseClient.downloadAttachment(1),
+      (err) => err?.statusCode === 502 && err?.code === 'ATTACHMENT_ORIGIN_MISMATCH',
+      'Must never downgrade https content_url to http baseUrl'
+    );
+
+    // 2. Textile codec emits lightbox preview metadata on safe raster attachments
+    const codec = new TextileMacroCodec();
+    const rendered = await codec.renderTextileToSafeHtml('!shot.png!', {
+      attachments: [{ id: 444098, filename: 'shot.png', contentType: 'image/png' }],
+    });
+    assert.ok(rendered.renderedHtml.includes('data-action="preview-image"'));
+    assert.ok(rendered.renderedHtml.includes('data-image-src="/api/redmine/attachments/444098"'));
+    assert.ok(rendered.renderedHtml.includes('data-image-name="shot.png"'));
+
+    // 3. TransitionValidator.extractAllowedStatuses emits columnKey / isClosed / isOnHold
+    const tv = new TransitionValidator(makeAttachmentClient(''), codec);
+    const { allowedStatuses } = tv.extractAllowedStatuses({
+      allowed_statuses: [
+        { id: 2, name: 'In Progress' },
+        { id: 17, name: 'On hold' },
+        { id: 5, name: 'Closed' },
+      ],
+    });
+    assert.equal(allowedStatuses[0].columnKey, 'doing');
+    assert.equal(allowedStatuses[1].isOnHold, true);
+    assert.equal(allowedStatuses[2].isClosed, true);
+
+    // 4. Volatile `theme` config does NOT change runtime fingerprint (no client rebuild / cache loss), yet bootstrap reads live theme
+    const liveAuto = tryReadLiveConfig({ apiKey: 'k1', baseUrl: 'https://redmine.scutech.com/redmine/', theme: 'auto' });
+    const liveLight = tryReadLiveConfig({ apiKey: 'k1', baseUrl: 'https://redmine.scutech.com/redmine/', theme: 'light' });
+    const liveDark = tryReadLiveConfig({ apiKey: 'k1', baseUrl: 'https://redmine.scutech.com/redmine/', theme: 'dark' });
+    assert.equal(liveAuto.config.theme, 'auto');
+    assert.equal(liveLight.config.theme, 'light');
+    assert.equal(liveDark.config.theme, 'dark');
+    assert.equal(liveAuto.fingerprint, liveLight.fingerprint, 'Theme change must NOT alter runtime fingerprint');
+    assert.equal(liveLight.fingerprint, liveDark.fingerprint, 'Theme change must NOT alter runtime fingerprint');
+
+    let currentTheme = 'auto';
+    const themeClient = new ScutechRedmineClient(
+      normalizePluginConfig({ baseUrl: 'http://127.0.0.1:19996/redmine/', apiKey: 'k1', theme: 'auto' }),
+      {
+        fetchImpl: async (url) => {
+          const p = new URL(String(url)).pathname;
+          const j = (o) => new Response(JSON.stringify(o), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          if (p.endsWith('/users/current.json')) return j({ user: { id: 7, login: 'dev', firstname: '工', lastname: '张' } });
+          if (p.endsWith('/versions.json')) return j({ versions: [], total_count: 0 });
+          if (p.endsWith('/dbackup2.json')) return j({ project: { id: 13, trackers: [{ id: 6, name: 'Task' }] } });
+          if (p.endsWith('/issue_statuses.json')) return j({ issue_statuses: [{ id: 1, name: 'New', is_closed: false }] });
+          if (p.endsWith('/time_entries.json')) return j({ time_entries: [], total_count: 0 });
+          return j({});
+        },
+      }
+    );
+    const themeSvc = new DomainGuardrailService({ client: themeClient, codec, getTheme: () => currentTheme });
+    assert.equal((await themeSvc.getBootstrap()).theme, 'auto');
+    currentTheme = 'light';
+    assert.equal((await themeSvc.getBootstrap()).theme, 'light', 'getBootstrap must read live theme without recreating runtime');
+
+    // 5. Workbench unit assertions: transition dropdown (no multi-button), lightbox strict src check,
+    //    detail expand/width clamping, reset-filters zero-network vs hierarchy reload, and theme override
+    const listCalls = [];
+    const mockApi = {
+      getBootstrap: async () => ({
+        configured: true,
+        theme: 'light',
+        currentUser: { id: 7, name: '张工' },
+        openVersions: [{ id: 101, name: 'Sprint1', status: 'open' }],
+        archivedVersionsCount: 0,
+        trackers: [
+          { id: 1, name: 'Bug' },
+          { id: 6, name: 'Task' },
+        ],
+        statuses: [
+          { id: 1, name: 'New', displayLabelZh: '新建', columnKey: 'todo', isClosed: false, isOnHold: false },
+          { id: 2, name: 'In Progress', displayLabelZh: '进行中', columnKey: 'doing', isClosed: false, isOnHold: false },
+          { id: 5, name: 'Closed', displayLabelZh: '已关闭', columnKey: 'done', isClosed: true, isOnHold: false },
+        ],
+        activities: [],
+        containerIssues: [],
+        activeDaySummary: { spentOn: '2026-12-22', quotaHours: 8, loggedHours: 0, gapHours: 8, entries: [] },
+      }),
+      listIssues: async (opts) => {
+        listCalls.push(opts);
+        const items = [
+          {
+            id: 201,
+            tracker: { id: 1, name: 'Bug' },
+            subject: 'Bug A',
+            status: { id: 1, name: 'New', displayLabelZh: '新建', columnKey: 'todo', isClosed: false, isOnHold: false },
+            assignees: [{ id: 7, name: '张工' }],
+            customFields: { cf_56: '' },
+            mySprintSpentHours: 0,
+            issueTotalSpentHours: 0,
+          },
+          {
+            id: 202,
+            tracker: { id: 6, name: 'Task' },
+            subject: 'Task B',
+            status: { id: 5, name: 'Closed', displayLabelZh: '已关闭', columnKey: 'done', isClosed: true, isOnHold: false },
+            assignees: [{ id: 7, name: '张工' }],
+            customFields: { cf_56: '' },
+            mySprintSpentHours: 0,
+            issueTotalSpentHours: 0,
+          },
+        ].filter((x) => (opts.includeClosed ? true : !x.status.isClosed));
+        return {
+          issues: items,
+          trackerCounts: { 0: items.length, 1: 1, 6: opts.includeClosed ? 1 : 0 },
+          sprintProgress: { doneCount: opts.includeClosed ? 1 : 0, totalCount: items.length },
+          hierarchyRoots: [],
+        };
+      },
+      getIssueDetail: async () => ({
+        issue: {
+          id: 201,
+          tracker: { id: 1, name: 'Bug' },
+          subject: 'Bug A',
+          status: { id: 1, name: 'New', displayLabelZh: '新建', columnKey: 'todo', isClosed: false, isOnHold: false },
+          assignees: [{ id: 7, name: '张工' }],
+          customFields: { cf_56: '' },
+          mySprintSpentHours: 0,
+          issueTotalSpentHours: 0,
+          allowedStatuses: [
+            { id: 1, name: 'New', displayLabelZh: '新建', columnKey: 'todo', isClosed: false, isOnHold: false },
+            { id: 2, name: 'In Progress', displayLabelZh: '进行中', columnKey: 'doing', isClosed: false, isOnHold: false },
+          ],
+          attachments: [],
+          relations: [],
+          journals: [],
+          triageNote: { storageMode: 'memory_fallback', contentMd: '' },
+        },
+      }),
+    };
+
+    const mountListeners = new Map();
+    const fakeMount = {
+      ownerDocument: {
+        activeElement: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      },
+      innerHTML: '',
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: (tName, fn) => {
+        if (!mountListeners.has(tName)) mountListeners.set(tName, new Set());
+        mountListeners.get(tName).add(fn);
+      },
+      removeEventListener: (tName, fn) => mountListeners.get(tName)?.delete(fn),
+    };
+
+    const wb = new RedmineWorkbenchView({ mountEl: fakeMount, apiClient: mockApi });
+    await wb.init();
+    assert.equal(wb.state.theme, 'light', 'Standalone workbench applies bootstrap.theme automatically');
+    assert.equal(wb.state.themeOverride, true);
+    assert.equal(fakeMount.innerHTML.includes('data-action="toggle-theme"'), false, 'Toolbar must not render toggle-theme');
+
+    // Lightbox rejects external/non-attachment src and accepts strict /api/redmine/attachments/:id
+    wb.openImagePreviewModal({ src: 'https://evil.example/a.png', filename: 'a.png' });
+    assert.equal(wb.state.activeModal, null, 'Lightbox must reject non-attachment src');
+    wb.openImagePreviewModal({ src: '/api/redmine/attachments/444098', filename: 'shot.png' });
+    assert.equal(wb.state.activeModal?.type, 'image_preview');
+    const lbMarkup = wb._renderActiveModal();
+    assert.ok(lbMarkup.includes('role="dialog"') && lbMarkup.includes('aria-modal="true"') && lbMarkup.includes('data-role="active-modal"'));
+    wb.overlayStack.popTop();
+    assert.equal(wb.state.activeModal, null);
+
+    // Detail drawer transition dropdown + expand + width clamp
+    await wb.openIssueDetail(201);
+    const detailHtml = wb._renderDetailPanel();
+    assert.ok(detailHtml.includes('data-dropdown="transition"'));
+    assert.ok(detailHtml.includes('data-action="toggle-detail-expand"'));
+    assert.ok(detailHtml.includes('data-role="detail-resizer"'));
+    assert.equal(detailHtml.includes('流转至 '), false, 'Legacy multi-button transition bar must be removed');
+    wb.state.openMenuId = 'transition';
+    const transHtml = wb._renderTransitionListboxMarkup();
+    assert.ok(transHtml.includes('data-tone="doing"'), 'Transition listbox must colorize target status badge');
+    assert.equal(wb._clampedDetailWidth(100), 360, 'Min detail width clamps to 360px');
+    assert.equal(wb._clampedDetailWidth(9999), 1400, 'Fallback max width clamps to 1400px when workspace width is 0');
+
+    // Code Review R1 regressions:
+    // (a) toggle-detail-expand mutates live detail panel in place without calling _renderDetailRegion (preserving unsaved triage note & scroll)
+    let expandBtnText = '展开';
+    let expandBtnPressed = 'false';
+    let panelExpandedAttr = 'false';
+    let resizerRemoved = false;
+    let resizerInserted = false;
+    let renderDetailCallsDuringExpand = 0;
+    const origRenderDetailRegion = wb._renderDetailRegion.bind(wb);
+    wb._renderDetailRegion = () => {
+      renderDetailCallsDuringExpand += 1;
+      return origRenderDetailRegion();
+    };
+    const stubExpandBtn = {
+      setAttribute: (k, v) => {
+        if (k === 'aria-pressed') expandBtnPressed = v;
+      },
+      set textContent(v) {
+        expandBtnText = v;
+      },
+      focus: () => {},
+    };
+    const stubResizer = { remove: () => { resizerRemoved = true; } };
+    const stubPanel = {
+      firstChild: null,
+      setAttribute: (k, v) => {
+        if (k === 'data-expanded') panelExpandedAttr = v;
+      },
+      querySelector: (sel) => {
+        if (sel === '[data-action="toggle-detail-expand"]') return stubExpandBtn;
+        if (sel === '[data-role="detail-resizer"]') return resizerRemoved ? null : stubResizer;
+        return null;
+      },
+      insertBefore: () => {
+        resizerInserted = true;
+      },
+    };
+    const origQS = fakeMount.querySelector;
+    fakeMount.ownerDocument.createElement = () => ({ className: '', setAttribute: () => {} });
+    fakeMount.querySelector = (sel) => {
+      if (sel === '[data-role="detail-panel"]') return stubPanel;
+      return origQS(sel);
+    };
+    await wb._handleDelegatedClick({
+      target: { closest: () => ({ getAttribute: (k) => (k === 'data-action' ? 'toggle-detail-expand' : null) }) },
+    });
+    assert.equal(renderDetailCallsDuringExpand, 0, 'toggle-detail-expand must mutate panel in place without full detail re-render');
+    assert.equal(panelExpandedAttr, 'true');
+    assert.equal(expandBtnPressed, 'true');
+    assert.equal(expandBtnText, '还原');
+    assert.equal(resizerRemoved, true);
+    await wb._handleDelegatedClick({
+      target: { closest: () => ({ getAttribute: (k) => (k === 'data-action' ? 'toggle-detail-expand' : null) }) },
+    });
+    assert.equal(renderDetailCallsDuringExpand, 0, 'Restoring expanded detail must also mutate panel in place');
+    assert.equal(panelExpandedAttr, 'false');
+    assert.equal(expandBtnText, '展开');
+    assert.equal(resizerInserted, true);
+
+    // (b) transition-status passes stable [data-region="transition-trigger"] (not detached option) as triggerEl to submitIssueUpdate
+    let capturedTriggerEl = null;
+    const origSubmitUpdate = wb.submitIssueUpdate.bind(wb);
+    wb.submitIssueUpdate = async (_id, _patch, trig) => {
+      capturedTriggerEl = trig;
+    };
+    const stableTransTrigger = { id: 'stable-transition-trigger', setAttribute: () => {} };
+    fakeMount.querySelector = (sel) => {
+      if (sel === '[data-region="transition-trigger"]') return stableTransTrigger;
+      return origQS(sel);
+    };
+    wb.state.openMenuId = 'transition';
+    const detachedOption = {
+      getAttribute: (k) =>
+        k === 'data-action' ? 'transition-status' : k === 'data-issue-id' ? '201' : k === 'data-status-id' ? '2' : null,
+    };
+    await wb._handleDelegatedClick({ target: { closest: () => detachedOption } });
+    assert.equal(capturedTriggerEl, stableTransTrigger, 'transition-status must pass stable transition-trigger to submitIssueUpdate');
+    assert.equal(wb.state.openMenuId, null, 'transition-status must close menu-transition before update');
+    wb.submitIssueUpdate = origSubmitUpdate;
+    wb._renderDetailRegion = origRenderDetailRegion;
+
+    // (c) keyboard ArrowRight steps from clamped width and closes open menu-transition
+    wb.state.openMenuId = 'transition';
+    wb.state.detailWidthPx = 2000; // larger than fallback max 1400
+    wb._handleDelegatedKeyDown({
+      key: 'ArrowRight',
+      preventDefault: () => {},
+      target: { getAttribute: (k) => (k === 'data-role' ? 'detail-resizer' : null) },
+    });
+    assert.equal(wb.state.detailWidthPx, 1360, 'ArrowRight must step down from clamped width (1400 -> 1360)');
+    assert.equal(wb.state.openMenuId, null, 'Keyboard resize must close open menu-transition');
+    fakeMount.querySelector = origQS;
+
+    // reset-filters: 0 network on kanban local filter, 1 network in hierarchy when loadedIncludeClosed=true
+    wb.state.trackerFilter = 1;
+    wb.state.searchQuery = 'Bug';
+    assert.equal(wb._hasActiveFilters(), true);
+    const callsBeforeKanbanReset = listCalls.length;
+    await wb._handleDelegatedClick({
+      target: {
+        closest: () => ({ getAttribute: (k) => (k === 'data-action' ? 'reset-filters' : null) }),
+      },
+    });
+    assert.equal(listCalls.length, callsBeforeKanbanReset, 'Resetting local kanban filters must make 0 network calls');
+    assert.equal(wb._hasActiveFilters(), false);
+
+    // Hierarchy mode with statusFilterMode='all' (loadedIncludeClosed=true) -> reset-filters MUST reload with includeClosed=false!
+    wb.state.viewMode = 'hierarchy';
+    wb.state.statusFilterMode = 'all';
+    await wb.reloadIssues();
+    assert.equal(wb.state.loadedIncludeClosed, true);
+    const callsBeforeHierReset = listCalls.length;
+    await wb._handleDelegatedClick({
+      target: {
+        closest: () => ({ getAttribute: (k) => (k === 'data-action' ? 'reset-filters' : null) }),
+      },
+    });
+    assert.equal(listCalls.length, callsBeforeHierReset + 1, 'Resetting hierarchy loaded with closed issues must trigger reload');
+    assert.equal(listCalls[listCalls.length - 1].includeClosed, false);
+
+    wb.dispose();
+    assert.equal(mountListeners.get('pointerdown')?.size, 0, 'dispose() must remove pointerdown listener');
+  });
 });

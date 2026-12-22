@@ -63,6 +63,7 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
     timesheetLedger,
     triageNoteStore,
     nowFn,
+    getTheme: options.getTheme,
   });
 
   const projections =
@@ -127,6 +128,7 @@ function buildUnconfiguredBootstrap(config, errorMsg, nowMs) {
       errorMsg ||
       '尚未配置 Redmine API 密钥，请在 DSH「设置 → Redmine 工作台」中填写 apiKey（或配置 REDMINE_API_KEY 环境变量）。',
     baseUrl: config?.baseUrl || '',
+    theme: config?.theme || 'auto',
     defaultProjectId: config?.defaultProjectId || 13,
     defaultProjectKey: config?.defaultProjectKey || 'dbackup2',
     currentUser: null,
@@ -284,9 +286,13 @@ export async function apply(ctx, rawConfig = {}) {
 
   let activeRuntime = null;
   let activeFingerprint = null;
+  let liveTheme = 'auto';
 
   const ensureLiveRuntime = () => {
     const live = tryReadLiveConfig(rawConfig);
+    if (live.ok && live.config) {
+      liveTheme = live.config.theme || 'auto';
+    }
     if (!live.ok || !live.configured) {
       if (activeRuntime) {
         activeRuntime.dispose();
@@ -302,6 +308,7 @@ export async function apply(ctx, rawConfig = {}) {
         resolveWorkspaceRoot: resolveWorkspaceForAgent,
         sharedProjections,
         securityGuard,
+        getTheme: () => liveTheme,
       });
       activeFingerprint = live.fingerprint;
       // Prime currentUser cache asynchronously (non-blocking if intranet VPN is temporarily offline)

@@ -48,6 +48,7 @@ function collectDeclaredDataActions() {
   const files = [
     path.join(ROOT, 'web/views/workbench.js'),
     path.join(ROOT, 'web/views/companion-bar.js'),
+    path.join(ROOT, 'src/adapters/textile-macro-codec.js'),
   ];
   const actions = new Set();
   const re = /data-action="([^"]+)"/g;
@@ -720,10 +721,16 @@ async function main() {
     await runAgentBrowser(['click', '[data-action="pick-version"][data-version-id="all"]']);
     await runAgentBrowser(['wait', '250']);
 
-    // 1.2 Scope group: set-scope (collab -> all -> sole)
+    // 1.2 Scope dropdown: toggle-menu (scope) -> set-scope (collab -> sole)
+    await runAgentBrowser(['click', '[data-region="scope-trigger"]']);
+    await runAgentBrowser(['wait', '[data-menu-box="scope"]']);
     await runAgentBrowser(['click', '[data-action="set-scope"][data-scope="collab"]']);
     markAction('set-scope');
     await runAgentBrowser(['wait', '200']);
+    const scopeClosedAfterPick = await evalJson(`!document.querySelector('[data-menu-box="scope"]')`);
+    assert.equal(scopeClosedAfterPick, true, 'Scope dropdown must close after picking scope');
+    await runAgentBrowser(['click', '[data-region="scope-trigger"]']);
+    await runAgentBrowser(['wait', '[data-menu-box="scope"]']);
     await runAgentBrowser(['click', '[data-action="set-scope"][data-scope="sole"]']);
     await runAgentBrowser(['wait', '200']);
 
@@ -778,18 +785,22 @@ async function main() {
     await runAgentBrowser(['set', 'viewport', '1280', '760']);
     await runAgentBrowser(['wait', '150']);
 
-    // 1.4 Tracker filter & theme toggle & search Enter
+    // 1.4 Tracker dropdown & Reset Filters (verify toolbar no longer contains toggle-theme)
+    const hasToolbarThemeBtn = await evalJson(`Boolean(document.querySelector('[data-action="toggle-theme"]'))`);
+    assert.equal(hasToolbarThemeBtn, false, 'Workbench toolbar must NOT contain toggle-theme button (moved to Settings)');
+
+    await runAgentBrowser(['click', '[data-region="tracker-trigger"]']);
+    await runAgentBrowser(['wait', '[data-menu-box="tracker"]']);
     await runAgentBrowser(['click', '[data-action="set-tracker"][data-tracker="1"]']);
     markAction('set-tracker');
     await runAgentBrowser(['wait', '100']);
-    await runAgentBrowser(['click', '[data-action="set-tracker"][data-tracker="0"]']);
-    await runAgentBrowser(['wait', '100']);
-
-    await runAgentBrowser(['click', '[data-action="toggle-theme"]']);
-    markAction('toggle-theme');
-    await runAgentBrowser(['wait', '80']);
-    await runAgentBrowser(['click', '[data-action="toggle-theme"]']);
-    await runAgentBrowser(['wait', '80']);
+    // Reset filters button should now be visible -> click reset-filters to restore defaults!
+    await runAgentBrowser(['wait', '[data-action="reset-filters"]']);
+    await runAgentBrowser(['click', '[data-action="reset-filters"]']);
+    markAction('reset-filters');
+    await runAgentBrowser(['wait', '120']);
+    const resetBtnHidden = await evalJson(`!document.querySelector('[data-action="reset-filters"]')`);
+    assert.equal(resetBtnHidden, true, 'reset-filters button must disappear once filters return to defaults');
 
     // 1.5 Progressive load-more in Kanban (>50 New cards)
     await runAgentBrowser(['click', '[data-action="load-more-column"][data-column-key="todo"]']);
@@ -879,16 +890,87 @@ async function main() {
     assert.equal(proseCheck.hasCollapse, true, 'Collapse macro must render <details>');
     assert.equal(proseCheck.hasTable, true, 'Textile table must render <table>');
 
-    // Toggle theme while detail panel is open to verify Light/Dark prose rendering with zero horizontal overflow
-    await runAgentBrowser(['click', '[data-action="toggle-theme"]']);
+    // Verify inline image lightbox preview (preview-image -> click image doesn't close -> Esc closes)
+    await runAgentBrowser(['click', '[data-role="detail-panel"] [data-action="preview-image"]']);
+    markAction('preview-image');
+    await runAgentBrowser(['wait', '.rm-modal-lightbox .rm-lightbox-img']);
+    const lightboxCheck = await evalJson(`(() => {
+      const dialog = document.querySelector('.rm-modal-lightbox[role="dialog"][aria-modal="true"]');
+      const img = dialog?.querySelector('img.rm-lightbox-img');
+      const dl = dialog?.querySelector('a[download]');
+      return {
+        hasDialog: Boolean(dialog),
+        imgSrc: img?.getAttribute('src') || '',
+        hasDownload: Boolean(dl && dl.getAttribute('href') === '/api/redmine/attachments/7701'),
+      };
+    })()`);
+    assert.equal(lightboxCheck.hasDialog, true, 'Image lightbox must render accessible dialog');
+    assert.equal(lightboxCheck.imgSrc, '/api/redmine/attachments/7701');
+    assert.equal(lightboxCheck.hasDownload, true, 'Image lightbox must include original download link');
+    // Clicking the image itself must NOT dismiss the lightbox (backdrop target guard)
+    await runAgentBrowser(['click', '.rm-modal-lightbox .rm-lightbox-img']);
+    await runAgentBrowser(['wait', '60']);
+    const stillOpenAfterImgClick = await evalJson(`Boolean(document.querySelector('.rm-modal-lightbox'))`);
+    assert.equal(stillOpenAfterImgClick, true, 'Clicking lightbox image must not close modal');
+    await runAgentBrowser(['press', 'Escape']);
+    await runAgentBrowser(['wait', '100']);
+    const closedAfterEsc = await evalJson(`!document.querySelector('.rm-modal-lightbox')`);
+    assert.equal(closedAfterEsc, true, 'Esc must close image lightbox while keeping detail drawer open');
+
+    // Verify detail drawer keyboard resize & pointer drag resize + expand/restore toggle
+    const widthBeforeResize = await evalJson(`Math.round(document.querySelector('[data-role="detail-panel"]').getBoundingClientRect().width)`);
+    await evalJson(`(() => {
+      const r = document.querySelector('[data-role="detail-resizer"]');
+      r.focus();
+      r.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    await runAgentBrowser(['wait', '60']);
+    const widthAfterKeyResize = await evalJson(`Math.round(document.querySelector('[data-role="detail-panel"]').getBoundingClientRect().width)`);
+    assert.ok(widthAfterKeyResize >= widthBeforeResize + 30, `ArrowLeft on resizer must widen drawer (${widthBeforeResize} -> ${widthAfterKeyResize})`);
+
+    // Expand detail drawer to full workspace width -> verify -> restore
+    await runAgentBrowser(['click', '[data-action="toggle-detail-expand"]']);
+    markAction('toggle-detail-expand');
     await runAgentBrowser(['wait', '80']);
+    const expandedGeom = await evalJson(`(() => {
+      const ws = document.querySelector('.rm-workspace').getBoundingClientRect();
+      const panel = document.querySelector('[data-role="detail-panel"]');
+      const pr = panel.getBoundingClientRect();
+      return {
+        expandedAttr: panel.getAttribute('data-expanded'),
+        widthMatch: Math.abs(pr.width - ws.width) <= 4,
+        hasResizer: Boolean(panel.querySelector('[data-role="detail-resizer"]')),
+      };
+    })()`);
+    assert.equal(expandedGeom.expandedAttr, 'true');
+    assert.equal(expandedGeom.widthMatch, true, `Expanded detail drawer must span workspace width: ${JSON.stringify(expandedGeom)}`);
+    assert.equal(expandedGeom.hasResizer, false, 'Resizer must be hidden while expanded');
+    await runAgentBrowser(['click', '[data-action="toggle-detail-expand"]']);
+    await runAgentBrowser(['wait', '80']);
+    const restoredAttr = await evalJson(`document.querySelector('[data-role="detail-panel"]').getAttribute('data-expanded')`);
+    assert.equal(restoredAttr, 'false');
+
+    // Verify prose rendering in explicit light & dark override via setTheme (Settings-driven path)
+    await evalJson(`(() => {
+      const root = document.querySelector('.rm-root');
+      root.setAttribute('data-theme', 'light');
+      root.setAttribute('data-theme-override', 'true');
+      return true;
+    })()`);
+    await runAgentBrowser(['wait', '60']);
     const otherThemeOverflow = await evalJson(`(() => {
       const prose = document.querySelector('[data-role="detail-panel"] .rm-prose');
       return prose ? prose.scrollWidth > prose.clientWidth + 2 : true;
     })()`);
-    assert.equal(otherThemeOverflow, false, 'Detail prose must not overflow after theme switch');
-    await runAgentBrowser(['click', '[data-action="toggle-theme"]']);
-    await runAgentBrowser(['wait', '80']);
+    assert.equal(otherThemeOverflow, false, 'Detail prose must not overflow under explicit light theme override');
+    await evalJson(`(() => {
+      const root = document.querySelector('.rm-root');
+      root.setAttribute('data-theme', 'dark');
+      root.removeAttribute('data-theme-override');
+      return true;
+    })()`);
+    await runAgentBrowser(['wait', '60']);
 
     // Switch tabs: comments -> preview-comment -> submit-comment
     await runAgentBrowser(['click', '[data-action="switch-detail-tab"][data-tab="comments"]']);
@@ -919,7 +1001,25 @@ async function main() {
     markAction('close-modal');
     await runAgentBrowser(['wait', '120']);
 
-    // Transition status to Resolved (#3) -> triggers 422 missing fields modal -> apply-field-suggestion -> confirm-missing-fields
+    // Transition status to Resolved (#3) via compact `状态流转` dropdown -> verify non-clipped geometry -> triggers 422 missing fields modal
+    await runAgentBrowser(['click', '[data-region="transition-trigger"]']);
+    await runAgentBrowser(['wait', '[data-menu-box="transition"]']);
+    const transBoxGeom = await evalJson(`(() => {
+      const panel = document.querySelector('[data-role="detail-panel"]').getBoundingClientRect();
+      const menu = document.querySelector('[data-menu-box="transition"]').getBoundingClientRect();
+      return {
+        panelLeft: Math.round(panel.left),
+        panelRight: Math.round(panel.right),
+        menuLeft: Math.round(menu.left),
+        menuRight: Math.round(menu.right),
+        menuWidth: Math.round(menu.width),
+        menuHeight: Math.round(menu.height),
+      };
+    })()`);
+    assert.ok(
+      transBoxGeom.menuLeft >= transBoxGeom.panelLeft - 2 && transBoxGeom.menuRight <= transBoxGeom.panelRight + 2,
+      `Transition dropdown must not clip outside detail panel: ${JSON.stringify(transBoxGeom)}`
+    );
     await runAgentBrowser(['click', '[data-action="transition-status"][data-status-id="3"]']);
     markAction('transition-status');
     await runAgentBrowser(['wait', '[data-action="apply-field-suggestion"]']);

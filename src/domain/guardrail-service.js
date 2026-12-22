@@ -35,6 +35,7 @@ export class DomainGuardrailService {
     this.client = deps.client;
     this.codec = deps.codec;
     this.nowFn = deps.nowFn || (() => Date.now());
+    this.getTheme = typeof deps.getTheme === 'function' ? deps.getTheme : () => this.client.config.theme || 'auto';
     this.hierarchy = deps.hierarchyAggregator || new HierarchyAggregator(this.client);
     this.transitions = deps.transitionValidator || new TransitionValidator(this.client, this.codec);
     this.timesheet = deps.timesheetLedger || new TimesheetLedger(this.client, { nowFn: this.nowFn });
@@ -117,6 +118,7 @@ export class DomainGuardrailService {
       configured: true,
       configSource: this.client.config.configSource || 'settings',
       baseUrl: this.client.config.baseUrl,
+      theme: this.getTheme(),
       currentUser,
       openVersions: versionInfo.openVersions,
       archivedVersionsCount: versionInfo.archivedVersionsCount,
