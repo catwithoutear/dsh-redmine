@@ -37,7 +37,7 @@ Strict 4-layer unidirectional dependency flow (`web/` -> `src/{routes,tools,proj
 | `src/index.js` | Cordis plugin entry (`name: 'dsh-redmine'`, `inject`) | Registers session projection (`await ctx.sessionProjections.register(...)`), HTTP routes, static assets, and 5 agent tools |
 | `src/config.js` | Runtime config & credential loader | Priority: `ctx.config` -> `process.env`; enforces `/redmine/` trailing-slash URL normalization; never serializes `apiKey` |
 | `src/constants.js` | Calibrated `dbackup2` (`id=13`) schema constants | 6 live statuses (`1,2,3,4,5,17`), `cf_106` multi-assignee, `cf_146` `"Reopened 原因 "` (with trailing space!), 15 activities, 8 container issues |
-| `src/security.js` | Inbound & outbound security perimeter | `Origin` + `X-Dsh-Redmine-Client: 1` fail-closed CSRF gate, rate limiter, attachment `CSP: sandbox` + `nosniff`, Kroki Base64 SVG sanitizer |
+| `src/security.js` | Inbound & outbound security perimeter | `Host` fence + `Origin` / `Sec-Fetch-Site` or `X-DSH-Redmine-Client: 1` fail-closed CSRF gate, rate limiter, attachment `CSP: sandbox` + `nosniff`, Kroki Base64 SVG sanitizer |
 | `src/projections.js` | DSH `0.3.x` SessionProjection manager | Binds active Redmine issue card per `sessionId` (`dsh-redmine:active-issue`) without leaking credentials |
 | `src/routes.js` | 13 `/plugins/dsh-redmine/api/*` endpoints | Structured `{ ok, data/error, requestId }` JSON envelopes; server-side active-version filter (`status === 'open'`) |
 | `src/tools.js` | 5 DSH conversational agent tools | `redmine_apply_transition` requires `confirmed === true` + fresh `expectedUpdatedOn` + `expectedFingerprint` |
@@ -49,7 +49,7 @@ Strict 4-layer unidirectional dependency flow (`web/` -> `src/{routes,tools,proj
 | `src/adapters/scutech-redmine-client.js` | Scutech Redmine REST adapter | Relative path resolution preserving `/redmine/`; manual redirect handling that strips `X-Redmine-API-Key` on cross-origin hops |
 | `src/adapters/textile-macro-codec.js` | Textile / Markdown / PlantUML codec | Safe HTML escaping + fenced/macro diagram extraction -> optional self-hosted Kroki -> `data:image/svg+xml;base64,...` `<img>` |
 | `web/styles/tokens.css` | Light/Dark semantic design tokens | Single source of truth for all colors; WCAG 2.1 AA contrast (`>= 4.5:1` text, `>= 3.0:1` borders) |
-| `web/core/{api-client,overlay-stack}.js` | Browser API wrapper & modal stack | Injects `X-Dsh-Redmine-Client: 1`; unified `Escape` top-layer-only modal/popover dismissal |
+| `web/core/{api-client,overlay-stack}.js` | Browser API wrapper & modal stack | Injects `X-DSH-Redmine-Client: 1` on writes; unified `Escape` top-layer-only modal/popover dismissal |
 | `web/views/{workbench,companion-bar}.js` | Dual-mode UI views | Zero hardcoded `#hex`/`rgb()`, custom WAI-ARIA listbox (zero native `<select>`), natural plain Chinese copy |
 | `scripts/probe-scutech-instance.mjs` | Auto-redacting read-only live probe | `GET`-only live Scutech Redmine schema/capability verifier (`--self-test` offline mode) |
 | `scripts/sync-dsh-version.mjs` | Static gate & upstream DSH range tool | Verifies package invariants, UI token hygiene, and `@deepseek-ai/dsh` `0.3.x` semver coverage |

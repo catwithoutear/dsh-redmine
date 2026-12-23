@@ -684,7 +684,7 @@ test('dsh-redmine full verification matrix (T-01 through T-16 + Cordis host & Ag
         ...(method !== 'GET' && method !== 'HEAD'
           ? {
               Origin: pluginOrigin,
-              'X-Dsh-Redmine-Client': '1',
+              'X-DSH-Redmine-Client': '1',
               'Content-Type': 'application/json',
             }
           : {}),
@@ -721,28 +721,44 @@ test('dsh-redmine full verification matrix (T-01 through T-16 + Cordis host & Ag
     }
   });
 
-  await t.test('T-02: blocks CSRF (missing custom header, Origin: null, cross-origin) and DNS Rebinding Host spoofing', async () => {
+  await t.test('T-02: blocks CSRF (missing all proofs, Origin: null, cross-origin) and DNS Rebinding Host spoofing', async () => {
     const beforeCalls = upstream.getPostTimeEntryCalls();
     const validPayload = {
       batchIdempotencyKey: 'csrf-check',
       entries: [{ clientEntryId: 'c1', spentOn: '2026-12-21', issueId: 159724, hours: 1, activityId: 27 }],
     };
 
-    // (a) Missing X-Dsh-Redmine-Client header
+    // (a) Missing Origin, missing Sec-Fetch-Site, AND missing X-DSH-Redmine-Client header
     const resNoHeader = await fetch(`${pluginOrigin}/api/redmine/timesheet/commit`, {
       method: 'POST',
-      headers: { Origin: pluginOrigin, 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(validPayload),
     });
     assert.equal(resNoHeader.status, 403);
-    assert.equal((await resNoHeader.json()).code, 'CSRF_REJECTED');
+    const noHeaderBody = await resNoHeader.json();
+    assert.equal(noHeaderBody.code, 'CSRF_REJECTED');
+    assert.ok(noHeaderBody.message.includes('Origin') && noHeaderBody.message.includes('Sec-Fetch-Site'));
+    assert.ok(noHeaderBody.message.includes('X-DSH-Redmine-Client'));
+
+    // (a2) Mismatched Origin even WITH client header must be rejected
+    const resBadOrigin = await fetch(`${pluginOrigin}/api/redmine/timesheet/commit`, {
+      method: 'POST',
+      headers: {
+        Origin: 'http://evil.example',
+        'X-DSH-Redmine-Client': '1',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(validPayload),
+    });
+    assert.equal(resBadOrigin.status, 403);
+    assert.equal((await resBadOrigin.json()).code, 'CSRF_REJECTED');
 
     // (b) Origin: null
     const resNullOrigin = await fetch(`${pluginOrigin}/api/redmine/timesheet/commit`, {
       method: 'POST',
       headers: {
         Origin: 'null',
-        'X-Dsh-Redmine-Client': '1',
+        'X-DSH-Redmine-Client': '1',
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(validPayload),
@@ -1171,6 +1187,63 @@ test('dsh-redmine full verification matrix (T-01 through T-16 + Cordis host & Ag
       body: { expectedRev: 5, stagedIssueId: 159762, timerAction: 'reset' },
     });
     assert.equal(resetWhileRunning.status, 409);
+  });
+
+  await t.test('T-36: end-to-end binding write succeeds without Origin/Sec-Fetch-Site when X-DSH-Redmine-Client: 1 is present', async () => {
+    const sessionId = 'sess-lan-no-origin';
+    runtime.projections.ensureSession(sessionId);
+
+    // Node fetch does not send browser-only Origin / Sec-Fetch-Site headers, simulating LAN HTTP /
+    // TLS-terminating reverse proxy / app://dsh carrier. Without any proof the write must fail closed.
+    const missingProof = await fetch(`${pluginOrigin}/api/redmine/sessions/${sessionId}/binding`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedRev: 1, boundIssueId: 159724 }),
+    });
+    assert.equal(missingProof.status, 403);
+    assert.equal((await missingProof.json()).code, 'CSRF_REJECTED');
+
+    // Adding only the plugin's non-simple client header proves same-origin intent and binds the issue.
+    const bound = await fetch(`${pluginOrigin}/api/redmine/sessions/${sessionId}/binding`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-DSH-Redmine-Client': '1' },
+      body: JSON.stringify({ expectedRev: 1, boundIssueId: 159724 }),
+    });
+    assert.equal(bound.status, 200);
+    const body = await bound.json();
+    assert.equal(body.projection.rev, 2);
+    assert.equal(body.projection.boundIssue.id, 159724);
+
+    // Real raw HTTP requests keep duplicate headers only in req.rawHeaders (Node discards/joins req.headers).
+    const net = await import('node:net');
+    const rawStatus = (rawRequest) =>
+      new Promise((resolve, reject) => {
+        const socket = net.connect(pluginPort, '127.0.0.1', () => socket.write(rawRequest));
+        socket.setEncoding('utf8');
+        let text = '';
+        socket.on('data', (chunk) => {
+          text += chunk;
+        });
+        socket.on('end', () => resolve(Number((text.match(/^HTTP\/1\.1 (\d+)/) || [])[1])));
+        socket.on('error', reject);
+      });
+    const duplicateHostStatus = await rawStatus(
+      `PUT /api/redmine/sessions/${sessionId}/binding HTTP/1.1\r\n` +
+        `Host: 127.0.0.1:${pluginPort}\r\nHost: evil.example\r\n` +
+        'X-DSH-Redmine-Client: 1\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+    );
+    assert.equal(duplicateHostStatus, 400, 'Duplicate Host must be rejected with INVALID_HOST');
+    const duplicateClientMarkerStatus = await rawStatus(
+      `PUT /api/redmine/sessions/${sessionId}/binding HTTP/1.1\r\n` +
+        `Host: 127.0.0.1:${pluginPort}\r\nOrigin: ${pluginOrigin}\r\n` +
+        'X-DSH-Redmine-Client: 1\r\nX-DSH-Redmine-Client: 1\r\n' +
+        'Content-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+    );
+    assert.equal(
+      duplicateClientMarkerStatus,
+      403,
+      'Duplicate X-DSH-Redmine-Client must be rejected even with a valid Origin'
+    );
   });
 
   await t.test('T-12: OpaqueRegions preserves $$/$&/$ in code, tolerates unclosed macros, and isolates Kroki SVG in <img> data URI', async () => {

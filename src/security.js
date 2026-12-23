@@ -45,12 +45,14 @@ export function parseAndValidateHostHeader(rawHostHeader) {
     if (rest !== '') {
       if (!rest.startsWith(':')) return { valid: false, hostname: '', port: '' };
       portPart = rest.slice(1);
+      if (portPart === '') return { valid: false, hostname: '', port: '' };
     }
   } else {
     const parts = raw.split(':');
     if (parts.length > 2) return { valid: false, hostname: '', port: '' };
     hostname = parts[0];
     portPart = parts.length === 2 ? parts[1] : '';
+    if (parts.length === 2 && portPart === '') return { valid: false, hostname: '', port: '' };
   }
 
   if (!hostname) return { valid: false, hostname: '', port: '' };
@@ -70,6 +72,48 @@ export function parseHostHeaderHostname(rawHostHeader) {
   return parsed.valid ? parsed.hostname : '';
 }
 
+/**
+ * Case-insensitive header accessor that also detects duplicate headers (array value or multiple
+ * differently-cased keys in mocked/plain request objects). Node's HTTP server already lowercases
+ * header names, but direct unit-test requests may use mixed-case keys.
+ */
+function readHeader(requestHeaders, lowerName) {
+  const headers = requestHeaders || {};
+  const values = [];
+  let arrayEncountered = false;
+  for (const [key, value] of Object.entries(headers)) {
+    if (String(key).toLowerCase() === lowerName) {
+      if (Array.isArray(value)) {
+        arrayEncountered = true;
+        for (const item of value) values.push(item);
+      } else {
+        values.push(value);
+      }
+    }
+  }
+  if (values.length === 0) {
+    return { present: false, value: undefined, duplicate: false };
+  }
+  return {
+    present: true,
+    value: values[0],
+    duplicate: arrayEncountered || values.length > 1,
+  };
+}
+
+/**
+ * Node's HTTP parser discards or comma-joins duplicate headers in `req.headers`, so duplicate
+ * detection for real requests must also inspect `req.rawHeaders` (alternating name/value pairs).
+ */
+function countRawHeaderOccurrences(rawHeaders, lowerName) {
+  if (!Array.isArray(rawHeaders)) return 0;
+  let count = 0;
+  for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+    if (String(rawHeaders[i]).toLowerCase() === lowerName) count += 1;
+  }
+  return count;
+}
+
 export class RouteSecurityGuard {
   /**
    * @param {{
@@ -82,7 +126,8 @@ export class RouteSecurityGuard {
   constructor(options = {}) {
     this.verifyHostSession = options.verifyHostSession || null;
     this.allowLoopbackPasswordlessDev = options.allowLoopbackPasswordlessDev ?? true;
-    this.trustForwardedProto = Boolean(options.trustForwardedProto ?? false);
+    // Support HTTPS reverse proxies that terminate TLS and forward plain HTTP to loopback.
+    this.trustForwardedProto = Boolean(options.trustForwardedProto ?? true);
     this.allowedHostnames = new Set([
       ...LOOPBACK_HOSTNAMES,
       ...(options.allowedHostnames || []).map((h) => h.toLowerCase()),
@@ -90,8 +135,9 @@ export class RouteSecurityGuard {
   }
 
   _resolveExpectedProtocol(req) {
-    if (this.trustForwardedProto && typeof req.headers?.['x-forwarded-proto'] === 'string') {
-      const proto = req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase();
+    const forwardedProto = readHeader(req.headers, 'x-forwarded-proto');
+    if (this.trustForwardedProto && forwardedProto.present && typeof forwardedProto.value === 'string') {
+      const proto = forwardedProto.value.split(',')[0].trim().toLowerCase();
       if (proto === 'https' || proto === 'http') return `${proto}:`;
     }
     if (req.socket?.encrypted || req.protocol === 'https') {
@@ -109,13 +155,14 @@ export class RouteSecurityGuard {
   async assertAuthorized(req) {
     const method = String(req.method || 'GET').toUpperCase();
     const headers = req.headers || {};
-    if (Array.isArray(headers.host)) {
+    const hostHeader = readHeader(headers, 'host');
+    if (hostHeader.duplicate || countRawHeaderOccurrences(req.rawHeaders, 'host') > 1) {
       throw new SecurityRejectionError('拒绝重复 Host 请求头', {
         statusCode: 400,
         code: 'INVALID_HOST',
       });
     }
-    const rawHost = String(headers.host || '').trim().toLowerCase();
+    const rawHost = String(hostHeader.value || '').trim().toLowerCase();
     const hostInfo = parseAndValidateHostHeader(rawHost);
 
     let hostAuthenticated = Boolean(req.dshAuthenticated || req.user || req.authSession);
@@ -151,24 +198,51 @@ export class RouteSecurityGuard {
     }
 
     if (STATE_MUTATING_METHODS.has(method)) {
-      if (Array.isArray(headers['x-dsh-redmine-client']) || Array.isArray(headers.origin)) {
+      const originHeader = readHeader(headers, 'origin');
+      const secFetchSiteHeader = readHeader(headers, 'sec-fetch-site');
+      const clientMarkerHeader = readHeader(headers, 'x-dsh-redmine-client');
+      const hasDuplicateSecurityHeader =
+        originHeader.duplicate ||
+        secFetchSiteHeader.duplicate ||
+        clientMarkerHeader.duplicate ||
+        countRawHeaderOccurrences(req.rawHeaders, 'origin') > 1 ||
+        countRawHeaderOccurrences(req.rawHeaders, 'sec-fetch-site') > 1 ||
+        countRawHeaderOccurrences(req.rawHeaders, 'x-dsh-redmine-client') > 1;
+      if (hasDuplicateSecurityHeader) {
         throw new SecurityRejectionError('拒绝重复安全校验请求头', {
           statusCode: 403,
           code: 'CSRF_REJECTED',
         });
       }
-      const clientMarker = String(headers['x-dsh-redmine-client'] || '').trim();
-      if (clientMarker !== '1') {
-        throw new SecurityRejectionError('写请求缺少受信任的 X-Dsh-Redmine-Client 请求头', {
+
+      const hasSecFetchSite = secFetchSiteHeader.present;
+      const secFetchSite = hasSecFetchSite
+        ? String(secFetchSiteHeader.value ?? '').trim().toLowerCase()
+        : '';
+      if (hasSecFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+        throw new SecurityRejectionError('拒绝 Sec-Fetch-Site 非 same-origin/none 的写请求', {
           statusCode: 403,
           code: 'CSRF_REJECTED',
         });
       }
 
-      const rawOrigin = headers.origin !== undefined ? String(headers.origin).trim() : undefined;
-      if (rawOrigin !== undefined && rawOrigin !== '') {
+      let sameOriginProof = secFetchSite === 'same-origin';
+      if (originHeader.present) {
+        const rawOrigin = String(originHeader.value ?? '').trim();
+        if (rawOrigin === '') {
+          throw new SecurityRejectionError('非法的 Origin 请求头格式', {
+            statusCode: 403,
+            code: 'CSRF_REJECTED',
+          });
+        }
         if (rawOrigin.toLowerCase() === 'null') {
           throw new SecurityRejectionError('拒绝 Origin: null 的跨源写请求', {
+            statusCode: 403,
+            code: 'CSRF_REJECTED',
+          });
+        }
+        if (!/^https?:\/\/[^/?#\s]+$/i.test(rawOrigin)) {
+          throw new SecurityRejectionError('非法的 Origin 请求头格式', {
             statusCode: 403,
             code: 'CSRF_REJECTED',
           });
@@ -182,8 +256,20 @@ export class RouteSecurityGuard {
             code: 'CSRF_REJECTED',
           });
         }
+        if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+          throw new SecurityRejectionError('拒绝非 HTTP(S) 协议的 Origin 写请求', {
+            statusCode: 403,
+            code: 'CSRF_REJECTED',
+          });
+        }
         if (parsedOrigin.username || parsedOrigin.password) {
           throw new SecurityRejectionError('拒绝携带内嵌凭据的 Origin 请求头', {
+            statusCode: 403,
+            code: 'CSRF_REJECTED',
+          });
+        }
+        if (parsedOrigin.pathname !== '/' || parsedOrigin.search || parsedOrigin.hash) {
+          throw new SecurityRejectionError('非法的 Origin 请求头格式', {
             statusCode: 403,
             code: 'CSRF_REJECTED',
           });
@@ -205,14 +291,18 @@ export class RouteSecurityGuard {
             code: 'CSRF_REJECTED',
           });
         }
-      } else {
-        const secFetchSite = String(headers['sec-fetch-site'] || '').trim().toLowerCase();
-        if (secFetchSite !== 'same-origin') {
-          throw new SecurityRejectionError('写请求缺失同源 Origin / Sec-Fetch-Site 证明', {
+        sameOriginProof = true;
+      }
+
+      const clientMarker = String(clientMarkerHeader.value || '').trim();
+      if (!sameOriginProof && clientMarker !== '1') {
+        throw new SecurityRejectionError(
+          '写请求缺少同源证明（Origin / Sec-Fetch-Site）或客户端头（X-DSH-Redmine-Client: 1）证明',
+          {
             statusCode: 403,
             code: 'CSRF_REJECTED',
-          });
-        }
+          }
+        );
       }
     }
   }

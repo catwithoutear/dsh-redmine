@@ -1,6 +1,8 @@
 /**
  * Same-origin HTTP RPC client for `/api/redmine/*`.
- * Automatically injects `X-Dsh-Redmine-Client: 1` on all mutating calls (`INV-1`).
+ * Automatically injects `X-DSH-Redmine-Client: 1` on all mutating calls (`INV-1`),
+ * which also serves as the CSRF proof when a LAN HTTP / reverse-proxy / `app://dsh`
+ * carrier omits both `Origin` and `Sec-Fetch-Site`.
  */
 export class RedmineWorkbenchApiClient {
   constructor({ basePrefix = '/api/redmine', fetchImpl = null } = {}) {
@@ -15,11 +17,19 @@ export class RedmineWorkbenchApiClient {
     pathAndQuery,
     { method = 'GET', jsonBody = undefined, binaryBody = undefined, headers = {}, signal = undefined } = {}
   ) {
-    const isWrite = method !== 'GET' && method !== 'HEAD';
+    const normalizedMethod = String(method || 'GET').toUpperCase();
+    const isWrite = normalizedMethod !== 'GET' && normalizedMethod !== 'HEAD';
+    const sanitizedHeaders = {};
+    for (const [key, value] of Object.entries(headers || {})) {
+      const lowerKey = String(key).toLowerCase();
+      // Caller-provided copies must never shadow or duplicate the mandatory write marker / body type.
+      if (lowerKey === 'x-dsh-redmine-client' || lowerKey === 'content-type') continue;
+      sanitizedHeaders[key] = value;
+    }
     const reqHeaders = {
       Accept: 'application/json',
-      ...(isWrite ? { 'X-Dsh-Redmine-Client': '1' } : {}),
-      ...headers,
+      ...sanitizedHeaders,
+      ...(isWrite ? { 'X-DSH-Redmine-Client': '1' } : {}),
     };
 
     let body;
@@ -33,7 +43,7 @@ export class RedmineWorkbenchApiClient {
 
     const fetchFn = this.fetchImpl;
     const res = await fetchFn(`${this.basePrefix}${pathAndQuery}`, {
-      method,
+      method: normalizedMethod,
       headers: reqHeaders,
       body,
       credentials: 'same-origin',
