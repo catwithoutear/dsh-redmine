@@ -11,7 +11,7 @@ import { RedmineProjectionService } from '../src/projections.js';
 import { RouteSecurityGuard } from '../src/security.js';
 import { OverlayStackController } from '../web/core/overlay-stack.js';
 
-test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t) => {
+test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t) => {
   await t.test('T-17: freezes <pre><code> before Kroki scan, blocks prototype-chain diagram types, and avoids link double-encoding', async () => {
     const krokiCalls = [];
     const codec = new TextileMacroCodec({
@@ -473,8 +473,20 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
     // Authenticated DSH webServer peer from non-loopback address passes GET auth, still enforces CSRF on POST
     const peerGet = await invoke('GET', '/api/redmine/timesheet', {}, '10.20.30.40', { id: 'peer-1' });
     assert.equal(peerGet.statusCode, 200);
-    const peerPostNoCsrf = await invoke('POST', '/api/redmine/preview', { origin: 'http://127.0.0.1:3000' }, '10.20.30.40', { id: 'peer-1' });
-    assert.equal(peerPostNoCsrf.statusCode, 403);
+    const peerPostNoCsrf = await invoke('POST', '/api/redmine/preview', {}, '10.20.30.40', { id: 'peer-1' });
+    assert.equal(peerPostNoCsrf.statusCode, 403, 'POST without same-origin proof or client marker must stay rejected');
+    const peerPostWithClientMarker = await invoke(
+      'POST',
+      '/api/redmine/preview',
+      { 'x-dsh-redmine-client': '1' },
+      '10.20.30.40',
+      { id: 'peer-1' }
+    );
+    assert.equal(
+      peerPostWithClientMarker.statusCode,
+      200,
+      'Authenticated peer with explicit X-DSH-Redmine-Client: 1 must pass even without Origin/Sec-Fetch-Site'
+    );
 
     rt.dispose();
   });
@@ -2874,5 +2886,299 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-21)', async (t
     assert.equal(tracked.tracked, true);
     assert.equal(tracked.iid, 421);
     assert.deepEqual(trackedCalls, ['https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/421']);
+  });
+
+  await t.test('T-35: write CSRF matrix allows client-header proof for LAN/proxy/app carriers while keeping Host, Origin, Sec-Fetch-Site, and duplicate-header fences strict', async () => {
+    const guard = new RouteSecurityGuard();
+    const baseReq = (headers, method = 'POST', extra = {}) => ({
+      method,
+      socket: { remoteAddress: '127.0.0.1', encrypted: false },
+      headers: { host: 'localhost:3000', ...headers },
+      ...extra,
+    });
+
+    // 1. Loopback Host + missing Origin + missing Sec-Fetch-Site + X-DSH-Redmine-Client: 1 => allow
+    for (const writeMethod of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      await guard.assertAuthorized(baseReq({ 'x-dsh-redmine-client': '1' }, writeMethod));
+    }
+    await guard.assertAuthorized(baseReq({ 'X-DSH-Redmine-Client': '1' }));
+    // Sec-Fetch-Site: none with no Origin still requires the client header
+    await guard.assertAuthorized(baseReq({ 'sec-fetch-site': 'none', 'x-dsh-redmine-client': '1' }));
+    // Same-origin Origin or Sec-Fetch-Site alone is already a valid same-origin proof
+    await guard.assertAuthorized(baseReq({ origin: 'http://localhost:3000' }));
+    await guard.assertAuthorized(baseReq({ 'sec-fetch-site': 'same-origin' }));
+    await guard.assertAuthorized(baseReq({ host: '[::1]:3000', 'x-dsh-redmine-client': '1' }));
+    await guard.assertAuthorized(baseReq({ host: '[::1]:3000', origin: 'http://[::1]:3000' }));
+    await guard.assertAuthorized(baseReq({ host: 'localhost:80', origin: 'http://localhost' }));
+
+    // 2. Missing Origin + missing Sec-Fetch-Site + missing X-DSH-Redmine-Client => 403
+    await assert.rejects(
+      () => guard.assertAuthorized(baseReq({})),
+      (err) =>
+        err.statusCode === 403 &&
+        err.code === 'CSRF_REJECTED' &&
+        err.message.includes('Origin') &&
+        err.message.includes('Sec-Fetch-Site') &&
+        err.message.includes('X-DSH-Redmine-Client')
+    );
+    await assert.rejects(
+      () => guard.assertAuthorized(baseReq({ 'sec-fetch-site': 'none' })),
+      (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+    );
+
+    // 3. Sec-Fetch-Site other than same-origin/none => unconditional 403 even with marker + matching Origin
+    for (const sfs of ['cross-site', 'same-site', 'cross-site, same-origin']) {
+      await assert.rejects(
+        () =>
+          guard.assertAuthorized(
+            baseReq({
+              origin: 'http://localhost:3000',
+              'sec-fetch-site': sfs,
+              'x-dsh-redmine-client': '1',
+            })
+          ),
+        (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+      );
+    }
+
+    // 4. Mismatched / invalid / credential-bearing / non-HTTP / path-bearing Origin => 403 even with marker
+    for (const badOrigin of [
+      'http://evil.example',
+      'http://localhost:3001',
+      'https://localhost:3000',
+      'null',
+      '',
+      'not-a-url',
+      'http:localhost:3000',
+      'http:///localhost:3000',
+      'http://localhost:3000/',
+      'http://localhost:3000/.',
+      'http://localhost:3000#',
+      'http://localhost:3000?x=1',
+      'ftp://localhost:3000',
+      'http://user:pass@localhost:3000',
+      'http://localhost:3000/path',
+    ]) {
+      await assert.rejects(
+        () => guard.assertAuthorized(baseReq({ origin: badOrigin, 'x-dsh-redmine-client': '1' })),
+        (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+      );
+    }
+
+    // HTTPS reverse proxy terminating TLS -> local HTTP: matching Host + X-Forwarded-Proto: https is accepted
+    const proxyGuard = new RouteSecurityGuard({ allowedHostnames: ['redmine.example.com'] });
+    const proxyReq = (extraHeaders = {}) => ({
+      method: 'POST',
+      socket: { remoteAddress: '127.0.0.1', encrypted: false },
+      headers: {
+        host: 'redmine.example.com',
+        origin: 'https://redmine.example.com',
+        'x-forwarded-proto': 'https',
+        'x-dsh-redmine-client': '1',
+        ...extraHeaders,
+      },
+    });
+    await proxyGuard.assertAuthorized(proxyReq());
+    await assert.rejects(
+      () =>
+        new RouteSecurityGuard({ allowedHostnames: ['redmine.example.com'] }).assertAuthorized(
+          proxyReq({ 'x-forwarded-proto': '' })
+        ),
+      (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED',
+      'Cross-scheme Origin without X-Forwarded-Proto must remain rejected'
+    );
+    await assert.rejects(
+      () =>
+        new RouteSecurityGuard({
+          allowedHostnames: ['redmine.example.com'],
+          trustForwardedProto: false,
+        }).assertAuthorized(proxyReq()),
+      (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+    );
+    await assert.rejects(
+      () => proxyGuard.assertAuthorized(proxyReq({ origin: 'https://evil.example' })),
+      (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+    );
+    await assert.rejects(
+      () => proxyGuard.assertAuthorized(proxyReq({ origin: 'http://redmine.example.com' })),
+      (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED',
+      'Protocol downgrade/mismatch against X-Forwarded-Proto: https must be rejected'
+    );
+
+    // 5. Illegal / non-loopback Host (DNS rebinding) => 403 even with client marker
+    for (const badHost of [
+      'evil.example',
+      '192.168.1.20:3000',
+      'localhost:',
+      '[::1]:',
+      'localhost:99999',
+      'localhost:3000:4000',
+    ]) {
+      await assert.rejects(
+        () => guard.assertAuthorized(baseReq({ host: badHost, 'x-dsh-redmine-client': '1' })),
+        (err) => err.statusCode === 403 && err.code === 'FORBIDDEN_HOST'
+      );
+    }
+    await assert.rejects(
+      () => guard.assertAuthorized(baseReq({ host: ['localhost:3000', 'localhost:3000'], 'x-dsh-redmine-client': '1' })),
+      (err) => err.statusCode === 400 && err.code === 'INVALID_HOST'
+    );
+
+    // 6. Array duplicate or non-'1' client marker without same-origin proof => 403
+    for (const badMarker of [['1', '1'], ['1'], '0', 'true', 'yes']) {
+      await assert.rejects(
+        () => guard.assertAuthorized(baseReq({ 'x-dsh-redmine-client': badMarker })),
+        (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+      );
+    }
+    await assert.rejects(
+      () =>
+        guard.assertAuthorized(
+          baseReq({
+            origin: ['http://localhost:3000', 'http://localhost:3000'],
+            'x-dsh-redmine-client': '1',
+          })
+        ),
+      (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+    );
+    await assert.rejects(
+      () =>
+        guard.assertAuthorized(
+          baseReq({
+            origin: 'http://localhost:3000',
+            Origin: 'http://localhost:3000',
+          })
+        ),
+      (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+    );
+    await assert.rejects(
+      () =>
+        guard.assertAuthorized(
+          baseReq({
+            'sec-fetch-site': ['same-origin', 'same-origin'],
+            'x-dsh-redmine-client': '1',
+          })
+        ),
+      (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+    );
+
+    // Real Node HTTP requests expose duplicates through req.rawHeaders (headers keeps only the first/joined value)
+    const withRawHeaders = (rawHeaders, headers = {}) => baseReq(headers, 'POST', { rawHeaders });
+    await assert.rejects(
+      () => guard.assertAuthorized(withRawHeaders(['Host', 'localhost:3000', 'Host', 'evil.example'], { 'x-dsh-redmine-client': '1' })),
+      (err) => err.statusCode === 400 && err.code === 'INVALID_HOST'
+    );
+    await assert.rejects(
+      () =>
+        guard.assertAuthorized(
+          withRawHeaders(
+            ['Origin', 'http://localhost:3000', 'Origin', 'http://evil.example'],
+            { origin: 'http://localhost:3000' }
+          )
+        ),
+      (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+    );
+    await assert.rejects(
+      () =>
+        guard.assertAuthorized(
+          withRawHeaders(
+            ['Sec-Fetch-Site', 'same-origin', 'Sec-Fetch-Site', 'cross-site'],
+            { 'sec-fetch-site': 'same-origin' }
+          )
+        ),
+      (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+    );
+    await assert.rejects(
+      () =>
+        guard.assertAuthorized(
+          withRawHeaders(
+            ['X-DSH-Redmine-Client', '1', 'X-DSH-Redmine-Client', '1'],
+            { origin: 'http://localhost:3000' }
+          )
+        ),
+      (err) => err.statusCode === 403 && err.code === 'CSRF_REJECTED'
+    );
+
+    // Frontend write-header audit: every browser write call sends X-DSH-Redmine-Client: 1,
+    // JSON bodies send Content-Type: application/json, and binary uploads use octet-stream.
+    const { RedmineWorkbenchApiClient } = await import('../web/core/api-client.js');
+    const calls = [];
+    const client = new RedmineWorkbenchApiClient({
+      basePrefix: '/api/redmine',
+      fetchImpl: async (url, init) => {
+        calls.push({ url, init });
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+    });
+    const writeCases = [
+      ['updateIssue', () => client.updateIssue(159724, { statusId: 2 }), 'PUT', 'application/json'],
+      ['createTestSubissue', () => client.createTestSubissue(159724, { subject: 'T' }), 'POST', 'application/json'],
+      ['saveTriageNote', () => client.saveTriageNote(159724, { contentMd: 'x' }), 'PUT', 'application/json'],
+      ['uploadBinary', () => client.uploadBinary('a.txt', new Uint8Array([1])), 'POST', 'application/octet-stream'],
+      ['previewMarkdown', () => client.previewMarkdown('x'), 'POST', 'application/json'],
+      ['commitTimesheet', () => client.commitTimesheet({ entries: [] }), 'POST', 'application/json'],
+      ['updateSessionBinding', () => client.updateSessionBinding('s1', { expectedRev: 1 }), 'PUT', 'application/json'],
+      ['saveCredentials', () => client.saveCredentials('k'), 'PUT', 'application/json'],
+      ['clearCredentials', () => client.clearCredentials(), 'DELETE', undefined],
+      ['applyPluginUpdate', () => client.applyPluginUpdate({ expectedVersion: '0' }), 'POST', 'application/json'],
+      [
+        'trackSessionMr',
+        () => client.trackSessionMr('s1', 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/1'),
+        'POST',
+        'application/json',
+      ],
+    ];
+    for (const [name, invoke, expectedMethod, expectedType] of writeCases) {
+      await invoke();
+      const { init } = calls[calls.length - 1];
+      assert.equal(init.method, expectedMethod, name);
+      assert.equal(init.headers['X-DSH-Redmine-Client'], '1', `${name} must carry X-DSH-Redmine-Client: 1`);
+      if (expectedType) {
+        assert.equal(init.headers['Content-Type'], expectedType, name);
+      }
+    }
+    await client.getBootstrap();
+    assert.equal(calls[calls.length - 1].init.headers['X-DSH-Redmine-Client'], undefined);
+    // Caller headers must never shadow or duplicate the mandatory write marker / JSON content type.
+    await client._request('/shadow', {
+      method: 'POST',
+      jsonBody: { a: 1 },
+      headers: { 'x-dsh-redmine-client': '0', 'Content-Type': 'text/plain', 'X-Extra': 'keep' },
+    });
+    const shadowHeaders = calls[calls.length - 1].init.headers;
+    assert.equal(shadowHeaders['X-DSH-Redmine-Client'], '1');
+    assert.equal(shadowHeaders['Content-Type'], 'application/json');
+    assert.equal(shadowHeaders['X-Extra'], 'keep');
+    assert.equal(
+      Object.keys(shadowHeaders).some(
+        (k) => k !== 'X-DSH-Redmine-Client' && k.toLowerCase() === 'x-dsh-redmine-client'
+      ),
+      false
+    );
+
+    // Static audit: no direct network write primitives outside web/core/api-client.js
+    const { fileURLToPath } = await import('node:url');
+    const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const webFiles = (await fs.readdir(path.join(rootDir, 'web'), { recursive: true })).filter((f) =>
+      /\.(?:js|html)$/.test(f)
+    );
+    for (const rel of webFiles) {
+      const src = await fs.readFile(path.join(rootDir, 'web', rel), 'utf8');
+      if (rel.endsWith('core/api-client.js')) {
+        assert.ok(src.includes("'X-DSH-Redmine-Client': '1'"), 'api-client must inject the write CSRF marker');
+        continue;
+      }
+      assert.equal(
+        /\bfetch\s*\(|XMLHttpRequest|sendBeacon/.test(src),
+        false,
+        `Unexpected direct network call in web/${rel}`
+      );
+    }
+    const clientEntry = await fs.readFile(path.join(rootDir, 'src/client-entry.js'), 'utf8');
+    assert.equal(
+      /\bfetch\s*\(|XMLHttpRequest|sendBeacon/.test(clientEntry),
+      false,
+      'client-entry must use RedmineWorkbenchApiClient for all writes'
+    );
   });
 });

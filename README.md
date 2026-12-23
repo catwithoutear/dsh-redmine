@@ -101,7 +101,7 @@ dsh plugin --profile web add ./dsh-redmine-0.1.0.tgz
 ## 安全与协议保证
 
 - **凭据隔离与重定向擦除**：`X-Redmine-API-Key` 仅由 `src/adapters/scutech-redmine-client.js` 在服务端附加；上游重定向采用手动处理，跨源跳转时立即剥离 `X-Redmine-API-Key`、`Authorization` 与 `Cookie`。
-- **Fail-Closed 访问与 CSRF 门禁**：未通过宿主会话鉴权时仅允许本机回环连接且严格校验 `Host`（防止 DNS Rebinding）；所有写请求必须携带 `X-Dsh-Redmine-Client: 1` 及同源 `Origin`（缺失 `Origin` 时要求 `Sec-Fetch-Site: same-origin`）。
+- **Fail-Closed 访问与 CSRF 门禁**：未通过宿主会话鉴权时仅允许本机回环连接且严格校验 `Host`（防止 DNS Rebinding）；浏览器写请求统一携带 `X-DSH-Redmine-Client: 1`；服务端若收到 `Origin` 必须与当前 `Host` 同源（兼容 HTTPS 反向代理 `X-Forwarded-Proto`），若收到 `Sec-Fetch-Site` 仅允许 `same-origin` / `none`；`Origin` 与 `Sec-Fetch-Site` 同时缺失（或 `Sec-Fetch-Site: none` 且无 `Origin`）时由 `X-DSH-Redmine-Client: 1` 作为 CSRF 证明放行，两者皆缺返回 `403 CSRF_REJECTED`。
 - **附件与图表零 XSS**：附件代理校验来源域名并强制 `Content-Disposition: attachment`、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: sandbox`；Kroki 返回的 SVG 剥离 `<script>`、`<foreignObject>` 与事件属性后仅以 `data:image/svg+xml;base64,...` 写入 `<img>`。
 - **无 `lock_version` 乐观并发**：状态流转与字段更新前重读单据详情并核对 `updated_on` 与结构指纹；会话绑定更新采用单调递增 `rev` 防并发覆盖。
 

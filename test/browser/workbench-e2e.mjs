@@ -721,7 +721,7 @@ async function main() {
     method: 'PUT',
     headers: {
       'Content-Type': 'application/json',
-      'X-Dsh-Redmine-Client': '1',
+      'X-DSH-Redmine-Client': '1',
       Origin: hostOrigin,
     },
     body: JSON.stringify({

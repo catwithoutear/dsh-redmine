@@ -49,7 +49,7 @@
 ## 4. 工程假设 (Engineering Assumptions)
 
 * **A1（宿主与本地开发运行时基线）**：目标宿主为 `@deepseek-ai/dsh` `0.3.0-rc.1` / `0.3.0-rc.2`（`@deepseek-ai/cordis@4.2.0` + `@deepseek-ai/schemastery@3.20.0`），Node 引擎声明放宽为 `>=22.12.0` 以同时兼容开发者本地 Node `22.22.3` 与宿主 Node `24.22+` / `26.13+`，`private: true` 本地 `.tgz` 分发，零运行时第三方 npm 依赖。JSON 写路由显式声明 `{ requestBody: 'buffered' }`（上限 `1MB`）；`POST /api/redmine/uploads` 优先流式转发（若宿主路由要求 buffered，则在 DSH 联调期显式配置 `20MB` 上限）。
-* **A2（宿主鉴权继承与 fail-closed 同源保护）**：`/api/redmine/*` 注册在 DSH 宿主受鉴权保护的 API 路由层下（无合法宿主会话返回 `401`；本地免密开发模式下基于底层 socket `remoteAddress` 严格限制 `127.0.0.1` / `::1` 并校验 `Host` 属于 `localhost`、`127.0.0.1`、`[::1]` 白名单防 DNS Rebinding，忽略 `X-Forwarded-For`）。所有 `POST` / `PUT` 写请求强制要求 `X-Dsh-Redmine-Client: 1` 头，且校验 `Origin` 与宿主完全同源（若 `Origin` 为 `null`、缺失且 `Sec-Fetch-Site` 非 `'same-origin'`，一律 fail-closed 返回 `403 CSRF_REJECTED`）。
+* **A2（宿主鉴权继承与 fail-closed 同源保护）**：`/api/redmine/*` 注册在 DSH 宿主受鉴权保护的 API 路由层下（无合法宿主会话返回 `401`；本地免密开发模式下基于底层 socket `remoteAddress` 严格限制 `127.0.0.1` / `::1` 并校验 `Host` 属于 `localhost`、`127.0.0.1`、`[::1]` 白名单防 DNS Rebinding，忽略 `X-Forwarded-For`）。所有 `POST` / `PUT` / `PATCH` / `DELETE` 写请求均受 fail-closed CSRF 校验：若携带 `Origin` 必须为合法同源 HTTP(S) 来源（不含凭据、路径与查询串，兼容 HTTPS 反向代理终止 TLS 后的 `X-Forwarded-Proto: https`），若携带 `Sec-Fetch-Site` 仅允许 `same-origin` / `none`，重复的 `host` / `origin` / `sec-fetch-site` / `x-dsh-redmine-client` 请求头一律拒绝；当 `Origin` 与 `Sec-Fetch-Site` 同时缺失（或 `Sec-Fetch-Site: none` 且无 `Origin`）时，携带非简单请求头 `X-DSH-Redmine-Client: 1` 即视为有效证明并放行，否则返回 `403 CSRF_REJECTED`。
 * **A3（受控 Kroki 代理）**：`krokiBaseUrl` 仅由服务端静态配置，限制 `http:` / `https:`（禁止 URL 内嵌凭据）、`redirect: 'error'`、超时 `3000ms`、响应体上限 `2MB`、响应 `Content-Type` 必须以 `image/svg+xml` 开头、图表类型白名单 `mermaid|plantuml|graphviz|ditaa`。
 * **A4（本地排查笔记软链防护与无会话兜底）**：读写 `.changes/{issueId}/research.md` 时，在执行任何目录创建或文件打开前先校验 `.changes` 的 `lstat` 与 `realpath` 前缀；在全屏工作台未关联具体会话（未传 `sessionId`）时，读写自动路由至插件进程级内存暂存表（`storageMode: 'memory_fallback'`）。
 
@@ -114,7 +114,7 @@
 
 ### 系统状态不变量
 
-* **`INV-1`**：`X-Redmine-API-Key` 零出境；`/api/redmine/*` 写接口必过宿主鉴权、socket 回环/`Host` 白名单与 fail-closed `X-Dsh-Redmine-Client: 1` + 同源 `Origin` 校验；附件下载代理强制 `attachment` + `nosniff` + `CSP: sandbox`。
+* **`INV-1`**：`X-Redmine-API-Key` 零出境；`/api/redmine/*` 写接口必过宿主鉴权、socket 回环/`Host` 白名单与 fail-closed 同源证明（合法 `Origin` / `Sec-Fetch-Site: same-origin`）或非简单请求头 `X-DSH-Redmine-Client: 1` 校验；附件下载代理强制 `attachment` + `nosniff` + `CSP: sandbox`。
 * **`INV-2`**：迭代单据池按 `limit=100` 全量分页拉齐（实机本人协作池 `236` 单分 3 页拉齐，空页早停，超 `1000` 单标记 `poolTruncated`）；`sole`/`collab` 精确对应上游 `just_assigned_to_id=me` / `assigned_to_id=me` 并合并 `cf_106`；顶栏完成比与 6 类 Tracker 计数严格由同一过滤候选集实时派生。
 * **`INV-3`**：评论草稿按 `issueId` 独立存储，在 `422`、`409` 及后台投影刷新时绝不清空；必填补齐弹窗空字段初始值必为空字符串；自定义字段一律按数值 `cf.id` 索引（免疫 `cf_146` `"Reopened 原因 "` 尾随空格）。
 * **`INV-4`**：工时查询携带 `user_id=me` 拉满分页并在服务端二次过滤 `entry.user.id === currentUserId`；日期计算采用纯算术 `UTC+8` 转换（零 `Intl` 区域格式依赖）；`in_flight` 幂等锁与四步流水线保证超时重试不双写、疑似重复不误杀且不误触超额 `409`，写后必经 `from/to` 回查对账。
@@ -416,7 +416,7 @@ export interface RedmineSessionProjection {
 
 ### 7.3 同源 HTTP RPC 路由契约 (`/api/redmine/*`)
 
-所有路由均受宿主鉴权保护；所有 `POST` / `PUT` 写路由强制校验请求头 `X-Dsh-Redmine-Client: 1` 与 fail-closed 同源 `Origin` / `Sec-Fetch-Site`。
+所有路由均受宿主鉴权保护；所有 `POST` / `PUT` / `PATCH` / `DELETE` 写路由校验 `X-DSH-Redmine-Client: 1` 与同源 `Origin` / `Sec-Fetch-Site`：`Origin` 与 `Sec-Fetch-Site` 均缺失时由 `X-DSH-Redmine-Client: 1` 放行，两者皆无或任何一项非法时返回 `403 CSRF_REJECTED`。
 
 | 方法与路径 | 请求入参（Query / Body） | 成功响应（200 / 201） | 错误状态码与结构化载荷 |
 | :--- | :--- | :--- | :--- |
@@ -582,7 +582,7 @@ export interface DshRedmineAgentTools {
 | `src/index.ts` | 宿主入口 | Cordis 插件主入口：`name = 'dsh-redmine'`，按序初始化配置、适配器、领域护栏、投影、路由与工具，并在 `dispose` 时清理缓存与定时器 |
 | `src/config.ts` | 宿主接入层 | 基于 `@deepseek-ai/schemastery` 定义 `RedminePluginConfig`，执行 `baseUrl` 尾部 `/redmine/` 规范化与 `krokiBaseUrl` 协议校验 |
 | `src/types.ts` | 跨层契约 | 集中声明 `§7.1–§7.4` 所有 DTO、实机状态/活动常量枚举、错误码联合类型与内部领域接口 |
-| `src/security.ts` | 宿主接入层 | `RouteSecurityGuard`：宿主会话鉴权检查、免密模式 `socket.remoteAddress` 回环与 `Host` 白名单校验、写接口 fail-closed `Origin` + `X-Dsh-Redmine-Client: 1` 校验 |
+| `src/security.ts` | 宿主接入层 | `RouteSecurityGuard`：宿主会话鉴权检查、免密模式 `socket.remoteAddress` 回环与 `Host` 白名单校验、写接口 fail-closed 同源 `Origin` / `Sec-Fetch-Site` 或 `X-DSH-Redmine-Client: 1` 校验 |
 | `src/projections.ts` | 宿主接入层 | `RedmineProjectionService`：封装 `await ctx.sessionProjections.register('redmineSession', ...)`，实现 `expectedRev` 乐观锁、切单自动暂停与三重守卫 `reset` |
 | `src/routes.ts` | 宿主接入层 | 注册 13 条 `/api/redmine/*` HTTP 路由（JSON 写接口配置 `requestBody: 'buffered'` 及 `1MB` 上限，附件上传/下载走受控二进制通道）及静态前端资源路由 |
 | `src/tools.ts` | 宿主接入层 | `RedmineToolBridge`：注册 5 个大模型工具，从 `toolCtx.session` 解析绑定单号并统一错误封装 |
@@ -630,17 +630,17 @@ export interface DshRedmineAgentTools {
 
 ### Phase 4：双模前端挂载与全链路验收（2 天）
 
-1. 将已通过 `ui-ux-pro-max` 26 项审计与文案去黑话润色的 v3 界面拆分为 `web/` 模块，对齐实机 6 状态、8 个活跃版本筛选器、`cf_106` 多人协作展示与 15 项工时活动下拉框，接入 `/api/redmine/*` 客户端（统一注入 `X-Dsh-Redmine-Client: 1` 头）与 `sessionProjections` 实时订阅。
+1. 将已通过 `ui-ux-pro-max` 26 项审计与文案去黑话润色的 v3 界面拆分为 `web/` 模块，对齐实机 6 状态、8 个活跃版本筛选器、`cf_106` 多人协作展示与 15 项工时活动下拉框，接入 `/api/redmine/*` 客户端（统一注入 `X-DSH-Redmine-Client: 1` 头）与 `sessionProjections` 实时订阅。
 2. 完成全套 `node:test` 后端契约测试与 Playwright 键盘/对比度/输入法自动化回归，在本地 Node `22.22.3` 与 DSH `0.3.0-rc.2` 打包 `dsh-redmine-0.1.0.tgz` 实机联调。
 
 ## 11. 自动化验证与测试矩阵 (Verification & Test Matrix)
 
-> **测试请求头约定**：由于 `RouteSecurityGuard` 对所有 `POST` / `PUT` 路由执行 fail-closed 同源校验，所有非浏览器集成测试与命令行烟测请求均须显式携带 `Origin: http://127.0.0.1:<port>` 与 `X-Dsh-Redmine-Client: 1`。
+> **测试请求头约定**：写路由接受合法的同源 `Origin` / `Sec-Fetch-Site` 或 `X-DSH-Redmine-Client: 1`。由于非浏览器 HTTP 客户端默认不发送 `Origin` / `Sec-Fetch-Site`，本仓库集成测试与命令行烟测写请求显式携带 `X-DSH-Redmine-Client: 1`；覆盖同源 `Origin` 路径的用例另行显式发送 `Origin: http://127.0.0.1:<port>`。
 
 | 用例编号 | 覆盖不变量 / 模块 | 测试输入与故障注入构造 | 预期通过断言 |
 | :--- | :--- | :--- | :--- |
 | `T-01` | `INV-1` 子路径与凭证隔离 | `baseUrl` 传入无尾斜杠 `https://redmine.scutech.com/redmine`，发起列表、详情与附件下载请求；序列化全部响应 JSON | 上游实际请求路径必含 `/redmine/issues.json`（绝不退化为根路径 `/issues.json`）；任何响应体、错误栈与日志均不含 `apiKey` 子串 |
-| `T-02` | `INV-1` CSRF 与 DNS Rebinding | 对 `POST /api/redmine/timesheet/commit` 分别发送：(a) 无 `X-Dsh-Redmine-Client` 头；(b) `Origin: null`；(c) 免密模式下伪造 `Host: evil.com` | 三种请求全部在进入领域层前被拒绝，分别返回 `403 CSRF_REJECTED` 或主机校验拒绝，上游零请求发出 |
+| `T-02` | `INV-1` CSRF 与 DNS Rebinding | 对 `POST /api/redmine/timesheet/commit` 分别发送：(a) 同时缺失 `Origin`、`Sec-Fetch-Site` 与 `X-DSH-Redmine-Client`；(b) `Origin: null`；(c) 免密模式下伪造 `Host: evil.com`；(d) 错配 `Origin: http://evil.example` + 客户端头 | 上述请求全部在进入领域层前被拒绝，返回 `403 CSRF_REJECTED` 或主机校验拒绝，上游零请求发出 |
 | `T-03` | `INV-2` `236` 单分页与 `cf_106` 合并 | Mock Redmine 返回 `assigned_to_id=me` 共 `236` 单（3 页：`100+100+36`），含 `cf_106: ["42", "88"]` 多人指派与第 230 单 `cf_56 = "fix/cdp-tear"` | 客户端自动拉齐 3 页共 236 单，正确合并主经办人与 `cf_106` 协作成员，`q=cdp-tear` 命中第 230 单，顶栏 Tracker 计数 100% 一致 |
 | `T-04` | `INV-5` 池外子单发现与关系方向翻转 | Mock 批量 `GET /issues.json` 忽略 `include=children`；单据 `#159762` 含池外 `Test` 子单及 `{ issue_id: 159724, issue_to_id: 159762, relation_type: "blocks" }` | `HierarchyAggregator` 通过 `parent_id=159762` 准确拉回池外子单；关系归一化为 `{ type: 'blocked_by', targetId: 159724 }` |
 | `T-05` | `INV-5` 无权限节点与异常环路 | 构造 `A.parentId = B, B.parentId = A` 环路，以及跨项目 `403` 父单 `P`（批量 `issue_id` 响应中缺失 `P`） | 遍历在 `visitedTreeIds` 处立即终止无死循环；`P` 生成 `isAccessible: false` 占位，子单 `branchCheck.state === 'unknown'` |
@@ -655,3 +655,5 @@ export interface DshRedmineAgentTools {
 | `T-14` | `INV-1` 私有附件下载沙箱头 | 请求 `GET /api/redmine/attachments/99` 下载一个伪装成 `.html` 或 `.svg` 的单据附件 | 响应头必含 `Content-Disposition: attachment`、`X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: sandbox` |
 | `T-15` | `INV-3 / INV-6` 键盘焦点栈与草稿隔离 | Playwright 打开详情面板 → 打开必填弹窗 → 打开下拉菜单，连按 3 次 `Esc`；在 `#159724` 写草稿后切到 `#159700` 再切回 | 3 次 `Esc` 严格按“菜单 → 弹窗 → 详情面板”逐层关闭并恢复触发按钮焦点；`#159724` 草稿独立保留，未串入 `#159700` |
 | `T-16` | `G5` 中文输入法与双主题对比度 | Playwright 模拟聊天框与搜索框 `compositionstart` 期按 `Enter` / `Esc`（`isComposing: true`）；扫描深浅双主题全部可见文本与输入边框对比度 | 输入法选词期不误发消息、不误关弹窗；深浅主题全部文本对比度 `>= 4.5:1`，输入框边框 `>= 3.0:1` |
+| `T-35` | `INV-1` 写请求 CSRF 矩阵与前端写头审计 | 覆盖无 `Origin`/`Sec-Fetch-Site` + `X-DSH-Redmine-Client: 1`、全缺失、`cross-site`/`same-site`、错配/非法 `Origin`、`X-Forwarded-Proto` HTTPS 反代、非回环 `Host`、重复头与非法客户端头；并审计 `RedmineWorkbenchApiClient` 全部写方法 | 合法客户端头在回环 Host 下放行；危险场景均 `403`/`400` 拒绝；所有前端写请求携带 `X-DSH-Redmine-Client: 1`，JSON 写请求携带 `Content-Type: application/json` |
+| `T-36` | `INV-1` 绑定单据端到端写 | 真实 HTTP 服务下模拟缺失 `Origin` / `Sec-Fetch-Site`，先无客户端头再仅带 `X-DSH-Redmine-Client: 1` 调用 `PUT /api/redmine/sessions/:id/binding` | 无证明请求 `403 CSRF_REJECTED`；仅带客户端头的绑定写请求 `200` 且投影 `rev` 与 `boundIssue.id` 正确推进 |
