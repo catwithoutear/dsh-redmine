@@ -472,6 +472,15 @@ export class TransitionValidator {
         });
       }
     }
+    if (assigneeId !== null && assigneeId !== undefined && assigneeId !== '') {
+      const aidCheck = Number(assigneeId);
+      if (typeof assigneeId === 'boolean' || !Number.isInteger(aidCheck) || aidCheck <= 0) {
+        throw new DomainValidationError(`非法的指派人 ID: ${String(assigneeId)}`, {
+          statusCode: 400,
+          code: 'INVALID_PARAMS',
+        });
+      }
+    }
     const parentRaw = await this.client.getRawIssueDetail(pid);
     // Re-check after observing live custom field names on a cold runtime before creating sub-issue
     this.assertProfileWriteAllowed();
@@ -484,6 +493,25 @@ export class TransitionValidator {
     let template = null;
     if (cleanKey) {
       template = findSubissueTemplate(profile, cleanKey, { projectId: parentProjectId || null });
+      // When caller explicitly requests a named templateKey that does not exist in this project's Profile,
+      // fail explicitly rather than silently dropping the template's requiredFieldIds/copyFieldIds.
+      if (!template && !(Number(trackerId) > 0 && cleanKey === 'test')) {
+        const availHint =
+          availableKeys.length > 0
+            ? `当前项目可用模板 key: ${availableKeys.join(', ')}。`
+            : '当前项目未配置任何 subissueTemplates。';
+        throw new DomainValidationError(`未找到子单模板 "${cleanKey}"。${availHint}`, {
+          statusCode: 422,
+          code: 'SUBISSUE_TEMPLATE_NOT_CONFIGURED',
+          payload: {
+            code: 'SUBISSUE_TEMPLATE_NOT_CONFIGURED',
+            templateKey: cleanKey,
+            availableTemplateKeys: availableKeys,
+            projectId: parentProjectId || undefined,
+            message: `未找到子单模板 "${cleanKey}"。${availHint}`,
+          },
+        });
+      }
     } else if (!(Number(trackerId) > 0) && availableKeys.length > 0) {
       template = findSubissueTemplate(profile, availableKeys[0], { projectId: parentProjectId || null });
     }

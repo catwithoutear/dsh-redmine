@@ -1723,7 +1723,9 @@ export class RedmineClient {
     }
     const hasTotalCount = typeof data?.total_count === 'number';
     const totalCount = hasTotalCount ? data.total_count : rawResults.length;
-    const candidateWindowTruncated = hasTotalCount ? data.total_count > cap : rawResults.length >= cap;
+    const candidateWindowTruncated = hasTotalCount
+      ? data.total_count > rawResults.length || data.total_count > cap || rawResults.length > cap
+      : rawResults.length >= cap;
     return {
       issueIds,
       totalCount,
@@ -1731,6 +1733,30 @@ export class RedmineClient {
       candidateWindowTruncated,
       resolvedProject,
     };
+  }
+
+  /**
+   * Phase-2 bounded batch hydration for full-text candidate IDs via `paginateAll`,
+   * preserving adapter layer separation, page-size cap resilience, and user/field discovery.
+   */
+  async fetchIssuesByIdsWithStatus(issueIds, { statusId = '*', maxPages = 3 } = {}) {
+    this._ensureInstanceCacheBucket();
+    const uniqueIds = [...new Set((Array.isArray(issueIds) ? issueIds : []).map(Number).filter((id) => Number.isInteger(id) && id > 0))];
+    if (uniqueIds.length === 0) return [];
+
+    const params = new URLSearchParams();
+    params.set('issue_id', uniqueIds.join(','));
+    params.set('status_id', String(statusId || '*'));
+    const { items } = await this.paginateAll(`issues.json?${params.toString()}`, 'issues', {
+      pageSize: 100,
+      maxPages: Math.max(1, Math.min(5, Math.floor(Number(maxPages) || 3))),
+    });
+    for (const raw of items) {
+      if (raw?.author) this.rememberUser(raw.author);
+      if (raw?.assigned_to) this.rememberUser(raw.assigned_to);
+      if (Array.isArray(raw?.custom_fields)) this.rememberCustomFieldMeta(raw.custom_fields);
+    }
+    return items;
   }
 }
 

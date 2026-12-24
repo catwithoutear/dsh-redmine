@@ -2,6 +2,7 @@ import {
   formatDateInTimezone,
   isIssueStatusResolvedOrClosed,
   parseIsoDateStrict,
+  resolveStatusAlias,
 } from '../constants.js';
 import {
   DEFAULT_STANDARD_PROFILE,
@@ -843,7 +844,17 @@ export class DomainGuardrailService {
         code: 'INVALID_PARAMS',
       });
     }
-    const effectiveLimit = Math.min(50, Math.max(1, Math.floor(Number(limit) || 20)));
+    let effectiveLimit = 20;
+    if (limit !== undefined && limit !== null && limit !== '') {
+      const parsedLimit = Number(limit);
+      if (typeof limit === 'boolean' || !Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+        throw new DomainValidationError(`非法的 limit 参数: ${String(limit)}（仅允许正整数）`, {
+          statusCode: 400,
+          code: 'INVALID_PARAMS',
+        });
+      }
+      effectiveLimit = Math.min(50, parsedLimit);
+    }
 
     if (versionId !== null && versionId !== undefined && versionId !== '') {
       const vid = Number(versionId);
@@ -873,7 +884,11 @@ export class DomainGuardrailService {
       }
     }
 
-    // Resolve status filter parameter (`'open' | 'closed' | '*' | numeric statusId | bilingual name`)
+    // Prime cached status catalog once so custom closed statuses resolve accurately on cold clients
+    // and bilingual status aliases (`进行中`, `已解决`, etc.) match consistently with `redmine_update_issue`.
+    const statuses = await this.client.getIssueStatuses().catch(() => []);
+
+    // Resolve status filter parameter (`'open' | 'closed' | '*' | numeric statusId | bilingual name/alias`)
     const statusProvided = status !== undefined && status !== null && String(status).trim() !== '';
     let resolvedStatusParam = '';
     let resolvedStatusNumericId = 0;
@@ -891,12 +906,13 @@ export class DomainGuardrailService {
         resolvedStatusNumericId = Number(rawStatusStr);
         resolvedStatusParam = String(resolvedStatusNumericId);
       } else {
-        const statuses = await this.client.getIssueStatuses().catch(() => []);
-        const hit = statuses.find(
-          (s) =>
-            s.name.toLowerCase() === lower ||
-            (s.displayLabelZh && s.displayLabelZh.toLowerCase() === lower)
-        );
+        const hit =
+          resolveStatusAlias(rawStatusStr, statuses) ||
+          statuses.find(
+            (s) =>
+              s.name.toLowerCase() === lower ||
+              (s.displayLabelZh && s.displayLabelZh.toLowerCase() === lower)
+          );
         if (!hit) {
           throw new DomainValidationError(`未知的状态筛选值: ${rawStatusStr}`, {
             statusCode: 400,
@@ -991,14 +1007,12 @@ export class DomainGuardrailService {
         };
       }
 
-      // Phase 2: Batch hydrate candidate IDs via `GET /issues.json?issue_id=...` (default `status_id=*`)
+      // Phase 2: Bounded paginated batch hydration via RedmineClient adapter (default `status_id=*`)
       const batchStatus = statusProvided ? resolvedStatusParam : '*';
-      const batchParams = new URLSearchParams();
-      batchParams.set('issue_id', phase1.issueIds.join(','));
-      batchParams.set('status_id', batchStatus);
-      batchParams.set('limit', '100');
-      const { data: batchData } = await this.client.requestJson(`issues.json?${batchParams.toString()}`);
-      const fetchedRaw = Array.isArray(batchData?.issues) ? batchData.issues : [];
+      const fetchedRaw = await this.client.fetchIssuesByIdsWithStatus(phase1.issueIds, {
+        statusId: batchStatus,
+        maxPages: 3,
+      });
 
       const candidateRank = new Map(phase1.issueIds.map((id, idx) => [id, idx]));
       const expectedVersionId = versionId ? Number(versionId) : 0;
@@ -1110,7 +1124,31 @@ export class DomainGuardrailService {
       };
     }
 
-    const note = await this.triageNotes.readNote(id, { workspaceRoot });
+    let note;
+    try {
+      note = await this.triageNotes.readNote(id, { workspaceRoot });
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        return {
+          issueId: id,
+          found: false,
+          storageMode: 'no_workspace',
+          notePath: null,
+          readiness: null,
+          changeProposal: null,
+          updatedAtMs: null,
+          summary: {
+            headings: [],
+            excerpt: '',
+            charCount: 0,
+            truncated: false,
+          },
+          commentDraft: null,
+          readOnlyNotice,
+        };
+      }
+      throw err;
+    }
     const content = String(note.contentMd || '');
     const found = Boolean(note.updatedAtMs !== null || content.trim().length > 0);
     const headings = content

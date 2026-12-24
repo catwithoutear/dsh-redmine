@@ -799,7 +799,7 @@ async function main() {
   // Phase 0: Mount #1 -> verify -> Dispose via Cordis v4 effect() ONLY -> verify 0 leaks -> Mount #2 (Hot-Reload!)
   const mount1 = await cordisHost.mountPlugin(volatileConfig);
   assert.equal(cordisHost.registeredRoutes.length, 2, 'Mount #1 must register 2 webServer prefix routes');
-  assert.equal(cordisHost.registeredTools.length, 5, 'Mount #1 must register 5 agent tools');
+  assert.equal(cordisHost.registeredTools.length, 9, 'Mount #1 must register 9 agent tools');
 
   await mount1.dispose();
   assert.equal(cordisHost.registeredRoutes.length, 0, 'Hot-reload dispose must leak ZERO webServer routes');
@@ -808,7 +808,7 @@ async function main() {
 
   const mount2 = await cordisHost.mountPlugin(volatileConfig);
   assert.equal(cordisHost.registeredRoutes.length, 2, 'Mount #2 must re-register 2 webServer prefix routes');
-  assert.equal(cordisHost.registeredTools.length, 5, 'Mount #2 must re-register 5 agent tools');
+  assert.equal(cordisHost.registeredTools.length, 9, 'Mount #2 must re-register 9 agent tools');
 
   // Start real HTTP host dispatching through cordisHost.registeredRoutes (exact DSH webServer order!)
   const hostServer = http.createServer(async (req, res) => {

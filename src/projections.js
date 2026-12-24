@@ -338,6 +338,17 @@ export class RedmineProjectionService {
     }
   }
 
+  /**
+   * Non-mutating, non-throwing local snapshot read for synchronous prompt/context assembly.
+   */
+  peekProjection(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return null;
+    const rec = this._sessions.get(sid);
+    if (!rec) return null;
+    return this._snapshotProjection(rec.projection);
+  }
+
   getProjection(sessionId) {
     const rec = this.resolveSessionRecord(sessionId);
     if (!rec) {

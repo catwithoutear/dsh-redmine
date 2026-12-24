@@ -43,12 +43,17 @@ export function boundIssueSnapshotKey(projection) {
   return JSON.stringify([
     String(projection.instanceBaseUrl || ''),
     Number(projection.projectId || b.projectId || 0),
+    String(b.projectName || ''),
     Number(projection.issueId || b.id || 0),
     String(projection.updatedOn || b.updatedOnUtc || ''),
+    String(b.trackerName || ''),
     String(b.subject || ''),
     String(b.statusName || ''),
+    String(b.statusLabelZh || ''),
     String(b.assigneesSummary || ''),
     String(b.branch || ''),
+    Number(b.parentSummary?.id || 0),
+    String(b.parentSummary?.subject || ''),
   ]);
 }
 
@@ -130,18 +135,41 @@ export function renderBoundIssueContextSnapshot(projection, { maxBytes = DEFAULT
 
 function extractAssembleSessionId(assembleCtx) {
   if (!assembleCtx || typeof assembleCtx !== 'object') return '';
+  // Align priority with `src/tools.js`: session ID first (`session.id` / `agent.session.id`), then `agent.id` / `scope.id`
   const candidates = [
-    assembleCtx.agent?.id,
-    assembleCtx.agent?.session?.id,
     assembleCtx.session?.id,
     assembleCtx.session?.sessionId,
-    assembleCtx.scope?.id,
+    assembleCtx.agent?.session?.id,
+    assembleCtx.agent?.session?.sessionId,
+    assembleCtx.agent?.id,
     assembleCtx.scope?.session?.id,
+    assembleCtx.scope?.session?.sessionId,
+    assembleCtx.scope?.id,
   ];
   for (const c of candidates) {
     if (typeof c === 'string' && c.trim()) return c.trim();
   }
   return '';
+}
+
+function readLocalProjectionSnapshot(projections, sid) {
+  if (typeof projections.peekProjection === 'function') {
+    return projections.peekProjection(sid);
+  }
+  const rec = projections._sessions?.get?.(sid);
+  if (rec?.projection) {
+    return typeof projections._snapshotProjection === 'function'
+      ? projections._snapshotProjection(rec.projection)
+      : rec.projection;
+  }
+  if (typeof projections.getProjection === 'function') {
+    try {
+      return projections.getProjection(sid);
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 /**
@@ -168,12 +196,11 @@ export function registerRedmineContextInjection(
       if (cfg.enabled === false) return '';
       const sid = extractAssembleSessionId(assembleCtx);
       if (!sid) return '';
-      const rec = projections._sessions?.get?.(sid);
-      if (!rec?.projection?.boundIssue) {
+      const snap = readLocalProjectionSnapshot(projections, sid);
+      if (!snap?.boundIssue) {
         pinnedBySession.delete(sid);
         return '';
       }
-      const snap = projections._snapshotProjection(rec.projection);
       const maxBytes = clampContextInjectionMaxBytes(cfg.maxBytes);
       const key = `${boundIssueSnapshotKey(snap)}|${maxBytes}`;
       if (!key || key.startsWith('|')) {

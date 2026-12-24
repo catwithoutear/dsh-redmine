@@ -76,7 +76,7 @@ export function makeSettingsContextCard(React) {
           disabled: !writable || saving,
           onChange: (e) => handleToggle(e.target.checked),
         }),
-        h('span', { className: 'rm-settings-label' }, '启用绑定工单精简上下文自动注入（contextInjectionEnabled）')
+        h('span', { className: 'rm-settings-label' }, '启用绑定工单精简上下文自动注入')
       ),
       h(
         'div',

@@ -85,9 +85,12 @@ export class RedmineToolBridge {
 
   _resolveTargetIssueId(explicitId, sessionCtx) {
     if (explicitId !== undefined && explicitId !== null && explicitId !== '') {
-      const num = Number(explicitId);
-      if (!Number.isInteger(num) || num <= 0) {
-        return { ok: false, error: { ok: false, code: 'INVALID_PARAMS', message: `非法的单据号: ${explicitId}` } };
+      const valid =
+        (typeof explicitId === 'number' && Number.isInteger(explicitId) && explicitId > 0) ||
+        (typeof explicitId === 'string' && /^[1-9]\d*$/.test(explicitId.trim()));
+      const num = valid ? Number(explicitId) : NaN;
+      if (!valid || !Number.isSafeInteger(num) || num <= 0) {
+        return { ok: false, error: { ok: false, code: 'INVALID_PARAMS', message: `非法的单据号: ${String(explicitId)}` } };
       }
       return { ok: true, issueId: num };
     }
@@ -153,6 +156,9 @@ export class RedmineToolBridge {
     }
 
     if (err instanceof RedmineHttpError) {
+      if (err.statusCode === 400 || err.code === 'INVALID_PARAMS') {
+        return { ok: false, code: 'INVALID_PARAMS', message: safeMsg };
+      }
       if (err.statusCode === 403) {
         return { ok: false, code: 'FORBIDDEN', message: safeMsg };
       }
@@ -238,6 +244,7 @@ export class RedmineToolBridge {
         const sessCtx = this._extractTrustedSessionContext(toolCtx);
         try {
           const matchScope = input.matchScope === 'all' ? 'all' : input.matchScope ?? 'subject';
+          const hasNonEmptyQuery = typeof input.query === 'string' && input.query.trim().length > 0;
           const hasExplicitProject =
             input.project !== undefined && input.project !== null && (typeof input.project !== 'string' || input.project.trim() !== '');
           let effectiveProject = null;
@@ -246,8 +253,9 @@ export class RedmineToolBridge {
               return { ok: false, code: 'INVALID_PARAMS', message: '非法的项目标识参数' };
             }
             effectiveProject = await this._resolveSessionProject(input.project, sessCtx);
-          } else if (matchScope !== 'all') {
-            // Structured / subject queries inherit bound session project -> configured default project
+          } else if (!(matchScope === 'all' && hasNonEmptyQuery)) {
+            // Structured / subject queries (and `matchScope: 'all'` with empty query falling back to structured)
+            // inherit bound session project -> configured default project.
             const sessionProj = await this._resolveSessionProject(null, sessCtx);
             if (sessionProj !== null) {
               effectiveProject = sessionProj;
@@ -255,7 +263,7 @@ export class RedmineToolBridge {
               effectiveProject = this.config.defaultProjectId || this.config.defaultProjectKey || null;
             }
           }
-          // When `matchScope === 'all'` and `project` is omitted, query global `/search.json?issues=1`
+          // When `matchScope === 'all'` with non-empty query and omitted `project`, query global `/search.json?issues=1`
 
           const result = await this.guardrails.searchIssues({
             query: input.query,
@@ -305,9 +313,22 @@ export class RedmineToolBridge {
             session: sessCtx.sessionObj,
             workspaceRoot: sessCtx.workspaceRoot,
           });
+          const sanitizeSafeMrUrl = (rawUrl) => {
+            const clean = sanitizeUntrustedField(rawUrl || '', 512, { singleLine: true });
+            if (!clean) return '';
+            try {
+              const parsed = new URL(clean);
+              if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password) {
+                return '';
+              }
+              return clean;
+            } catch {
+              return '';
+            }
+          };
           const safeItems = (Array.isArray(linked.items) ? linked.items : []).map((mr) => ({
             iid: Number(mr.iid || 0),
-            url: String(mr.url || ''),
+            url: sanitizeSafeMrUrl(mr.url),
             title: sanitizeUntrustedField(mr.title || '', 240, { singleLine: true }),
             state: mr.state ? sanitizeUntrustedField(mr.state, 32, { singleLine: true }) : null,
             draft: Boolean(mr.draft),
@@ -371,8 +392,8 @@ export class RedmineToolBridge {
           const created = await this.guardrails.createSubissue(
             resolved.issueId,
             {
-              templateKey: typeof input.templateKey === 'string' ? input.templateKey : '',
               ...restInput,
+              templateKey: typeof input.templateKey === 'string' ? input.templateKey : '',
             },
             { workspaceRoot: sessCtx.workspaceRoot }
           );

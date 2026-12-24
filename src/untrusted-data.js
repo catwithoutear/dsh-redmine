@@ -60,7 +60,8 @@ export function neutralizeDelimiterTags(value) {
  * or multi-byte UTF-8 sequences) so `Buffer.byteLength(result, 'utf8') <= maxBytes`.
  */
 export function truncateUtf8ByCodePoints(value, maxBytes, { suffix = '…' } = {}) {
-  const str = String(value ?? '');
+  const raw = String(value ?? '');
+  const str = typeof raw.toWellFormed === 'function' ? raw.toWellFormed() : raw;
   const limit = Number.isFinite(Number(maxBytes)) ? Math.max(0, Math.floor(Number(maxBytes))) : 0;
   if (limit === 0 || !str) return '';
   if (Buffer.byteLength(str, 'utf8') <= limit) return str;
@@ -108,16 +109,32 @@ export function wrapUntrustedPayload(sourceLabel, innerPayload, { maxTotalBytes 
 
   const openTag = `<${UNTRUSTED_TAG_NAME} source="${cleanSource}">`;
   const closeTag = `</${UNTRUSTED_TAG_NAME}>`;
-  const cleanPreamble = preamble ? `${stripControlChars(preamble, { singleLine: true })}\n` : '';
-  const fixedWrapperOverhead = Buffer.byteLength(`${cleanPreamble}${openTag}\n\n${closeTag}`, 'utf8');
-  const limit = Math.max(fixedWrapperOverhead, Math.floor(Number(maxTotalBytes) || 2048));
-  const innerBudget = Math.max(0, limit - fixedWrapperOverhead);
+  const emptyFence = `${openTag}\n${closeTag}`;
+  const emptyFenceBytes = Buffer.byteLength(emptyFence, 'utf8');
+
+  const parsedLimit = Number(maxTotalBytes);
+  const requestedLimit = Number.isFinite(parsedLimit) ? Math.max(0, Math.floor(parsedLimit)) : 2048;
+  const limit = Math.max(emptyFenceBytes, requestedLimit);
+
+  // Neutralize delimiter tags in preamble too and bound preamble so it can never push output past `limit`.
+  let cleanPreamble = '';
+  if (preamble) {
+    const rawPreamble = neutralizeDelimiterTags(stripControlChars(preamble, { singleLine: true }));
+    const maxPreambleBytes = Math.max(0, limit - emptyFenceBytes - 1); // -1 for trailing '\n'
+    const boundedPreamble = maxPreambleBytes > 0 ? truncateUtf8ByCodePoints(rawPreamble, maxPreambleBytes) : '';
+    if (boundedPreamble) {
+      cleanPreamble = `${boundedPreamble}\n`;
+    }
+  }
+
+  const fixedWithInnerOverhead = Buffer.byteLength(`${cleanPreamble}${openTag}\n\n${closeTag}`, 'utf8');
+  const innerBudget = Math.max(0, limit - fixedWithInnerOverhead);
 
   const sanitizedInner = neutralizeDelimiterTags(stripControlChars(innerPayload, { singleLine: false })).trim();
-  const boundedInner = truncateUtf8ByCodePoints(sanitizedInner, innerBudget);
+  const boundedInner = innerBudget > 0 ? truncateUtf8ByCodePoints(sanitizedInner, innerBudget) : '';
 
   if (!boundedInner) {
-    return `${cleanPreamble}${openTag}\n${closeTag}`;
+    return `${cleanPreamble}${emptyFence}`;
   }
   return `${cleanPreamble}${openTag}\n${boundedInner}\n${closeTag}`;
 }

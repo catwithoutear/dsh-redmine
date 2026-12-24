@@ -497,7 +497,7 @@ export async function apply(ctx, rawConfig = {}) {
       const sessions = readOptionalService(ctx, 'sessions');
       if (sessions && typeof sessions.get === 'function') {
         const s = sessions.get(sid);
-        if (s) return { id: sid, workspaceRoot: s.workspaceRoot || s.cwd || null };
+        if (s) return { id: sid, workspaceRoot: resolveWorkspaceForAgent(s) };
       }
     } catch {
       // Never leak Cordis inactive-context or missing-inject errors into HTTP responses
