@@ -142,6 +142,8 @@ export function createRedmineHttpHandler({
   updaterActions = null,
   profileActions = null,
   forgeBridge = null,
+  branchRecommender = null,
+  closeoutService = null,
   resolveSessionObject = null,
   getSecretsToScrub = null,
   webRootDir = WEB_ROOT_DIR,
@@ -518,6 +520,132 @@ export function createRedmineHttpHandler({
       return true;
     }
 
+    // 23. GET /api/redmine/sessions/:sid/branch-recommend (v0.2.6 per-session Git branch auto-recommend)
+    const branchRecMatch = /^\/api\/redmine\/sessions\/([^/]+)\/branch-recommend$/.exec(pathname);
+    if (method === 'GET' && branchRecMatch) {
+      const sid = safeDecodePathParam(branchRecMatch[1]);
+      const workspaceRoot = projections.getWorkspaceRootForSession(sid);
+      const project = resolveProjectParam(sp.get('project'), sid);
+      if (!branchRecommender) {
+        sendJson(
+          res,
+          200,
+          {
+            branch: '',
+            workspaceRootPresent: Boolean(workspaceRoot),
+            skippedReason: 'recommender_unavailable',
+            scanBounded: false,
+            scanLimit: 100,
+            scannedCount: 0,
+            scanTruncated: false,
+            recommendations: [],
+          },
+          secrets
+        );
+        return true;
+      }
+      const rec = await branchRecommender.recommendForWorkspace({ workspaceRoot, project });
+      sendJson(res, 200, rec, secrets);
+      return true;
+    }
+
+    // 24. POST /api/redmine/issues/:id/closeout/draft (v0.2.6 closeout proposal draft)
+    const closeoutDraftMatch = /^\/api\/redmine\/issues\/(\d+)\/closeout\/draft$/.exec(pathname);
+    if (method === 'POST' && closeoutDraftMatch && closeoutService) {
+      const issueId = Number(closeoutDraftMatch[1]);
+      const body = await readJsonBody(req);
+      const sid = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+      const workspaceRoot = sid ? projections.getWorkspaceRootForSession(sid) : null;
+      const sessionObj = sid && typeof resolveSessionObject === 'function' ? resolveSessionObject(sid) : null;
+      const draft = await closeoutService.draftProposal({ issueId, workspaceRoot, sessionObj });
+      sendJson(res, 200, draft, secrets);
+      return true;
+    }
+
+    // 25. POST /api/redmine/issues/:id/closeout/execute (v0.2.6 confirmed 2-step execution & idempotent resume)
+    const closeoutExecMatch = /^\/api\/redmine\/issues\/(\d+)\/closeout\/execute$/.exec(pathname);
+    if (method === 'POST' && closeoutExecMatch && closeoutService) {
+      const issueId = Number(closeoutExecMatch[1]);
+      const body = await readJsonBody(req);
+      const sid = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+      const workspaceRoot = sid ? projections.getWorkspaceRootForSession(sid) : null;
+      const result = await closeoutService.executeOrResume({
+        issueId,
+        operationId: body?.operationId,
+        confirmed: body?.confirmed === true,
+        timeEntry:
+          body && Object.prototype.hasOwnProperty.call(body, 'timeEntry') ? body.timeEntry : undefined,
+        issueUpdate:
+          body && Object.prototype.hasOwnProperty.call(body, 'issueUpdate') ? body.issueUpdate : undefined,
+        expectedUpdatedOnUtc: body?.expectedUpdatedOnUtc || '',
+        workspaceRoot,
+      });
+      sendJson(res, 200, result, secrets);
+      return true;
+    }
+
+    // 26. POST /api/redmine/closeout/:operationId/abandon (v0.2.6 abandon + double-confirmed compensation delete)
+    const closeoutAbandonMatch = /^\/api\/redmine\/closeout\/([^/]+)\/abandon$/.exec(pathname);
+    if (method === 'POST' && closeoutAbandonMatch && closeoutService) {
+      const operationId = safeDecodePathParam(closeoutAbandonMatch[1]);
+      const body = await readJsonBody(req);
+      let issueId = null;
+      if (body?.issueId !== undefined && body?.issueId !== null && String(body.issueId).trim() !== '') {
+        if (!/^[1-9]\d*$/.test(String(body.issueId).trim())) {
+          throw new DomainValidationError(`非法的单据号参数 issueId: ${String(body.issueId)}`, {
+            statusCode: 400,
+            code: 'INVALID_PARAMS',
+          });
+        }
+        issueId = Number(String(body.issueId).trim());
+      }
+      const result = await closeoutService.abandonOperation({
+        operationId,
+        issueId,
+        compensateDeleteTimeEntry: body?.compensateDeleteTimeEntry === true,
+        confirmCompensationDelete: body?.confirmCompensationDelete === true,
+      });
+      sendJson(res, 200, result, secrets);
+      return true;
+    }
+
+    // 27. GET / DELETE /api/redmine/closeout/ledger (v0.2.6 durable closeout ledger inspection & manual cleanup)
+    if (pathname === '/api/redmine/closeout/ledger' && closeoutService) {
+      if (method === 'GET') {
+        const rawIssueId = sp.get('issueId');
+        let issueId = null;
+        if (rawIssueId !== null && String(rawIssueId).trim() !== '') {
+          const trimmed = String(rawIssueId).trim();
+          if (!/^[1-9]\d*$/.test(trimmed)) {
+            throw new DomainValidationError(`非法的查询参数 issueId: ${trimmed}`, {
+              statusCode: 400,
+              code: 'INVALID_PARAMS',
+            });
+          }
+          issueId = Number(trimmed);
+        }
+        const includeTerminal = sp.get('includeTerminal') !== '0';
+        const records = await closeoutService.ledger.listRecords({
+          instanceBaseUrl: guardrails.client.baseUrl,
+          issueId,
+          includeTerminal,
+        });
+        sendJson(res, 200, { records }, secrets);
+        return true;
+      }
+      if (method === 'DELETE') {
+        const operationId = sp.get('operationId') || '';
+        const mode = sp.get('mode') || 'finished';
+        const result = await closeoutService.ledger.cleanup({
+          instanceBaseUrl: guardrails.client.baseUrl,
+          operationId,
+          mode,
+        });
+        sendJson(res, 200, result, secrets);
+        return true;
+      }
+    }
+
     return false;
   };
 
@@ -655,6 +783,12 @@ export const DSH_ROUTE_DESCRIPTORS = Object.freeze([
   { method: 'GET', path: '/api/redmine/profile' },
   { method: 'POST', path: '/api/redmine/profile/reload', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
   { method: 'POST', path: '/api/redmine/profile/acknowledge-drift', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'GET', path: '/api/redmine/sessions/:sid/branch-recommend' },
+  { method: 'POST', path: '/api/redmine/issues/:id/closeout/draft', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'POST', path: '/api/redmine/issues/:id/closeout/execute', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'POST', path: '/api/redmine/closeout/:operationId/abandon', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'GET', path: '/api/redmine/closeout/ledger' },
+  { method: 'DELETE', path: '/api/redmine/closeout/ledger' },
 ]);
 
 export const DSH_WEBSERVER_PREFIXES = Object.freeze(['/api/redmine', '/redmine-workbench']);

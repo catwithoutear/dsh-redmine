@@ -1464,6 +1464,67 @@ export class RedmineClient {
     }
   }
 
+  /**
+   * Lists the current user's raw time entries (filtered strictly by `entry.user.id === currentUser.id`)
+   * for closeout watermark capture and Step-1 timeout reconciliation.
+   * Fails closed (`UPSTREAM_PAGINATION_OVERFLOW`) if upstream pagination truncates results so
+   * watermark capture / reconciliation never misses entries silently.
+   */
+  async listMyTimeEntriesRaw({ issueId = null, fromYmd = '', toYmd = '', maxPages = 5 } = {}) {
+    this._ensureInstanceCacheBucket();
+    const currentUser = await this.getCurrentUser();
+    const params = new URLSearchParams({ user_id: 'me', sort: 'id:desc' });
+    if (issueId !== null && issueId !== undefined && issueId !== '') {
+      const iid = Number(issueId);
+      if (Number.isInteger(iid) && iid > 0) params.set('issue_id', String(iid));
+    }
+    if (fromYmd) params.set('from', String(fromYmd));
+    if (toYmd) params.set('to', String(toYmd));
+    const { items, truncated } = await this.paginateAll(`time_entries.json?${params.toString()}`, 'time_entries', {
+      pageSize: 100,
+      maxPages: Math.max(1, Math.min(10, Math.floor(Number(maxPages) || 5))),
+    });
+    if (truncated) {
+      throw new RedmineHttpError('工时记录超过安全分页上限，无法保证水位采集或超时对账完整性', {
+        statusCode: 502,
+        code: 'UPSTREAM_PAGINATION_OVERFLOW',
+      });
+    }
+    return items
+      .filter((entry) => Number(entry?.user?.id) === currentUser.id)
+      .map((entry) => ({
+        id: Number(entry.id),
+        userId: Number(entry.user?.id || currentUser.id),
+        issueId: Number(entry.issue?.id || 0),
+        spentOn: String(entry.spent_on || ''),
+        activityId: Number(entry.activity?.id || 0),
+        hours: Number(entry.hours || 0),
+        comments: String(entry.comments || ''),
+      }))
+      .filter((entry) => Number.isInteger(entry.id) && entry.id > 0);
+  }
+
+  /**
+   * Explicit compensation delete (`DELETE /time_entries/:id.json`) used ONLY when a user
+   * double-confirms abandoning a partially completed closeout operation.
+   */
+  async deleteTimeEntry(timeEntryId) {
+    const id = Number(timeEntryId);
+    if (typeof timeEntryId === 'boolean' || !Number.isInteger(id) || id <= 0) {
+      throw new RedmineHttpError(`非法的工时记录编号: ${String(timeEntryId)}`, {
+        statusCode: 400,
+        code: 'INVALID_PARAMS',
+      });
+    }
+    this.invalidateCaches();
+    try {
+      await this.requestJson(`time_entries/${id}.json`, { method: 'DELETE' });
+      return { deleted: true, timeEntryId: id };
+    } finally {
+      this.invalidateCaches();
+    }
+  }
+
   async uploadBinary(rawFilename, binaryBuffer, { maxBytes = 20 * 1024 * 1024 } = {}) {
     const safeFilename = sanitizeAttachmentFilename(rawFilename);
     const buf = Buffer.isBuffer(binaryBuffer) ? binaryBuffer : Buffer.from(binaryBuffer);
@@ -1757,6 +1818,83 @@ export class RedmineClient {
       if (Array.isArray(raw?.custom_fields)) this.rememberCustomFieldMeta(raw.custom_fields);
     }
     return items;
+  }
+
+  /**
+   * Strictly bounded single-page query (`limit <= 100`, NEVER paginates beyond 1 page)
+   * of recently updated open issues assigned to the current user, used for client-side
+   * branch matching when `branchFieldId` is not server-filterable (`filterable: false | 'unknown'`).
+   */
+  async listBoundedOpenAssignedIssues({ project = null, limit = 100 } = {}) {
+    this._ensureInstanceCacheBucket();
+    const effectiveLimit = Math.min(100, Math.max(1, Math.floor(Number(limit) || 100)));
+    const params = new URLSearchParams({
+      assigned_to_id: 'me',
+      status_id: 'open',
+      sort: 'updated_on:desc',
+      limit: String(effectiveLimit),
+    });
+    const hasProject =
+      project !== undefined && project !== null && (typeof project !== 'string' || project.trim() !== '');
+    if (hasProject) {
+      const resolved = await this.resolveProjectRef(project);
+      params.set('project_id', resolved.id > 0 ? String(resolved.id) : resolved.ref);
+    } else if (this.config.projectConfigured) {
+      const resolved = await this.resolveProjectRef(null);
+      if (resolved.id > 0 || resolved.ref) {
+        params.set('project_id', resolved.id > 0 ? String(resolved.id) : resolved.ref);
+      }
+    }
+    const { data } = await this.requestJson(`issues.json?${params.toString()}`);
+    const rawIssues = Array.isArray(data?.issues) ? data.issues.slice(0, effectiveLimit) : [];
+    for (const raw of rawIssues) {
+      if (raw?.author) this.rememberUser(raw.author);
+      if (raw?.assigned_to) this.rememberUser(raw.assigned_to);
+      if (Array.isArray(raw?.custom_fields)) this.rememberCustomFieldMeta(raw.custom_fields);
+    }
+    const totalCount = typeof data?.total_count === 'number' ? data.total_count : rawIssues.length;
+    return {
+      rawIssues,
+      totalCount,
+      scanLimit: effectiveLimit,
+      scanTruncated: totalCount > rawIssues.length,
+    };
+  }
+
+  /**
+   * Bounded server-filtered lookup by a confirmed-filterable (`filterable: true`) custom field.
+   */
+  async searchOpenIssuesByCustomField({ project = null, fieldId, value, limit = 20 } = {}) {
+    this._ensureInstanceCacheBucket();
+    const fid = Number(fieldId);
+    const val = String(value ?? '').trim();
+    if (!Number.isInteger(fid) || fid <= 0 || !val) return [];
+    const effectiveLimit = Math.min(50, Math.max(1, Math.floor(Number(limit) || 20)));
+    const params = new URLSearchParams({
+      status_id: 'open',
+      sort: 'updated_on:desc',
+      limit: String(effectiveLimit),
+    });
+    params.set(customFieldKey(fid), val);
+    const hasProject =
+      project !== undefined && project !== null && (typeof project !== 'string' || project.trim() !== '');
+    if (hasProject) {
+      const resolved = await this.resolveProjectRef(project);
+      params.set('project_id', resolved.id > 0 ? String(resolved.id) : resolved.ref);
+    } else if (this.config.projectConfigured) {
+      const resolved = await this.resolveProjectRef(null);
+      if (resolved.id > 0 || resolved.ref) {
+        params.set('project_id', resolved.id > 0 ? String(resolved.id) : resolved.ref);
+      }
+    }
+    const { data } = await this.requestJson(`issues.json?${params.toString()}`);
+    const rawIssues = Array.isArray(data?.issues) ? data.issues.slice(0, effectiveLimit) : [];
+    for (const raw of rawIssues) {
+      if (raw?.author) this.rememberUser(raw.author);
+      if (raw?.assigned_to) this.rememberUser(raw.assigned_to);
+      if (Array.isArray(raw?.custom_fields)) this.rememberCustomFieldMeta(raw.custom_fields);
+    }
+    return rawIssues;
   }
 }
 

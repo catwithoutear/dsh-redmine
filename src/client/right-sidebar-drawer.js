@@ -8,7 +8,7 @@ import {
   resolveEffectiveTheme,
 } from './constants.js';
 
-export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {}) {
+export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, DrawerCloseoutPanel } = {}) {
   const h = React.createElement;
   const SafeStyleSheet = StyleSheet || (() => null);
 
@@ -672,7 +672,19 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
                 onClick: () => setDrawerTab('actions'),
               },
               '状态与工时'
-            )
+            ),
+            DrawerCloseoutPanel &&
+              h(
+                'button',
+                {
+                  type: 'button',
+                  role: 'tab',
+                  className: 'rm-tab-btn',
+                  'aria-selected': String(drawerTab === 'closeout'),
+                  onClick: () => setDrawerTab('closeout'),
+                },
+                '结单动作包'
+              )
           ),
         detail &&
           drawerTab === 'overview' &&
@@ -700,6 +712,24 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
             onTsActivityChange: setTsActivityId,
             onTsCommentsChange: setTsComments,
             onCommitQuickTime: handleCommitQuickTime,
+          }),
+        detail &&
+          drawerTab === 'closeout' &&
+          DrawerCloseoutPanel &&
+          h(DrawerCloseoutPanel, {
+            key: detail.id,
+            detail,
+            sessionId,
+            timeTrackingEnabled,
+            onCompleted: (updatedIssue) => {
+              if (updatedIssue && Number(targetIssueRef.current) === Number(updatedIssue.id)) {
+                setDetail(updatedIssue);
+              }
+              if (sessionId) void sessionIssueStore.refresh(sessionId);
+            },
+            onNotify: (msg) => {
+              if (mountedRef.current) setNoticeMsg(msg);
+            },
           })
       ),
       h(

@@ -1,4 +1,4 @@
-// TypeScript contract definitions for dsh-redmine (v0.2.5 agent read-only tools + safe context injection)
+// TypeScript contract definitions for dsh-redmine (v0.2.6 branch auto-recommend + persistent 2-step safe closeout)
 
 export type WorkbenchThemeMode = 'auto' | 'light' | 'dark';
 export type AutoRefreshMinutes = 0 | 1 | 5 | 10 | 15;
@@ -692,6 +692,60 @@ export declare function wrapUntrustedPayload(
   options?: { maxTotalBytes?: number; preamble?: string }
 ): string;
 export declare const TRUST_BOUNDARY_NOTICE: string;
+
+export interface BranchRecommendationResponseDto {
+  branch: string;
+  workspaceRootPresent: boolean;
+  skippedReason: string | null;
+  scanBounded: boolean;
+  scanLimit: number;
+  scannedCount: number;
+  scanTruncated: boolean;
+  recommendations: Array<{
+    id: number;
+    projectId: number;
+    projectName?: string;
+    trackerName: string;
+    statusName: string;
+    statusLabelZh: string;
+    isClosed: boolean;
+    subject: string;
+    branch: string;
+    matchReason: 'branch_field_and_id' | 'branch_field' | 'branch_id_regex';
+    confidence: 'high';
+  }>;
+}
+
+export interface CloseoutLedgerRecordDto {
+  key: string;
+  operationId: string;
+  instanceBaseUrl: string;
+  issueId: number;
+  projectId: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  status: string;
+  watermarks: {
+    currentUserId: number;
+    preStepUpdatedOn: string;
+    preStepMaxTimeEntryId: number;
+    preStepLastJournalId: number;
+  };
+  step1: {
+    status: 'skipped' | 'pending' | 'uncertain' | 'succeeded' | 'failed' | 'compensated';
+    timeEntryId: number | null;
+    reconciled: boolean;
+    error: string | null;
+  };
+  step2: {
+    status: 'pending' | 'uncertain' | 'succeeded' | 'failed';
+    journalId: number | null;
+    reconciled: boolean;
+    silentlyDroppedFieldIds: number[];
+    warnings: string[];
+    error: string | null;
+  };
+}
 
 export declare const name: 'dsh-redmine';
 export declare const inject: string[];

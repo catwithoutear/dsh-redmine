@@ -73,6 +73,10 @@ A zero-runtime-dependency DeepSeek Harness (`0.3.x`) plugin integrating a generi
 | `GET` / `PUT` / `DELETE /api/redmine/credentials` | 管理本机 DSH 原生凭据存储（`dsh-redmine/default`） |
 | `GET` / `POST /api/redmine/update` | 检查并应用来自 `catwithoutear/dsh-plugins` 的在线更新 |
 | `GET /api/redmine/issues/:id/linked-mrs` / `POST /api/redmine/sessions/:sid/track-mr` | 关联 GitLab MR 发现与会话跟踪 |
+| `GET /api/redmine/sessions/:sid/branch-recommend` | 基于调用会话 `ctx.workingDirectory` 的本地 Git 分支推荐单据（非 filterable 字段限定 ≤ 100 条有界扫描） |
+| `POST /api/redmine/issues/:id/closeout/draft` / `execute` | 草拟并执行带客户端预检、水位采集与持久化账本的 2 步安全结单动作包 |
+| `POST /api/redmine/closeout/:operationId/abandon` | 放弃未完成结单（存在遗留工时时显式提示 `time_entry_id` 并提供二次确认补偿删除） |
+| `GET` / `DELETE /api/redmine/closeout/ledger` | 查看或手工清理持久化结单账本（存放在独立本地状态目录 `<DSH_HOME>/dsh-redmine/closeout-ledger.json`） |
 
 ## 安装与配置
 
@@ -96,7 +100,7 @@ npm test
 npm pack --ignore-scripts
 
 # 3. 通过 DSH 插件管理安装至 web profile（不要手工修改 ~/.dsh 配置）
-dsh plugin --profile web add ./dsh-redmine-0.2.5.tgz
+dsh plugin --profile web add ./dsh-redmine-0.2.6.tgz
 ```
 
 ### 配置项（Config `schemaVersion: 2`）

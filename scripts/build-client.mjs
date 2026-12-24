@@ -46,6 +46,7 @@ export const JS_SOURCES = [
   'src/client/settings-update-card.js',
   'src/client/settings-panel.js',
   'src/client/drawer-sections.js',
+  'src/client/drawer-closeout-panel.js',
   'src/client/right-sidebar-drawer.js',
   'src/client-entry.js',
 ];

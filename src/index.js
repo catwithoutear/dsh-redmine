@@ -32,6 +32,9 @@ import {
   evaluateProfileGuard,
   loadEnvProfileSync,
 } from './profile.js';
+import { BranchIssueRecommender, extractCandidateIssueIdsFromBranch } from './domain/branch-recommender.js';
+import { CloseoutLedgerStore } from './domain/closeout-ledger.js';
+import { CloseoutActionService } from './domain/closeout-service.js';
 import { DomainGuardrailService } from './domain/guardrail-service.js';
 import { HierarchyAggregator } from './domain/hierarchy-aggregator.js';
 import { TimesheetLedger } from './domain/timesheet-ledger.js';
@@ -116,6 +119,27 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
 
   const securityGuard = options.securityGuard || new RouteSecurityGuard(options.securityOptions);
   const forgeBridge = options.forgeBridge || new RedmineForgeBridge();
+  const branchRecommender =
+    options.branchRecommender ||
+    new BranchIssueRecommender({
+      client,
+      readCurrentBranchFn: options.readCurrentBranchFn,
+    });
+  const closeoutLedger =
+    options.closeoutLedger ||
+    new CloseoutLedgerStore({
+      ledgerPath: options.closeoutLedgerPath,
+      nowFn,
+    });
+  const closeoutService =
+    options.closeoutService ||
+    new CloseoutActionService({
+      guardrails,
+      ledger: closeoutLedger,
+      forgeBridge,
+      branchRecommender,
+      nowFn,
+    });
   const httpHandler = createRedmineHttpHandler({
     config,
     guardrails,
@@ -125,6 +149,8 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
     updaterActions: options.updaterActions || null,
     profileActions: options.profileActions || null,
     forgeBridge,
+    branchRecommender,
+    closeoutService,
     resolveSessionObject: options.resolveSessionObject || null,
     getSecretsToScrub: options.getSecretsToScrub || null,
     webRootDir: options.webRootDir,
@@ -156,6 +182,9 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
     projections,
     securityGuard,
     forgeBridge,
+    branchRecommender,
+    closeoutLedger,
+    closeoutService,
     httpHandler,
     toolBridge,
     tools,
@@ -412,6 +441,25 @@ function createUnconfiguredHttpHandler({
           res,
           200,
           { projection: projections._snapshotProjection(rec.projection) },
+          collectSecrets(reqSecrets)
+        );
+        return true;
+      }
+
+      if (/^\/api\/redmine\/sessions\/([^/]+)\/branch-recommend$/.test(parsedUrl.pathname) && method === 'GET') {
+        sendJson(
+          res,
+          200,
+          {
+            branch: '',
+            workspaceRootPresent: false,
+            skippedReason: 'not_configured',
+            scanBounded: false,
+            scanLimit: 100,
+            scannedCount: 0,
+            scanTruncated: false,
+            recommendations: [],
+          },
           collectSecrets(reqSecrets)
         );
         return true;
@@ -1057,6 +1105,10 @@ export {
   TransitionValidator,
   TimesheetLedger,
   TriageNoteStore,
+  BranchIssueRecommender,
+  extractCandidateIssueIdsFromBranch,
+  CloseoutLedgerStore,
+  CloseoutActionService,
   DomainGuardrailService,
   RouteSecurityGuard,
   RedmineProjectionService,
