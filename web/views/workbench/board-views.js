@@ -39,7 +39,7 @@ export function renderKanbanMarkup(state, filteredIssues) {
                               ${escapeHtml(iss.subject)}
                             </button>
                             <div class="rm-group" style="flex-wrap: wrap">
-                              ${iss.customFields.cf_56 ? `<span class="rm-code">${escapeHtml(iss.customFields.cf_56)}</span>` : ''}
+                              ${iss.customFields?.branch ? `<span class="rm-code">${escapeHtml(iss.customFields.branch)}</span>` : ''}
                               ${collabCount > 0 ? `<span class="rm-badge" data-tone="doing">+${collabCount} 人协作</span>` : ''}
                               ${
                                 (state.scope === 'watched' || state.scope === 'reported') &&
@@ -101,7 +101,7 @@ export function renderListTableMarkup(state, filteredIssues) {
                   ${escapeHtml(iss.subject)}
                 </button>
               </td>
-              <td class="rm-code">${escapeHtml(iss.customFields.cf_56 || '-')}</td>
+              <td class="rm-code">${escapeHtml(iss.customFields?.branch || '-')}</td>
               <td>${escapeHtml(iss.assignees.map((a) => a.name).join('、') || '-')}</td>
               <td class="rm-code">${iss.mySprintSpentHours}h / ${iss.issueTotalSpentHours}h</td>
             </tr>`
@@ -176,7 +176,7 @@ export function renderHierarchyTreegridMarkup(state) {
                   <td><span class="rm-badge" data-tone="${statusBadgeTone(iss.status)}">${escapeHtml(iss.status.displayLabelZh)}</span></td>
                   <td>
                     <span class="rm-badge" data-tone="${branchTone}">${escapeHtml(branchLabel)}</span>
-                    ${iss.customFields.cf_56 ? `<span class="rm-code">${escapeHtml(iss.customFields.cf_56)}</span>` : ''}
+                    ${iss.customFields?.branch ? `<span class="rm-code">${escapeHtml(iss.customFields.branch)}</span>` : ''}
                   </td>
                   <td>
                     ${

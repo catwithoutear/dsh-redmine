@@ -22,11 +22,13 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
     const [baseUrl, setBaseUrl] = React.useState(() => String(val.baseUrl ?? ''));
     const [apiKeyInput, setApiKeyInput] = React.useState('');
     const [hasStoredKey, setHasStoredKey] = React.useState(() => Boolean(val.apiKey));
-    const [projectId, setProjectId] = React.useState(() => String(val.defaultProjectId ?? 13));
-    const [projectKey, setProjectKey] = React.useState(() => String(val.defaultProjectKey ?? 'dbackup2'));
+    const [projectId, setProjectId] = React.useState(() => String(val.defaultProjectId ?? 0));
+    const [projectKey, setProjectKey] = React.useState(() => String(val.defaultProjectKey ?? ''));
     const [qaId, setQaId] = React.useState(() => String(val.defaultQaAssigneeId ?? 0));
     const [krokiBaseUrl, setKrokiBaseUrl] = React.useState(() => String(val.krokiBaseUrl ?? ''));
     const [defaultGitlabRepoUrl, setDefaultGitlabRepoUrl] = React.useState(() => String(val.defaultGitlabRepoUrl ?? ''));
+    const [textFormatting, setTextFormatting] = React.useState(() => String(val.textFormatting || 'auto'));
+    const [timezone, setTimezone] = React.useState(() => String(val.timezone ?? ''));
     const [allowInsecureTls, setAllowInsecureTls] = React.useState(() => Boolean(val.allowInsecureTls));
     const [themeMode, setThemeMode] = React.useState(() => normalizeClientThemeMode(val.theme));
     const [autoRefreshMinutes, setAutoRefreshMinutes] = React.useState(() =>
@@ -34,7 +36,7 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
     );
     const [desktopNotifications, setDesktopNotifications] = React.useState(() => Boolean(val.desktopNotifications));
     const [monToThu, setMonToThu] = React.useState(() => String(val.dailyQuota?.monToThuHours ?? 8));
-    const [friday, setFriday] = React.useState(() => String(val.dailyQuota?.fridayHours ?? 6));
+    const [friday, setFriday] = React.useState(() => String(val.dailyQuota?.fridayHours ?? 8));
     const [weekend, setWeekend] = React.useState(() => String(val.dailyQuota?.weekendHours ?? 0));
 
     const [credStorage, setCredStorage] = React.useState({
@@ -76,17 +78,19 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
 
     React.useEffect(() => {
       setBaseUrl(String(val.baseUrl ?? ''));
-      setProjectId(String(val.defaultProjectId ?? 13));
-      setProjectKey(String(val.defaultProjectKey ?? 'dbackup2'));
+      setProjectId(String(val.defaultProjectId ?? 0));
+      setProjectKey(String(val.defaultProjectKey ?? ''));
       setQaId(String(val.defaultQaAssigneeId ?? 0));
       setKrokiBaseUrl(String(val.krokiBaseUrl ?? ''));
       setDefaultGitlabRepoUrl(String(val.defaultGitlabRepoUrl ?? ''));
+      setTextFormatting(String(val.textFormatting || 'auto'));
+      setTimezone(String(val.timezone ?? ''));
       setAllowInsecureTls(Boolean(val.allowInsecureTls));
       setThemeMode(normalizeClientThemeMode(val.theme));
       setAutoRefreshMinutes(normalizeAutoRefreshMinutes(val.autoRefreshMinutes));
       setDesktopNotifications(Boolean(val.desktopNotifications));
       setMonToThu(String(val.dailyQuota?.monToThuHours ?? 8));
-      setFriday(String(val.dailyQuota?.fridayHours ?? 6));
+      setFriday(String(val.dailyQuota?.fridayHours ?? 8));
       setWeekend(String(val.dailyQuota?.weekendHours ?? 0));
     }, [
       val.baseUrl,
@@ -95,6 +99,8 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
       val.defaultQaAssigneeId,
       val.krokiBaseUrl,
       val.defaultGitlabRepoUrl,
+      val.textFormatting,
+      val.timezone,
       val.allowInsecureTls,
       val.theme,
       val.autoRefreshMinutes,
@@ -150,28 +156,32 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
       setSaving(true);
       setSaveMsg('');
       try {
-        const pidNum = Math.max(1, parseInt(projectId, 10) || 13);
+        const pidNum = Math.max(0, parseInt(projectId, 10) || 0);
         const qaNum = Math.max(0, parseInt(qaId, 10) || 0);
         const mth = parseNonNegativeNumber(monToThu, 8);
-        const fri = parseNonNegativeNumber(friday, 6);
+        const fri = parseNonNegativeNumber(friday, 8);
         const wk = parseNonNegativeNumber(weekend, 0);
         const normBaseUrl = baseUrl.trim();
-        const normProjectKey = projectKey.trim() || 'dbackup2';
+        const normProjectKey = projectKey.trim();
         const normKroki = krokiBaseUrl.trim();
         const normGitlabRepo = defaultGitlabRepoUrl.trim();
+        const normTextFormatting = textFormatting === 'textile' || textFormatting === 'markdown' ? textFormatting : 'auto';
+        const normTimezone = timezone.trim();
         const normTheme = normalizeClientThemeMode(themeMode);
         const normRefresh = normalizeAutoRefreshMinutes(autoRefreshMinutes);
         const normNotif = Boolean(desktopNotifications);
 
         const prevBaseUrl = String(val.baseUrl ?? '').trim();
-        const prevPid = Math.max(1, parseInt(String(val.defaultProjectId ?? 13), 10) || 13);
-        const prevProjectKey = String(val.defaultProjectKey ?? 'dbackup2').trim() || 'dbackup2';
+        const prevPid = Math.max(0, parseInt(String(val.defaultProjectId ?? 0), 10) || 0);
+        const prevProjectKey = String(val.defaultProjectKey ?? '').trim();
         const prevQa = Math.max(0, parseInt(String(val.defaultQaAssigneeId ?? 0), 10) || 0);
         const prevInsecure = Boolean(val.allowInsecureTls);
         const prevKroki = String(val.krokiBaseUrl ?? '').trim();
         const prevGitlabRepo = String(val.defaultGitlabRepoUrl ?? '').trim();
+        const prevTextFormatting = String(val.textFormatting || 'auto');
+        const prevTimezone = String(val.timezone ?? '').trim();
         const prevMth = parseNonNegativeNumber(val.dailyQuota?.monToThuHours ?? 8, 8);
-        const prevFri = parseNonNegativeNumber(val.dailyQuota?.fridayHours ?? 6, 6);
+        const prevFri = parseNonNegativeNumber(val.dailyQuota?.fridayHours ?? 8, 8);
         const prevWk = parseNonNegativeNumber(val.dailyQuota?.weekendHours ?? 0, 0);
 
         const hasNewApiKey = Boolean(apiKeyInput.trim());
@@ -184,6 +194,8 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
           Boolean(allowInsecureTls) !== prevInsecure ||
           normKroki !== prevKroki ||
           normGitlabRepo !== prevGitlabRepo ||
+          normTextFormatting !== prevTextFormatting ||
+          normTimezone !== prevTimezone ||
           mth !== prevMth ||
           fri !== prevFri ||
           wk !== prevWk;
@@ -225,6 +237,7 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
             }
           }
           if (writable && form) {
+            await form.set('schemaVersion', 2);
             await form.set('baseUrl', normBaseUrl);
             await form.set('defaultProjectId', pidNum);
             await form.set('defaultProjectKey', normProjectKey);
@@ -232,6 +245,8 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
             await form.set('allowInsecureTls', Boolean(allowInsecureTls));
             await form.set('krokiBaseUrl', normKroki);
             await form.set('defaultGitlabRepoUrl', normGitlabRepo);
+            await form.set('textFormatting', normTextFormatting);
+            await form.set('timezone', normTimezone);
             await form.set('dailyQuota', {
               monToThuHours: mth,
               fridayHours: fri,
@@ -354,7 +369,7 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
             className: 'rm-input',
             value: baseUrl,
             disabled: !writable || saving,
-            placeholder: 'https://redmine.scutech.com/redmine/',
+            placeholder: 'https://redmine.example.com/',
             onChange: (e) => setBaseUrl(e.target.value),
           }),
           h('span', { className: 'rm-settings-help' }, t('helpBaseUrl'))
@@ -396,7 +411,7 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
             h('input', {
               id: 'rm-cfg-pid',
               type: 'number',
-              min: 1,
+              min: 0,
               className: 'rm-input',
               value: projectId,
               disabled: !writable || saving,
@@ -457,7 +472,7 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
             className: 'rm-input',
             value: defaultGitlabRepoUrl,
             disabled: !writable || saving,
-            placeholder: 'https://gitlab.scutech.com/dbackup/dbackup2',
+            placeholder: 'https://gitlab.example.com/group/project',
             onChange: (e) => setDefaultGitlabRepoUrl(e.target.value),
           }),
           h('span', { className: 'rm-settings-help' }, t('helpGitlabRepo'))

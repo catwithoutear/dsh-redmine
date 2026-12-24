@@ -56,13 +56,12 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
     const [commentText, setCommentText] = React.useState('');
     const [submitting, setSubmitting] = React.useState(false);
     const [tsHours, setTsHours] = React.useState('1.0');
-    const [tsActivityId, setTsActivityId] = React.useState(27);
+    const [tsActivityId, setTsActivityId] = React.useState(0);
     const [tsComments, setTsComments] = React.useState('');
-    const [activities, setActivities] = React.useState([
-      { id: 27, name: '后端编码' },
-      { id: 34, name: '技术预研' },
-      { id: 17, name: '测试执行' },
-    ]);
+    const [activities, setActivities] = React.useState([]);
+    const [timeTrackingEnabled, setTimeTrackingEnabled] = React.useState(true);
+    const [activeDayYmd, setActiveDayYmd] = React.useState('');
+    const [bootstrapMeta, setBootstrapMeta] = React.useState(null);
     const [timerTick, setTimerTick] = React.useState(0);
     const [timerBusy, setTimerBusy] = React.useState(false);
     const mountedRef = React.useRef(true);
@@ -140,9 +139,19 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
           const [detailRes, bootRes] = await Promise.all([detailPromise, bootPromise]);
           if (!mountedRef.current || seq !== loadSeqRef.current) return;
           setDetail(detailRes?.issue || null);
+          if (bootRes) {
+            setBootstrapMeta(bootRes);
+            if (bootRes.capabilities && typeof bootRes.capabilities.timeTracking === 'boolean') {
+              setTimeTrackingEnabled(bootRes.capabilities.timeTracking);
+            }
+            if (bootRes.activeDaySummary?.spentOn) {
+              setActiveDayYmd(bootRes.activeDaySummary.spentOn);
+            }
+          }
           if (Array.isArray(bootRes?.activities) && bootRes.activities.length > 0) {
             activitiesLoadedRef.current = true;
             setActivities(bootRes.activities);
+            setTsActivityId((prev) => (prev > 0 ? prev : bootRes.activities[0].id));
           }
           const mrsRes = await api
             .getIssueLinkedMrs(issueId, {
@@ -346,15 +355,18 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
       setNoticeMsg('');
       try {
         const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
-        const d = new Date(Date.now() + 8 * 3600_000);
-        const spentOn = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+        const localNow = new Date();
+        const fallbackYmd = `${localNow.getFullYear()}-${String(localNow.getMonth() + 1).padStart(2, '0')}-${String(localNow.getDate()).padStart(2, '0')}`;
+        const spentOn = activeDayYmd || fallbackYmd;
+        const resolvedActId = Number(tsActivityId) || Number(activities[0]?.id) || 1;
         const res = await api.commitTimesheet({
           batchIdempotencyKey: `drawer-${reqIssueId}-${Date.now()}`,
           entries: [
             {
+              clientEntryId: `drawer-entry-${Date.now()}`,
               issueId: reqIssueId,
               hours: hrs,
-              activityId: Number(tsActivityId) || 27,
+              activityId: resolvedActId,
               spentOn,
               comments: tsComments.trim(),
             },
@@ -486,14 +498,14 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
           h(
             'div',
             { className: 'rm-group', style: { flexWrap: 'wrap' } },
-            detail.customFields?.cf_56 &&
+            detail.customFields?.branch &&
               h(
                 'button',
                 {
                   type: 'button',
                   className: 'rm-btn',
                   onClick: () => {
-                    const branch = detail.customFields.cf_56;
+                    const branch = detail.customFields.branch;
                     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
                       navigator.clipboard
                         .writeText(branch)
@@ -508,7 +520,7 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
                     }
                   },
                 },
-                `分支: ${detail.customFields.cf_56}`
+                `分支: ${detail.customFields.branch}`
               ),
             sessionId &&
               boundIssueId === detail.id &&
@@ -545,6 +557,24 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
       h(
         'div',
         { className: 'rm-drawer-body' },
+        bootstrapMeta?.onboarding?.showProfileUpgradeBanner &&
+          h(
+            'div',
+            { className: 'rm-banner-bar', role: 'status' },
+            '当前运行在通用标准 Redmine 模式；如所在实例含自定义字段或流转必填规则，可运行 probe-redmine-instance.mjs 生成并在设置页导入 Profile。',
+            onOpenSettings &&
+              h(
+                'button',
+                { type: 'button', className: 'rm-btn', style: { marginLeft: '8px' }, onClick: onOpenSettings },
+                '配置 Profile'
+              )
+          ),
+        bootstrapMeta?.profileGuard?.writeBlocked &&
+          h(
+            'div',
+            { className: 'rm-banner-bar', 'data-tone': 'danger', role: 'alert' },
+            bootstrapMeta.profileGuard.blockMessage || 'Profile 护栏已阻断写操作，请前往设置页检查。'
+          ),
         noticeMsg && h('div', { className: 'rm-banner-bar', role: 'status' }, noticeMsg),
         errorMsg &&
           h(
@@ -626,6 +656,7 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
           h(DrawerActionsTab, {
             detail,
             submitting,
+            timeTrackingEnabled,
             tsHours,
             tsActivityId,
             tsComments,

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { sanitizeAttachmentFilename } from './scutech-redmine-client.js';
+import { sanitizeAttachmentFilename } from './redmine-client.js';
 
 const ALLOWED_KROKI_TYPES = new Set(['mermaid', 'plantuml', 'graphviz', 'dot', 'ditaa']);
 // Null-prototype dictionary prevents prototype-chain lookups (`toString`, `constructor`, `__proto__`)
@@ -90,7 +90,7 @@ export function unescapeHtmlEntities(str) {
 }
 
 /**
- * Escapes `<pre><code>` block content following Scutech dbackup2 `obsidian-to-redmine-textile.lua` rules.
+ * Escapes `<pre><code>` block content following Redmine Textile code-block rules.
  */
 export function escapeRedmineCodeBlock(str) {
   return String(str ?? '')
@@ -497,7 +497,7 @@ export class TextileMacroCodec {
   }
 
   /**
-   * Converts Markdown (or mixed Markdown + Scutech Textile macros) into clean Scutech Redmine Textile.
+   * Converts Markdown (or mixed Markdown + Redmine Textile macros) into clean Redmine Textile.
    */
   markdownToTextile(rawMarkdown, { appendAiNote = false } = {}) {
     const cleanInput = OpaqueRegions.sanitizeInput(rawMarkdown).replace(/\r\n/g, '\n');
@@ -727,7 +727,7 @@ export class TextileMacroCodec {
   }
 
   /**
-   * Renders Scutech Redmine Textile into sanitized, XSS-safe HTML:
+   * Renders Redmine Textile into sanitized, XSS-safe HTML:
    * - Phase 1: Freeze `<pre><code>`, `<pre>`, `{{kroki(...)}}`, then single-line `<code>` blocks FIRST
    *   (tracking Phase-1 block tokens separately from inline tokens).
    * - Phase 2: Escape ALL remaining raw HTML characters (`<`, `>`, `&`, `"`, `'`) to guarantee zero XSS.

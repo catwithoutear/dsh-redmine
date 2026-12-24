@@ -46,7 +46,9 @@ export function renderWorkbenchModalMarkup(state) {
         <div class="rm-modal-backdrop" role="presentation">
           <div class="rm-modal" role="dialog" aria-modal="true" aria-labelledby="rm-ts-title" data-role="active-modal">
             <h2 id="rm-ts-title" style="margin: 0; font-size: 16px">待提交工时确认（创建后不可修改或删除）</h2>
-            <div>
+            ${
+              presets.length > 0
+                ? `<div>
               <div style="font-size: 12px; color: var(--rm-text-secondary); margin-bottom: 6px">常用公共事项快捷添加：</div>
               <div class="rm-group" style="flex-wrap: wrap">
                 ${presets
@@ -58,7 +60,9 @@ export function renderWorkbenchModalMarkup(state) {
                   )
                   .join('')}
               </div>
-            </div>
+            </div>`
+                : ''
+            }
 
             <div style="display: flex; flex-direction: column; gap: 8px">
               ${

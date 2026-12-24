@@ -29,8 +29,8 @@ jobs:
       - name: Check whitespace & diff hygiene
         run: git diff --check
 
-      - name: Run static DSH & UI token invariants gate
-        run: npm run check:dsh
+      - name: Run static DSH, UI token & sanitization gates
+        run: npm run check:dsh && npm run check:sanitized
 
       - name: Run probe redaction self-test
         run: npm run probe:self-test

@@ -1,11 +1,15 @@
 import {
-  CONTAINER_ISSUE_PRESETS,
-  DBACKUP2_TRACKERS,
-  VERIFIED_ACTIVITIES,
-  formatShanghaiDate,
+  formatDateInTimezone,
   isIssueStatusResolvedOrClosed,
   parseIsoDateStrict,
 } from '../constants.js';
+import {
+  DEFAULT_STANDARD_PROFILE,
+  evaluateProfileGuard,
+  findSubissueTemplate,
+  getBranchFieldId,
+  getMultiAssigneeFieldId,
+} from '../profile.js';
 import { HierarchyAggregator, normalizeIssueRelations } from './hierarchy-aggregator.js';
 import { DomainValidationError, TransitionValidator } from './transition-validator.js';
 import { TimesheetLedger } from './timesheet-ledger.js';
@@ -15,15 +19,15 @@ const VALID_SCOPES = new Set(['sole', 'collab', 'watched', 'reported', 'all']);
 const VALID_STATUS_COLUMNS = new Set(['todo', 'doing', 'review', 'done']);
 const ACTIVITY_DIGEST_TTL_MS = 45_000;
 
-function extractFirstWikiLink(textile) {
-  const match = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/.exec(String(textile || ''));
+function extractFirstWikiLink(text) {
+  const match = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/.exec(String(text || ''));
   return match ? match[1].trim() : null;
 }
 
 export class DomainGuardrailService {
   /**
    * @param {{
-   *   client: import('../adapters/scutech-redmine-client.js').ScutechRedmineClient,
+   *   client: import('../adapters/redmine-client.js').RedmineClient,
    *   codec: import('../adapters/textile-macro-codec.js').TextileMacroCodec,
    *   hierarchyAggregator?: HierarchyAggregator,
    *   transitionValidator?: TransitionValidator,
@@ -38,16 +42,105 @@ export class DomainGuardrailService {
     this.nowFn = deps.nowFn || (() => Date.now());
     this.getTheme = typeof deps.getTheme === 'function' ? deps.getTheme : () => this.client.config.theme || 'auto';
     this.getLiveMeta = typeof deps.getLiveMeta === 'function' ? deps.getLiveMeta : () => ({});
+    this._acknowledgedDriftKey = '';
+    const assertWriteAllowed = () => this.assertProfileWriteAllowed();
+
     this.hierarchy = deps.hierarchyAggregator || new HierarchyAggregator(this.client);
-    this.transitions = deps.transitionValidator || new TransitionValidator(this.client, this.codec);
-    this.timesheet = deps.timesheetLedger || new TimesheetLedger(this.client, { nowFn: this.nowFn });
+    this.transitions =
+      deps.transitionValidator ||
+      new TransitionValidator(this.client, this.codec, { assertProfileWriteAllowed: assertWriteAllowed });
+    if (deps.transitionValidator) {
+      deps.transitionValidator.assertProfileWriteAllowed = assertWriteAllowed;
+    }
+    this.timesheet =
+      deps.timesheetLedger ||
+      new TimesheetLedger(this.client, { nowFn: this.nowFn, assertProfileWriteAllowed: assertWriteAllowed });
+    if (deps.timesheetLedger) {
+      deps.timesheetLedger.assertProfileWriteAllowed = assertWriteAllowed;
+    }
     this.triageNotes = deps.triageNoteStore || new TriageNoteStore();
 
-    this._recentHoursCache = null; // { expiresAt, map: Map<number, number> }
+    this._recentHoursCache = null;
     this._inFlightHoursPromise = null;
     this._hoursCacheEpoch = 0;
     this._activityDigestCache = new Map();
     this._inFlightDigest = new Map();
+  }
+
+  getProfileGuard() {
+    const profileState = this.client.config.profileState || {
+      source: 'builtin-default',
+      locked: false,
+      envPath: '',
+      valid: true,
+      failClosed: false,
+      error: '',
+    };
+    return evaluateProfileGuard({
+      profileState: {
+        ...profileState,
+        profile: this.client.profile || DEFAULT_STANDARD_PROFILE,
+      },
+      configBaseUrl: this.client.config.baseUrl,
+      observedFieldsById: this.client.getObservedCustomFieldsMap(),
+      acknowledgedDriftKey: this._acknowledgedDriftKey,
+    });
+  }
+
+  getProfileStatus() {
+    const guard = this.getProfileGuard();
+    return {
+      profile: this.client.profile || DEFAULT_STANDARD_PROFILE,
+      ...guard,
+    };
+  }
+
+  acknowledgeProfileDrift(fingerprint) {
+    const guard = this.getProfileGuard();
+    if (guard.failClosed || guard.instanceUrlMismatch) {
+      throw new DomainValidationError(guard.blockMessage || '当前 Profile 处于硬阻断状态，无法通过会话确认绕过。', {
+        statusCode: 409,
+        code: guard.blockCode || 'PROFILE_HARD_BLOCKED',
+      });
+    }
+    const fp = typeof fingerprint === 'string' ? fingerprint.trim() : '';
+    if (!guard.driftFingerprint) {
+      return { acknowledged: true, driftFingerprint: '', ...this.getProfileStatus() };
+    }
+    if (fp && fp !== guard.driftFingerprint) {
+      throw new DomainValidationError('字段漂移指纹已变化，请刷新后重新确认。', {
+        statusCode: 409,
+        code: 'STALE_DRIFT_FINGERPRINT',
+      });
+    }
+    this._acknowledgedDriftKey = guard.driftFingerprint;
+    return { acknowledged: true, ...this.getProfileStatus() };
+  }
+
+  assertProfileWriteAllowed() {
+    const guard = this.getProfileGuard();
+    if (guard.writeBlocked) {
+      throw new DomainValidationError(guard.blockMessage || '当前 Profile 护栏阻断写操作', {
+        statusCode: 409,
+        code: guard.blockCode || 'PROFILE_WRITE_BLOCKED',
+        payload: {
+          code: guard.blockCode || 'PROFILE_WRITE_BLOCKED',
+          message: guard.blockMessage || '当前 Profile 护栏阻断写操作',
+          profileGuard: guard,
+        },
+      });
+    }
+  }
+
+  async assertTimeTrackingEnabled() {
+    if (!this.client.config.projectConfigured) return;
+    const meta = await this.client.getProjectMetadata();
+    if (meta && meta.hasTimeTracking === false) {
+      throw new DomainValidationError('当前 Redmine 项目未启用工时追踪（time_tracking）模块。', {
+        statusCode: 403,
+        code: 'TIME_TRACKING_DISABLED',
+      });
+    }
   }
 
   invalidateHoursCache() {
@@ -66,8 +159,9 @@ export class DomainGuardrailService {
     }
 
     const startEpoch = this._hoursCacheEpoch;
-    const toYmd = formatShanghaiDate(now);
-    const fromYmd = formatShanghaiDate(now - 28 * 86_400_000);
+    const tz = this.client.config.timezone;
+    const toYmd = formatDateInTimezone(now, tz);
+    const fromYmd = formatDateInTimezone(now - 28 * 86_400_000, tz);
     const inflight = (async () => {
       const map = new Map();
       let fetchFailed = false;
@@ -79,7 +173,6 @@ export class DomainGuardrailService {
           }
         }
       } catch {
-        // Non-fatal on list summary if time_entries endpoint temporarily degrades; do NOT cache degraded empty map
         fetchFailed = true;
       }
       if (!fetchFailed && this._hoursCacheEpoch === startEpoch) {
@@ -101,8 +194,29 @@ export class DomainGuardrailService {
     }
   }
 
+  _buildOnboardingState(liveMeta = {}) {
+    const profileSource = this.client.config.profileState?.source || 'builtin-default';
+    const hasBaseUrl = Boolean(this.client.config.baseUrl);
+    const hasStoredCred = Boolean(liveMeta?.credentialStorage?.hasStoredRecord || this.client.config.apiKey);
+    const needsProfileHint =
+      (hasBaseUrl && profileSource === 'builtin-default') ||
+      (hasStoredCred && (!hasBaseUrl || profileSource === 'builtin-default'));
+    return {
+      showProfileUpgradeBanner: needsProfileHint,
+      missingBaseUrl: !hasBaseUrl,
+      projectConfigured: Boolean(this.client.config.projectConfigured),
+      profileSource,
+      probeHintCommand: 'node scripts/probe-redmine-instance.mjs --base-url <REDMINE_URL> --project <PROJECT_ID> --emit-profile',
+    };
+  }
+
+  async listProjects({ forceRefresh = false } = {}) {
+    return await this.client.listProjects({ forceRefresh });
+  }
+
   async getBootstrap({ activeDay, includeClosedVersions = false } = {}) {
-    const dayYmd = activeDay ? String(activeDay).trim() : formatShanghaiDate(this.nowFn());
+    const tz = this.client.config.timezone;
+    const dayYmd = activeDay ? String(activeDay).trim() : formatDateInTimezone(this.nowFn(), tz);
     if (!parseIsoDateStrict(dayYmd).valid) {
       throw new DomainValidationError(`非法日期参数: ${activeDay}`, {
         statusCode: 400,
@@ -110,33 +224,97 @@ export class DomainGuardrailService {
       });
     }
 
-    const [currentUser, versionInfo, trackers, statuses, dayRange] = await Promise.all([
+    const liveMeta = this.getLiveMeta() || {};
+    const profile = this.client.profile || DEFAULT_STANDARD_PROFILE;
+
+    // First-run zero-config mode: baseUrl + apiKey ready, but default project not yet chosen
+    if (!this.client.config.projectConfigured) {
+      const [currentUser, availableProjects, statuses] = await Promise.all([
+        this.client.getCurrentUser(),
+        this.client.listProjects().catch(() => []),
+        this.client.getIssueStatuses(),
+      ]);
+      const profileGuard = this.getProfileGuard();
+      return {
+        configured: true,
+        projectConfigured: false,
+        configSource: this.client.config.configSource || 'settings',
+        baseUrl: this.client.config.baseUrl,
+        theme: this.getTheme(),
+        timezone: tz,
+        textFormatting: this.client.config.textFormatting || 'auto',
+        autoRefreshMinutes: liveMeta.autoRefreshMinutes ?? this.client.config.autoRefreshMinutes ?? 5,
+        desktopNotifications: liveMeta.desktopNotifications ?? Boolean(this.client.config.desktopNotifications),
+        ...(liveMeta.pluginVersion ? { pluginVersion: liveMeta.pluginVersion } : {}),
+        ...(liveMeta.credentialStorage ? { credentialStorage: liveMeta.credentialStorage } : {}),
+        currentUser,
+        availableProjects,
+        openVersions: [],
+        archivedVersionsCount: 0,
+        trackers: [],
+        statuses,
+        activities: [],
+        enabledModules: null,
+        capabilities: {
+          timeTracking: false,
+          hasBranchField: Boolean(getBranchFieldId(profile)),
+          hasMultiAssigneeField: Boolean(getMultiAssigneeFieldId(profile)),
+          hasTestSubissueTemplate: Boolean(findSubissueTemplate(profile, 'test')),
+        },
+        containerIssues: [...(profile.containerIssues || [])],
+        profileGuard,
+        onboarding: this._buildOnboardingState(liveMeta),
+        activeDaySummary: null,
+      };
+    }
+
+    const [currentUser, projectMeta, versionInfo, statuses] = await Promise.all([
       this.client.getCurrentUser(),
+      this.client.getProjectMetadata(),
       this.client.getProjectVersions(),
-      this.client.getProjectTrackers(),
       this.client.getIssueStatuses(),
-      this.timesheet.getTimesheetRange(dayYmd, dayYmd),
     ]);
 
-    const liveMeta = this.getLiveMeta() || {};
+    const dayRange = projectMeta.hasTimeTracking
+      ? await this.timesheet.getTimesheetRange(dayYmd, dayYmd, { activities: projectMeta.activities }).catch(() => null)
+      : null;
+
+    const profileGuard = this.getProfileGuard();
     return {
       configured: true,
+      projectConfigured: true,
       configSource: this.client.config.configSource || 'settings',
       baseUrl: this.client.config.baseUrl,
       theme: this.getTheme(),
+      timezone: tz,
+      textFormatting: this.client.config.textFormatting || 'auto',
       autoRefreshMinutes: liveMeta.autoRefreshMinutes ?? this.client.config.autoRefreshMinutes ?? 5,
       desktopNotifications: liveMeta.desktopNotifications ?? Boolean(this.client.config.desktopNotifications),
       ...(liveMeta.pluginVersion ? { pluginVersion: liveMeta.pluginVersion } : {}),
       ...(liveMeta.credentialStorage ? { credentialStorage: liveMeta.credentialStorage } : {}),
+      project: {
+        id: projectMeta.id,
+        identifier: projectMeta.identifier,
+        name: projectMeta.name,
+      },
       currentUser,
       openVersions: versionInfo.openVersions,
       archivedVersionsCount: versionInfo.archivedVersionsCount,
       ...(includeClosedVersions ? { allVersions: versionInfo.allVersions } : {}),
-      trackers,
+      trackers: projectMeta.trackers,
       statuses,
-      activities: [...VERIFIED_ACTIVITIES],
-      containerIssues: [...CONTAINER_ISSUE_PRESETS],
-      activeDaySummary: dayRange.days[0],
+      activities: projectMeta.activities,
+      enabledModules: projectMeta.enabledModules,
+      capabilities: {
+        timeTracking: projectMeta.hasTimeTracking,
+        hasBranchField: Boolean(getBranchFieldId(profile)),
+        hasMultiAssigneeField: Boolean(getMultiAssigneeFieldId(profile)),
+        hasTestSubissueTemplate: Boolean(findSubissueTemplate(profile, 'test')),
+      },
+      containerIssues: [...(profile.containerIssues || [])],
+      profileGuard,
+      onboarding: this._buildOnboardingState(liveMeta),
+      activeDaySummary: dayRange ? dayRange.days[0] : null,
     };
   }
 
@@ -159,10 +337,6 @@ export class DomainGuardrailService {
     return false;
   }
 
-  /**
-   * Lists sprint issues, filters unindexed `cf_*` in memory, derives single-source `trackerCounts` & `sprintProgress` (`INV-2`),
-   * and optionally constructs the bounded `parent_id` spanning forest (`INV-5`).
-   */
   async listIssues({
     versionId = 'all',
     scope = 'sole',
@@ -195,8 +369,16 @@ export class DomainGuardrailService {
       });
     }
 
-    const [currentUser, pool, myHoursByIssue] = await Promise.all([
+    if (!this.client.config.projectConfigured) {
+      throw new DomainValidationError('尚未选定默认 Redmine 项目，请先在工作台首屏或设置页选择项目。', {
+        statusCode: 400,
+        code: 'PROJECT_NOT_CONFIGURED',
+      });
+    }
+
+    const [currentUser, projectMeta, pool, myHoursByIssue] = await Promise.all([
       this.client.getCurrentUser(),
+      this.client.getProjectMetadata(),
       this.client.fetchSprintIssuePool({
         versionId,
         scope,
@@ -227,14 +409,11 @@ export class DomainGuardrailService {
       currentUserId: currentUser.id,
       myHoursByIssue,
       buildHierarchy: Boolean(includeHierarchy),
-      expandChildrenForIds: includeHierarchy
-        ? filteredRaw.slice(0, 8).map((iss) => Number(iss.id))
-        : [],
+      expandChildrenForIds: includeHierarchy ? filteredRaw.slice(0, 8).map((iss) => Number(iss.id)) : [],
     });
 
-    // Single-source-of-truth counts derived strictly from `hydrated.issues` (`INV-2`)
     const trackerCounts = { 0: hydrated.issues.length };
-    for (const t of DBACKUP2_TRACKERS) {
+    for (const t of projectMeta.trackers || []) {
       trackerCounts[t.id] = 0;
     }
     let doneCount = 0;
@@ -259,17 +438,19 @@ export class DomainGuardrailService {
     };
   }
 
-  /**
-   * Single-flight coalesced, 45s-cached incremental activity digest across assigned/watched/reported issues.
-   * Excludes updates whose latest journal entry was authored by `currentUser.id` to avoid self-notification noise.
-   */
   async getActivityDigest({ since = '' } = {}) {
+    if (!this.client.config.projectConfigured) {
+      throw new DomainValidationError('尚未选定默认 Redmine 项目，请先在工作台首屏或设置页选择项目。', {
+        statusCode: 400,
+        code: 'PROJECT_NOT_CONFIGURED',
+      });
+    }
     const now = this.nowFn();
     const serverTimeIso = new Date(now).toISOString();
     const trimmedSince = String(since || '').trim();
     const parsedSinceMs = trimmedSince ? Date.parse(trimmedSince) : NaN;
     const effectiveSinceMs = Number.isFinite(parsedSinceMs) ? parsedSinceMs : now - 24 * 3600_000;
-    const sinceYmd = formatShanghaiDate(effectiveSinceMs - 86_400_000);
+    const sinceYmd = formatDateInTimezone(effectiveSinceMs - 86_400_000, this.client.config.timezone);
     const cacheKey = `${sinceYmd}:${Number.isFinite(parsedSinceMs) ? Math.floor(parsedSinceMs / 1000) : 'init'}`;
 
     const cached = this._activityDigestCache.get(cacheKey);
@@ -387,6 +568,14 @@ export class DomainGuardrailService {
     }
   }
 
+  async _renderReadText(rawText, attachments) {
+    const format = this.client.config.textFormatting || 'auto';
+    if (typeof this.codec.renderRichText === 'function') {
+      return await this.codec.renderRichText(rawText, { format, attachments });
+    }
+    return await this.codec.renderTextileToSafeHtml(rawText, { attachments });
+  }
+
   async _hydrateRawDetail(rawIssue, { wikiPage, includeWiki = false, workspaceRoot = null } = {}) {
     const [currentUser, myHoursByIssue] = await Promise.all([
       this.client.getCurrentUser(),
@@ -396,7 +585,6 @@ export class DomainGuardrailService {
 
     const summary = this.client.mapRawIssueToSummary(rawIssue, currentUser.id, myHoursByIssue);
 
-    // Hydrate external relation targets so `isResolved` and `targetSubject` are accurate
     const summaryById = new Map([[summary.id, summary]]);
     if (Array.isArray(rawIssue.relations) && rawIssue.relations.length > 0) {
       const targetIds = [];
@@ -428,14 +616,14 @@ export class DomainGuardrailService {
       : [];
 
     const rawDescriptionTextile = String(rawIssue.description || '');
-    const descRendered = await this.codec.renderTextileToSafeHtml(rawDescriptionTextile, { attachments });
+    const descRendered = await this._renderReadText(rawDescriptionTextile, attachments);
 
     const rawJournals = Array.isArray(rawIssue.journals) ? rawIssue.journals : [];
     const journals = await Promise.all(
       rawJournals.map(async (j) => {
         const rawNotes = String(j.notes || '');
         const rendered = rawNotes.trim()
-          ? await this.codec.renderTextileToSafeHtml(rawNotes, { attachments })
+          ? await this._renderReadText(rawNotes, attachments)
           : { renderedHtml: '' };
         const propertyChanges = Array.isArray(j.details)
           ? j.details.map((d) => ({
@@ -473,9 +661,7 @@ export class DomainGuardrailService {
       try {
         const wp = await this.client.getWikiPage(targetWikiTitle);
         if (wp) {
-          const wikiRender = await this.codec.renderTextileToSafeHtml(wp.rawTextile, {
-            attachments: wp.attachments || [],
-          });
+          const wikiRender = await this._renderReadText(wp.rawTextile, wp.attachments || []);
           linkedWiki = {
             ...wp,
             renderedHtml: wikiRender.renderedHtml,
@@ -492,7 +678,7 @@ export class DomainGuardrailService {
       ...summary,
       rawDescriptionTextile,
       renderedDescriptionHtml: descRendered.renderedHtml,
-      krokiFallbackBlocks: descRendered.krokiFallbackBlocks,
+      krokiFallbackBlocks: descRendered.krokiFallbackBlocks || [],
       attachments,
       journals,
       allowedStatuses,
@@ -539,7 +725,11 @@ export class DomainGuardrailService {
         code: 'INVALID_PARAMS',
       });
     }
-    const textile = this.codec.markdownToTextile(md, { appendAiNote });
+    const textFormatting = this.client.config.textFormatting || 'auto';
+    const formatted =
+      typeof this.codec.formatOutgoingText === 'function'
+        ? this.codec.formatOutgoingText(md, { textFormatting, appendAiNote })
+        : { text: this.codec.markdownToTextile(md, { appendAiNote }), formatUsed: 'textile', formatWarning: '' };
     const updatedIssue = await this.updateIssue(
       issueId,
       { commentMd: md, appendAiNote },
@@ -551,7 +741,10 @@ export class DomainGuardrailService {
         : null;
     return {
       journalId: lastJournal ? lastJournal.id : 0,
-      textile,
+      textile: formatted.text,
+      formattedText: formatted.text,
+      formatUsed: formatted.formatUsed,
+      ...(formatted.formatWarning ? { formatWarning: formatted.formatWarning } : {}),
       issue: updatedIssue,
     };
   }
@@ -559,10 +752,7 @@ export class DomainGuardrailService {
   async createTestSubissue(parentIssueId, body = {}, { workspaceRoot = null } = {}) {
     return await this.transitions.createTestSubissueGuarded({
       parentIssueId,
-      subject: body.subject,
-      cf_56: body.cf_56,
-      cf_127: body.cf_127,
-      assigneeId: body.assigneeId,
+      ...body,
       hydrateDetailFn: (raw) => this._hydrateRawDetail(raw, { workspaceRoot }),
     });
   }
@@ -593,22 +783,32 @@ export class DomainGuardrailService {
     }
     return await this.codec.previewMarkdown(md, {
       appendAiNote: Boolean(body.appendAiNote ?? false),
+      textFormatting: this.client.config.textFormatting || 'auto',
     });
   }
 
   async getTimesheet(fromYmd, toYmd) {
+    await this.assertTimeTrackingEnabled();
     let candidateIssues = [];
+    let activities = [];
     try {
-      const currentUser = await this.client.getCurrentUser();
-      const pool = await this.client.fetchSprintIssuePool({ versionId: 'all', scope: 'collab' });
-      candidateIssues = pool.rawIssues.map((r) => this.client.mapRawIssueToSummary(r, currentUser.id));
+      const [currentUser, projectMeta] = await Promise.all([
+        this.client.getCurrentUser(),
+        this.client.config.projectConfigured ? this.client.getProjectMetadata() : Promise.resolve(null),
+      ]);
+      activities = projectMeta?.activities || [];
+      if (this.client.config.projectConfigured) {
+        const pool = await this.client.fetchSprintIssuePool({ versionId: 'all', scope: 'collab' });
+        candidateIssues = pool.rawIssues.map((r) => this.client.mapRawIssueToSummary(r, currentUser.id));
+      }
     } catch {
-      // Optional enrichment for issue subjects & backfill suggestion
+      // Optional enrichment
     }
-    return await this.timesheet.getTimesheetRange(fromYmd, toYmd, { candidateIssues });
+    return await this.timesheet.getTimesheetRange(fromYmd, toYmd, { candidateIssues, activities });
   }
 
   async commitTimesheet(body = {}) {
+    await this.assertTimeTrackingEnabled();
     const res = await this.timesheet.commitTimesheetBatch({
       batchIdempotencyKey: body.batchIdempotencyKey,
       allowOverQuota: Boolean(body.allowOverQuota ?? false),

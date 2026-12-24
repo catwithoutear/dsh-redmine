@@ -401,23 +401,26 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
     case 'stage-issue-hour': {
       const d = wb.state.activeDetail;
       if (!d) return;
+      const defaultActId = wb.state.bootstrap?.activities?.[0]?.id || 1;
       wb.stageTimesheetEntry({
         issueId: d.id,
         subject: d.subject,
         hours: 2.0,
-        activityId: d.tracker.id === 5 ? 17 : 27,
+        activityId: defaultActId,
       });
       return;
     }
 
-    case 'add-preset-entry':
+    case 'add-preset-entry': {
+      const fallbackActId = wb.state.bootstrap?.activities?.[0]?.id || 1;
       wb.stageTimesheetEntry({
         issueId: Number(targetEl.getAttribute('data-issue-id')),
         subject: targetEl.getAttribute('data-title') || '',
         hours: Number(targetEl.getAttribute('data-hours') || 1.0),
-        activityId: Number(targetEl.getAttribute('data-activity-id') || 34),
+        activityId: Number(targetEl.getAttribute('data-activity-id') || fallbackActId),
       });
       return;
+    }
 
     case 'remove-staged-entry': {
       const idx = Number(targetEl.getAttribute('data-index'));

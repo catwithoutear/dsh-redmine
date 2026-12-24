@@ -361,12 +361,12 @@ export class RedmineForgeBridge {
 
   /**
    * Resolves linked GitLab MRs across 3 sources (explicit URLs in description/journals,
-   * session-tracked MRs in `ctx.forgeSession`, and `cf_56` branch lookup via `ctx.forge.findByHead`).
+   * session-tracked MRs in `ctx.forgeSession`, and branch custom-field lookup via `ctx.forge.findByHead`).
    * Never throws on Forge/glab outages so Redmine issue views always succeed.
    */
   async resolveLinkedMergeRequests({ issueDetail, session = null, workspaceRoot = null, signal = undefined }) {
     const issueId = Number(issueDetail?.id || 0);
-    const cf56 = String(issueDetail?.customFields?.cf_56 || '').trim();
+    const branchName = String(issueDetail?.customFields?.branch || '').trim();
     const forge = this.getForge();
     const forgeSession = this.getForgeSession();
 
@@ -450,7 +450,7 @@ export class RedmineForgeBridge {
             const mentionedIds = extractRedmineIssueIdsFromText(`${titleText} ${headBranch}`);
             const matchesIssue =
               (issueId > 0 && mentionedIds.includes(issueId)) ||
-              (Boolean(cf56) && headBranch === cf56) ||
+              (Boolean(branchName) && headBranch === branchName) ||
               byUrl.has(canonical);
             if (matchesIssue) {
               registerCandidate({
@@ -487,16 +487,16 @@ export class RedmineForgeBridge {
 
     const { forgeState, forgeHint } = await this._checkReadiness(forge, hostHint, signal);
 
-    // Source 3: Branch lookup via `ctx.forge.findByHead(repo, cf_56)` when forge is ready
+    // Source 3: Branch lookup via `ctx.forge.findByHead(repo, branchName)` when forge is ready
     if (
       forge &&
       forgeState === 'ready' &&
       repo &&
-      cf56 &&
-      !PROTECTED_BRANCHES.has(cf56.toLowerCase()) &&
+      branchName &&
+      !PROTECTED_BRANCHES.has(branchName.toLowerCase()) &&
       typeof forge.findByHead === 'function'
     ) {
-      const refs = await this._findByHeadCached(forge, repo, cf56, signal);
+      const refs = await this._findByHeadCached(forge, repo, branchName, signal);
       for (const item of refs) {
         const ref = item?.ref || item;
         let url = typeof item?.url === 'string' ? item.url : '';
@@ -561,7 +561,7 @@ export class RedmineForgeBridge {
         title: String(snap?.title || (rec.iid ? `!${rec.iid}` : rec.url)),
         state: typeof snap?.state === 'string' ? snap.state : null,
         draft: Boolean(snap?.draft),
-        headBranch: String(snap?.headBranch || (rec.sources.includes('branch') ? cf56 : '')),
+        headBranch: String(snap?.headBranch || (rec.sources.includes('branch') ? branchName : '')),
         baseBranch: String(snap?.baseBranch || ''),
         mergeability: typeof snap?.mergeability === 'string' ? snap.mergeability : null,
         mergeReady: Boolean(snap?.mergeReady),
@@ -578,7 +578,7 @@ export class RedmineForgeBridge {
 
     return {
       issueId,
-      cf_56: cf56,
+      branch: branchName,
       forgeState: items.length === 0 && forgeState === 'ready' ? 'none' : forgeState,
       forgeHint,
       items,

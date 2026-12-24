@@ -24,12 +24,12 @@ const DIRECTIONAL_INVERSE = Object.freeze({
   relates: 'relates',
 });
 
-export function createInaccessibleIssueSummary(issueId, defaultProjectId = 13) {
+export function createInaccessibleIssueSummary(issueId, defaultProjectId = 0) {
   return {
     id: Number(issueId),
     isAccessible: false,
     projectId: defaultProjectId,
-    tracker: { id: 6, name: 'Task' },
+    tracker: { id: 0, name: 'Task' },
     subject: `单据 #${issueId}（无访问权限）`,
     status: {
       id: 0,
@@ -43,15 +43,10 @@ export function createInaccessibleIssueSummary(issueId, defaultProjectId = 13) {
     assignees: [],
     parentId: null,
     customFields: {
-      cf_56: '',
-      cf_90: '',
-      cf_106: [],
-      cf_127: '',
-      cf_137: '',
-      cf_142: '',
-      cf_143: '',
-      cf_144: '',
-      cf_146: '',
+      branch: '',
+      multiAssigneeIds: [],
+      byId: {},
+      extraFields: {},
     },
     relations: [],
     mySprintSpentHours: 0,
@@ -132,8 +127,8 @@ export function evaluateBranchAlignment(issueSummary, parentSummary) {
   if (!parentSummary || !parentSummary.isAccessible) {
     return { state: 'unknown', canSyncFromParent: false };
   }
-  const parentBranch = String(parentSummary.customFields?.cf_56 || '').trim();
-  const ownBranch = String(issueSummary.customFields?.cf_56 || '').trim();
+  const parentBranch = String(parentSummary.customFields?.branch || '').trim();
+  const ownBranch = String(issueSummary.customFields?.branch || '').trim();
 
   if (!parentBranch) {
     return {
@@ -175,7 +170,7 @@ export function evaluateBranchAlignment(issueSummary, parentSummary) {
 
 export class HierarchyAggregator {
   /**
-   * @param {import('../adapters/scutech-redmine-client.js').ScutechRedmineClient} client
+   * @param {import('../adapters/redmine-client.js').RedmineClient} client
    * @param {{ maxDepth?: number, maxNodes?: number }} [limits]
    */
   constructor(client, limits = {}) {

@@ -2,7 +2,7 @@
   "name": "dsh-redmine",
   "version": "0.2.2",
   "private": true,
-  "description": "Scutech Redmine (DBackup / dbackup2) dual-mode workbench, protocol guardrails, and conversational agent tools for DeepSeek Harness 0.3.x",
+  "description": "Generic Redmine dual-mode workbench, customizable Profile v2 guardrails, right-sidebar drawer, and conversational agent tools for DeepSeek Harness 0.3.x",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/catwithoutear/dsh-redmine.git"
@@ -51,9 +51,10 @@
     "build:client": "node scripts/build-client.mjs",
     "test": "node --test test/*.test.js",
     "test:e2e": "node test/browser/workbench-e2e.mjs",
-    "probe": "node scripts/probe-scutech-instance.mjs",
-    "probe:self-test": "node scripts/probe-scutech-instance.mjs --self-test",
-    "check:dsh": "node scripts/sync-dsh-version.mjs --self-check",
+    "probe": "node scripts/probe-redmine-instance.mjs",
+    "probe:self-test": "node scripts/probe-redmine-instance.mjs --self-test",
+    "check:sanitized": "node scripts/check-sanitized.mjs",
+    "check:dsh": "node scripts/sync-dsh-version.mjs --self-check && node scripts/check-sanitized.mjs",
     "sync:dsh": "node scripts/sync-dsh-version.mjs"
   },
   "engines": {

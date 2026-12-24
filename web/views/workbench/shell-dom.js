@@ -32,7 +32,7 @@ export function ensureWorkbenchShell(wb) {
         <div class="rm-toolbar" role="navigation" aria-label="Redmine 工作台顶栏">
           <div class="rm-toolbar-row">
             <div class="rm-group">
-              <strong>DBackup 任务工作台</strong>
+              <strong>Redmine 任务工作台</strong>
               <div class="rm-group" role="tablist" aria-label="视图模式" data-region="view-tabs"></div>
             </div>
             <div class="rm-group">
@@ -213,15 +213,20 @@ export function renderToolbarStatsDom(wb, metrics = null) {
   if (!statsEl) return;
   const derived = metrics || wb._deriveDisplayMetrics();
   const daySummary = wb.state.bootstrap?.activeDaySummary;
+  const timeTrackingEnabled = wb.state.bootstrap?.capabilities?.timeTracking !== false;
   const progressLabel =
     wb.state.scope === 'sole' || wb.state.scope === 'collab' ? '完成进度' : '当前范围已结单';
   statsEl.innerHTML = `
       ${wb.state.isLoadingIssues ? `<span class="rm-loading-badge" role="status" aria-live="polite">加载中...</span>` : ''}
       <span class="rm-code">${progressLabel} ${derived.sprintProgress.doneCount}/${derived.sprintProgress.totalCount}</span>
-      ${daySummary ? `<span class="rm-code">今日工时 ${daySummary.loggedHours}h / ${daySummary.quotaHours}h</span>` : ''}
-      <button type="button" class="rm-btn" data-action="open-timesheet-modal">
+      ${timeTrackingEnabled && daySummary ? `<span class="rm-code">今日工时 ${daySummary.loggedHours}h / ${daySummary.quotaHours}h</span>` : ''}
+      ${
+        timeTrackingEnabled
+          ? `<button type="button" class="rm-btn" data-action="open-timesheet-modal">
         待提交工时 (${wb.state.stagedTimesheet.length})
-      </button>
+      </button>`
+          : ''
+      }
     `;
 }
 

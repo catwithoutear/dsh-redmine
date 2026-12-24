@@ -186,8 +186,8 @@ export class RedmineCompanionBar {
     }
 
     const isRunning = Boolean(this.projection?.timer?.running);
-    const branchHtml = bound.branchCf56
-      ? `<span class="rm-badge rm-code" data-tone="doing">${escapeText(bound.branchCf56)}</span>`
+    const branchHtml = bound.branch
+      ? `<span class="rm-badge rm-code" data-tone="doing">${escapeText(bound.branch)}</span>`
       : '';
     const parentHtml = bound.parentSummary
       ? `<span class="rm-badge" data-tone="todo">父单 #${Number(bound.parentSummary.id)}</span>`

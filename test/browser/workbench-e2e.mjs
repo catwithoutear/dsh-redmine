@@ -101,7 +101,7 @@ function startMockRedmineServer() {
     timeEntries: [
       {
         id: 8001,
-        project: { id: 13, name: 'DBackup' },
+        project: { id: 13, name: 'DemoApp' },
         issue: { id: 160000 },
         user: { id: 7, name: '张工' },
         activity: { id: 27, name: '后端编码' },
@@ -136,13 +136,13 @@ function startMockRedmineServer() {
     const isChild = id === 160001 || id === 160002;
     return {
       id,
-      project: { id: 13, name: 'DBackup' },
+      project: { id: 13, name: 'DemoApp' },
       tracker: i % 4 === 0 ? { id: 1, name: 'Bug' } : { id: 6, name: 'Task' },
       status: { id: st.id, name: st.name },
       priority: { id: 2, name: 'Normal' },
       author: { id: 7, name: '张工' },
       assigned_to: { id: 7, name: '张工' },
-      fixed_version: { id: 101 + (i % 4), name: `DBackup 8.0-Sprint${1 + (i % 4)}` },
+      fixed_version: { id: 101 + (i % 4), name: `DemoApp 8.0-Sprint${1 + (i % 4)}` },
       parent: isChild ? { id: 160000 } : null,
       children:
         id === 160000
@@ -187,7 +187,7 @@ function startMockRedmineServer() {
           user: { id: 7, name: '张工' },
           notes:
             id === 160000
-              ? '初始排查记录，关联 MR: https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420'
+              ? '初始排查记录，关联 MR: https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/420'
               : '初始排查记录',
           created_on: '2026-12-22T01:00:00Z',
           details: [],
@@ -212,7 +212,7 @@ function startMockRedmineServer() {
 
   const versions = Array.from({ length: 8 }, (_, i) => ({
     id: 101 + i,
-    name: `DBackup 8.0-Sprint${i + 1}`,
+    name: `DemoApp 8.0-Sprint${i + 1}`,
     status: i < 4 ? 'open' : 'closed',
     due_date: '2026-12-31',
   }));
@@ -231,13 +231,28 @@ function startMockRedmineServer() {
       if (req.method === 'GET' && u.pathname === '/redmine/projects/13/versions.json') {
         return send(200, { versions, total_count: versions.length });
       }
-      if (req.method === 'GET' && u.pathname === '/redmine/projects/dbackup2.json') {
+      if (req.method === 'GET' && u.pathname === '/redmine/projects/demo-proj.json') {
         return send(200, {
           project: {
             id: 13,
+            identifier: 'demo-proj',
+            name: 'DemoApp',
             trackers: [
               { id: 6, name: 'Task' },
               { id: 1, name: 'Bug' },
+            ],
+            time_entry_activities: [
+              { id: 27, name: '后端编码' },
+              { id: 34, name: '技术预研' },
+              { id: 17, name: '测试执行' },
+            ],
+            enabled_modules: [{ name: 'issue_tracking' }, { name: 'time_tracking' }, { name: 'wiki' }],
+            issue_custom_fields: [
+              { id: 56, name: '分支名称' },
+              { id: 90, name: '实际完成日期' },
+              { id: 106, name: '指派给(多人)' },
+              { id: 137, name: '进度说明' },
+              { id: 146, name: 'Reopened 原因 ' },
             ],
           },
         });
@@ -258,7 +273,7 @@ function startMockRedmineServer() {
         const te = body.time_entry || {};
         const created = {
           id: state.nextTimeEntryId++,
-          project: { id: 13, name: 'DBackup' },
+          project: { id: 13, name: 'DemoApp' },
           issue: { id: Number(te.issue_id) },
           user: { id: 7, name: '张工' },
           activity: { id: Number(te.activity_id || 27), name: '后端编码' },
@@ -311,7 +326,7 @@ function startMockRedmineServer() {
             cfMap.set(Number(cf.id), cf.value);
           }
         }
-        // Real dbackup2 422 simulation when resolving (#3) without cf_90 or cf_137
+        // Real demo-proj 422 simulation when resolving (#3) without cf_90 or cf_137
         if (Number(patch.status_id) === 3) {
           const errs = [];
           if (!String(cfMap.get(90) || '').trim()) errs.push('实际完成时间 cannot be blank');
@@ -395,7 +410,7 @@ function createStrictCordisHost({ activeSessions }) {
   let projectionDisposedCount = 0;
 
   const trackedMrUrls = [];
-  const mockRepo = { forge: 'gitlab', host: 'gitlab.scutech.com', owner: 'dbackup', name: 'dbackup2' };
+  const mockRepo = { forge: 'gitlab', host: 'gitlab.example.com', owner: 'demo-app', name: 'demo-proj' };
 
   const services = {
     agents: {
@@ -418,7 +433,7 @@ function createStrictCordisHost({ activeSessions }) {
         ref?.number === 420
           ? {
               ref,
-              url: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420',
+              url: 'https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/420',
               title: 'fix(#160000): E2E linked GitLab MR',
               state: 'open',
               draft: false,
@@ -661,14 +676,46 @@ async function main() {
   const cordisHost = createStrictCordisHost({ activeSessions });
 
   let liveApiKey = 'e2e_secret_api_key_9999';
+  const e2eProfile = {
+    schemaVersion: 2,
+    name: 'e2e-demo-profile',
+    textFormatting: 'textile',
+    timezone: 'Asia/Shanghai',
+    fieldMapping: {
+      branchFieldId: 56,
+      multiAssigneeFieldId: 106,
+      completionDateFieldId: 90,
+      progressNoteFieldId: 137,
+      reopenReasonFieldId: 146,
+    },
+    fieldMeta: [
+      { id: 56, expectedName: '分支名称', format: 'string', multiple: false },
+      { id: 90, expectedName: '实际完成日期', format: 'date', multiple: false },
+      { id: 106, expectedName: '指派给(多人)', format: 'user', multiple: true },
+      { id: 137, expectedName: '进度说明', format: 'string', multiple: false },
+      { id: 146, expectedName: 'Reopened 原因', format: 'string', multiple: false },
+    ],
+    transitionRequiredFields: [
+      { fromStatusIds: [1, 2, 4, 17], toStatusIds: [3, 5], requiredFieldIds: [90, 137] },
+      { fromStatusIds: [3, 5], toStatusIds: [1, 2, 4], requiredFieldIds: [146] },
+    ],
+    subissueTemplates: [],
+    containerIssues: [
+      { issueId: 157040, title: '技术预研日常池', activityId: 34, activityName: '技术预研', defaultHours: 1.0 },
+    ],
+  };
   const volatileConfig = {
+    schemaVersion: { get: () => 2 },
     apiKey: { get: () => liveApiKey },
     baseUrl: { get: () => mockRedmine.baseUrl },
     defaultProjectId: { get: () => 13 },
-    defaultProjectKey: { get: () => 'dbackup2' },
+    defaultProjectKey: { get: () => 'demo-proj' },
     defaultQaAssigneeId: { get: () => 0 },
     allowInsecureTls: { get: () => false },
     krokiBaseUrl: { get: () => '' },
+    textFormatting: { get: () => 'textile' },
+    timezone: { get: () => 'Asia/Shanghai' },
+    profile: { get: () => e2eProfile },
     cacheTtlMs: { get: () => 60000 },
     dailyQuota: { get: () => ({ monToThuHours: 8, fridayHours: 6, weekendHours: 0, quotaOverrides: {} }) },
   };

@@ -91,7 +91,7 @@ import {
 } from './workbench/interactions.js';
 
 /**
- * Dual-mode DBackup Redmine Workbench (`web/views/workbench.js`).
+ * Dual-mode Redmine Workbench (`web/views/workbench.js`).
  * Zero native HTML select controls, zero emojis, zero `U+00B7` glyphs, zero hardcoded hex/rgb colors.
  * Uses a persistent partitioned DOM shell, single delegated listeners, AbortController request cancellation,
  * local debounced search, multi-select status filter, viewport-locked detail drawer, and progressive rendering.

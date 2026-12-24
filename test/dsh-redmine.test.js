@@ -11,14 +11,53 @@ import {
   convertAccumulatedSecToStagedHours,
   createRedminePluginRuntime,
 } from '../src/index.js';
-import { formatShanghaiDate } from '../src/constants.js';
+import { formatDateInTimezone } from '../src/constants.js';
 import { isImeComposing, OverlayStackController } from '../web/core/overlay-stack.js';
 import { RedmineWorkbenchApiClient } from '../web/core/api-client.js';
 import { RedmineWorkbenchView } from '../web/views/workbench.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
-const TEST_SECRET_KEY = 'scutech_super_secret_api_key_99887766';
+const TEST_SECRET_KEY = 'demo_super_secret_api_key_99887766';
+
+const TEST_SYNTHETIC_PROFILE = {
+  schemaVersion: 2,
+  name: 'demo-proj-profile',
+  textFormatting: 'textile',
+  timezone: 'Asia/Shanghai',
+  fieldMapping: {
+    branchFieldId: 56,
+    multiAssigneeFieldId: 106,
+    completionDateFieldId: 90,
+    progressNoteFieldId: 137,
+    reopenReasonFieldId: 146,
+  },
+  fieldMeta: [
+    { id: 56, expectedName: '分支名称', format: 'string', multiple: false },
+    { id: 90, expectedName: '实际完成日期', format: 'date', multiple: false },
+    { id: 106, expectedName: '指派给(多人)', format: 'user', multiple: true },
+    { id: 127, expectedName: '测试任务类型', format: 'list', multiple: false },
+    { id: 137, expectedName: '进度说明', format: 'string', multiple: false },
+    { id: 146, expectedName: 'Reopened 原因', format: 'string', multiple: false },
+  ],
+  transitionRequiredFields: [
+    { fromStatusIds: [1, 2, 4, 17], toStatusIds: [3, 5], requiredFieldIds: [90, 137] },
+    { fromStatusIds: [3, 5], toStatusIds: [1, 2, 4], requiredFieldIds: [146] },
+  ],
+  subissueTemplates: [
+    {
+      key: 'test',
+      label: '创建测试子任务',
+      trackerId: 5,
+      copyFieldIds: [56],
+      requiredFieldIds: [56, 127],
+      subjectPrefix: '[提测] ',
+    },
+  ],
+  containerIssues: [
+    { issueId: 157040, title: '技术预研日常池', activityId: 34, activityName: '技术预研', defaultHours: 1.0 },
+  ],
+};
 
 /**
  * WCAG 2.1 relative luminance & contrast ratio helpers for `T-16` mathematical audit.
@@ -55,7 +94,7 @@ function contrastRatioHsl(hslA, hslB) {
 }
 
 /**
- * Starts a realistic loopback Mock Scutech Redmine + Mock Kroki server mirroring Phase 0 live telemetry.
+ * Starts a realistic loopback Mock Redmine + Mock Kroki server mirroring live protocol telemetry.
  */
 async function startMockUpstreamServers() {
   const recordedPaths = [];
@@ -93,13 +132,13 @@ async function startMockUpstreamServers() {
 
     issuesDb.set(id, {
       id,
-      project: { id: 13, name: 'DBackup' },
+      project: { id: 13, name: 'DemoApp' },
       tracker,
       status,
       priority: { id: 2, name: 'Normal' },
       author: { id: 7, name: '张工' },
       assigned_to: { id: 7, name: '张工' },
-      fixed_version: { id: 101, name: 'DBackup 8.0-Sprint12' },
+      fixed_version: { id: 101, name: 'DemoApp 8.0-Sprint12' },
       parent: null,
       subject: `模块任务 #${id}`,
       description: `h2. 背景说明\n\n参见 [[CDP_Design_Spec]] 与 @FSAL_UNION@ 模块。`,
@@ -213,7 +252,7 @@ async function startMockUpstreamServers() {
     const status = v <= 8 ? 'open' : v <= 14 ? 'locked' : 'closed';
     versionsList.push({
       id: 100 + v,
-      name: `DBackup 8.0-Sprint${v}`,
+      name: `DemoApp 8.0-Sprint${v}`,
       status,
       due_date: '2026-12-31',
     });
@@ -224,7 +263,7 @@ async function startMockUpstreamServers() {
   for (let k = 1; k <= 125; k += 1) {
     timeEntriesDb.push({
       id: 3000 + k,
-      project: { id: 13, name: 'DBackup' },
+      project: { id: 13, name: 'DemoApp' },
       issue: { id: 157040 },
       user: { id: 100 + (k % 20), name: `同事${k}` },
       activity: { id: 34, name: '技术预研' },
@@ -235,7 +274,7 @@ async function startMockUpstreamServers() {
   }
   timeEntriesDb.push({
     id: 4999,
-    project: { id: 13, name: 'DBackup' },
+    project: { id: 13, name: 'DemoApp' },
     issue: { id: 157040 },
     user: { id: 7, name: '张工' },
     activity: { id: 34, name: '技术预研' },
@@ -246,7 +285,7 @@ async function startMockUpstreamServers() {
   // Pre-seed `2026-12-17` (Thursday, quota 8.0h) with 5.5h for `T-10`
   timeEntriesDb.push({
     id: 4998,
-    project: { id: 13, name: 'DBackup' },
+    project: { id: 13, name: 'DemoApp' },
     issue: { id: 159724 },
     user: { id: 7, name: '张工' },
     activity: { id: 27, name: '后端编码' },
@@ -303,13 +342,14 @@ async function startMockUpstreamServers() {
       return;
     }
 
-    if (req.method === 'GET' && subPath === 'projects/dbackup2.json') {
+    if (req.method === 'GET' && subPath === 'projects/demo-proj.json') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
           project: {
             id: 13,
-            identifier: 'dbackup2',
+            identifier: 'demo-proj',
+            name: 'DemoApp',
             trackers: [
               { id: 6, name: 'Task' },
               { id: 2, name: 'Feature' },
@@ -318,13 +358,26 @@ async function startMockUpstreamServers() {
               { id: 3, name: 'Support' },
               { id: 26, name: 'Change' },
             ],
+            time_entry_activities: Array.from({ length: 15 }, (_, idx) => ({
+              id: idx === 0 ? 27 : idx === 1 ? 34 : 100 + idx,
+              name: idx === 0 ? '后端编码' : idx === 1 ? '技术预研' : `活动${idx + 1}`,
+            })),
+            enabled_modules: [{ name: 'issue_tracking' }, { name: 'time_tracking' }, { name: 'wiki' }],
+            issue_custom_fields: [
+              { id: 56, name: '分支名称' },
+              { id: 90, name: '实际完成日期' },
+              { id: 106, name: '指派给(多人)' },
+              { id: 127, name: '测试任务类型' },
+              { id: 137, name: '进度说明' },
+              { id: 146, name: 'Reopened 原因 ' },
+            ],
           },
         })
       );
       return;
     }
 
-    if (req.method === 'GET' && subPath === 'projects/dbackup2/wiki/CDP_Design_Spec.json') {
+    if (req.method === 'GET' && subPath === 'projects/demo-proj/wiki/CDP_Design_Spec.json') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -453,7 +506,7 @@ async function startMockUpstreamServers() {
         if (prevWasDone && (nextStatusId === 1 || nextStatusId === 2 || nextStatusId === 4)) {
           if (!String(tempCfs.find((c) => c.id === 146)?.value || '').trim()) {
             res.writeHead(422, { 'Content-Type': 'application/json' });
-            // Exact trailing space from live Scutech instance!
+            // Exact trailing space from live Redmine instance!
             res.end(JSON.stringify({ errors: ['Reopened 原因  cannot be blank'] }));
             return;
           }
@@ -548,7 +601,7 @@ async function startMockUpstreamServers() {
 
       const created = {
         id: ++nextTimeEntryId,
-        project: { id: 13, name: 'DBackup' },
+        project: { id: 13, name: 'DemoApp' },
         issue: { id: Number(te.issue_id) },
         user: { id: 7, name: '张工' },
         activity: { id: Number(te.activity_id), name: '后端编码' },
@@ -656,8 +709,12 @@ test('dsh-redmine full verification matrix (T-01 through T-16 + Cordis host & Ag
     {
       baseUrl: upstream.redmineBaseUrlNoTrailingSlash,
       apiKey: TEST_SECRET_KEY,
+      defaultProjectId: 13,
+      defaultProjectKey: 'demo-proj',
       krokiBaseUrl: upstream.krokiBaseUrl,
       defaultQaAssigneeId: 42,
+      profile: TEST_SYNTHETIC_PROFILE,
+      dailyQuota: { monToThuHours: 8.0, fridayHours: 6.0, weekendHours: 0.0 },
     },
     {
       nowFn: () => fakeNowMs,
@@ -964,8 +1021,8 @@ test('dsh-redmine full verification matrix (T-01 through T-16 + Cordis host & Ag
 
   await t.test('T-08: deterministic UTC+8 date math (small-icu safe) and cross-user isolation on #157040 across pages', async () => {
     // 2026-12-20T18:30:00Z is 2026-12-21 02:30:00 in Shanghai (UTC+8)
-    assert.equal(formatShanghaiDate(Date.parse('2026-12-20T18:30:00Z')), '2026-12-21');
-    assert.match(formatShanghaiDate(Date.parse('2026-12-20T18:30:00Z')), /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(formatDateInTimezone(Date.parse('2026-12-20T18:30:00Z'), 'Asia/Shanghai'), '2026-12-21');
+    assert.match(formatDateInTimezone(Date.parse('2026-12-20T18:30:00Z'), 'Asia/Shanghai'), /^\d{4}-\d{2}-\d{2}$/);
 
     // Mock #157040 on 2026-12-21 has 125 foreign entries (125h) + 1 user #7 entry (1.0h) across 2 pages!
     const tsDto = await (await apiFetch('/api/redmine/timesheet?from=2026-12-21&to=2026-12-21')).json();
@@ -1273,7 +1330,7 @@ test('dsh-redmine full verification matrix (T-01 through T-16 + Cordis host & Ag
     assert.ok(prev.textile.includes('@FSAL_UNION@'));
     assert.ok(prev.textile.includes('@sed s/a/$& and $$/g@'), 'Inline @term@ must preserve $& and $$ verbatim without JS replace expansion');
     assert.ok(prev.textile.includes('"$&amp; and $$ and $\' and $`"'), 'Code block must escape & to &amp; while preserving $$, $\', and $` verbatim');
-    assert.ok(prev.textile.includes('{{kroki(mermaid/svg)'), 'Fenced mermaid must emit dbackup2 {{kroki(mermaid/svg) macro');
+    assert.ok(prev.textile.includes('{{kroki(mermaid/svg)'), 'Fenced mermaid must emit {{kroki(mermaid/svg) macro');
     assert.ok(prev.textile.includes('{{drawio_attach(cdp_flow.drawio)}}'));
     assert.ok(prev.textile.includes('{{unclosed_macro(keep_literal'));
     assert.ok(prev.textile.includes('h1. 核心修复方案\n\n'), 'Heading must be followed by blank line');

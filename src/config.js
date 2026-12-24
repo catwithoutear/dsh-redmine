@@ -5,11 +5,22 @@ import {
   DEFAULT_BASE_URL,
   DEFAULT_PROJECT_ID,
   DEFAULT_PROJECT_KEY,
+  isValidIanaTimezone,
+  resolveEffectiveTimezone,
 } from './constants.js';
+import {
+  DEFAULT_STANDARD_PROFILE,
+  PROFILE_SCHEMA_VERSION,
+  VALID_TEXT_FORMATTINGS,
+  loadEnvProfileSync,
+  resolveEffectiveProfile,
+} from './profile.js';
 
 const VALID_THEME_MODES = new Set(['auto', 'light', 'dark']);
 const VALID_AUTO_REFRESH_MINUTES = new Set([0, 1, 5, 10, 15]);
 const VALID_API_KEY_RE = /^[\x21-\x7E]+$/;
+
+export const CONFIG_SCHEMA_VERSION = 2;
 
 export function isValidApiKeyFormat(raw) {
   const s = typeof raw === 'string' ? raw.trim() : '';
@@ -44,11 +55,47 @@ export function unwrapVolatile(value) {
 }
 
 /**
+ * Pure read-time migrator converting v1 (or unversioned v0.2.0) persisted config objects
+ * into canonical v2 shape without clearing existing `baseUrl`, credentials, or quotas.
+ */
+export function migrateConfigV1ToV2(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawSchemaVersion = Number(unwrapVolatile(src.schemaVersion) ?? 1);
+  const migratedFromV1 = rawSchemaVersion !== CONFIG_SCHEMA_VERSION;
+  const out = {
+    schemaVersion: CONFIG_SCHEMA_VERSION,
+    baseUrl: unwrapVolatile(src.baseUrl) ?? '',
+    apiKey: unwrapVolatile(src.apiKey) ?? '',
+    defaultProjectId: unwrapVolatile(src.defaultProjectId) ?? DEFAULT_PROJECT_ID,
+    defaultProjectKey: unwrapVolatile(src.defaultProjectKey) ?? DEFAULT_PROJECT_KEY,
+    defaultQaAssigneeId: unwrapVolatile(src.defaultQaAssigneeId) ?? 0,
+    allowInsecureTls: unwrapVolatile(src.allowInsecureTls),
+    krokiBaseUrl: unwrapVolatile(src.krokiBaseUrl) ?? '',
+    theme: unwrapVolatile(src.theme) ?? 'auto',
+    autoRefreshMinutes: unwrapVolatile(src.autoRefreshMinutes) ?? 5,
+    desktopNotifications: unwrapVolatile(src.desktopNotifications) ?? false,
+    updateManifestUrl: unwrapVolatile(src.updateManifestUrl) ?? '',
+    defaultGitlabRepoUrl: unwrapVolatile(src.defaultGitlabRepoUrl) ?? '',
+    textFormatting: unwrapVolatile(src.textFormatting) ?? '',
+    timezone: unwrapVolatile(src.timezone) ?? '',
+    profile: unwrapVolatile(src.profile) ?? null,
+    cacheTtlMs: unwrapVolatile(src.cacheTtlMs) ?? 60_000,
+    dailyQuota: unwrapVolatile(src.dailyQuota) ?? {},
+  };
+  return { config: out, migratedFromV1 };
+}
+
+/**
  * Ensures the Redmine baseUrl uses http/https, contains no embedded credentials,
  * and preserves a trailing slash (so `/redmine` -> `/redmine/`, never dropped by `new URL('issues.json', base)`).
+ * Returns `''` when `allowEmpty` is true and no URL is provided.
  */
-export function normalizeRedmineBaseUrl(rawUrl) {
-  const input = String(rawUrl || DEFAULT_BASE_URL).trim();
+export function normalizeRedmineBaseUrl(rawUrl, { allowEmpty = false } = {}) {
+  const input = String(rawUrl ?? DEFAULT_BASE_URL).trim();
+  if (!input) {
+    if (allowEmpty) return '';
+    throw new Error('Redmine baseUrl is required (configure baseUrl in Settings or REDMINE_BASE_URL)');
+  }
   let parsed;
   try {
     parsed = new URL(input);
@@ -96,13 +143,21 @@ export function normalizeKrokiBaseUrl(rawUrl) {
   return parsed.toString();
 }
 
-export function normalizePluginConfig(raw = {}, { requireApiKey = true, resolvedCredential = null } = {}) {
-  const src = raw && typeof raw === 'object' ? raw : {};
+export function normalizePluginConfig(
+  raw = {},
+  {
+    requireApiKey = true,
+    requireBaseUrl = true,
+    resolvedCredential = null,
+    envProfileState = null,
+    envProfilePath = undefined,
+  } = {}
+) {
+  const { config: src, migratedFromV1 } = migrateConfigV1ToV2(raw);
 
   const credRecordKey = typeof resolvedCredential?.recordKey === 'string' ? resolvedCredential.recordKey.trim() : '';
   const credRefKey = typeof resolvedCredential?.refKey === 'string' ? resolvedCredential.refKey.trim() : '';
-  const rawApiKeyVal = unwrapVolatile(src.apiKey);
-  const rawApiKey = typeof rawApiKeyVal === 'string' ? rawApiKeyVal.trim() : '';
+  const rawApiKey = typeof src.apiKey === 'string' ? src.apiKey.trim() : '';
   const envApiKey = String(process.env.REDMINE_API_KEY ?? '').trim();
 
   let apiKey = '';
@@ -125,29 +180,35 @@ export function normalizePluginConfig(raw = {}, { requireApiKey = true, resolved
     throw new Error('Redmine apiKey is required (provide credentials record, config.apiKey, or REDMINE_API_KEY)');
   }
 
-  const rawBaseUrlVal = unwrapVolatile(src.baseUrl);
-  const rawBaseUrl = typeof rawBaseUrlVal === 'string' ? rawBaseUrlVal.trim() : '';
-  const baseUrl = normalizeRedmineBaseUrl(rawBaseUrl || process.env.REDMINE_BASE_URL || DEFAULT_BASE_URL);
+  const effectiveEnvProfile =
+    envProfileState !== null
+      ? envProfileState
+      : loadEnvProfileSync(envProfilePath !== undefined ? envProfilePath : process.env.DSH_REDMINE_PROFILE_PATH);
+  const profileState = resolveEffectiveProfile({
+    envProfileState: effectiveEnvProfile,
+    configProfile: src.profile,
+  });
+  const effectiveProfile = profileState.profile || DEFAULT_STANDARD_PROFILE;
 
-  const rawProjectId = unwrapVolatile(src.defaultProjectId);
-  const defaultProjectId = Number(
-    rawProjectId !== undefined && rawProjectId !== null && rawProjectId !== '' ? rawProjectId : DEFAULT_PROJECT_ID
-  );
-  if (!Number.isInteger(defaultProjectId) || defaultProjectId <= 0) {
-    throw new Error('defaultProjectId must be a positive integer');
+  const rawBaseUrl = typeof src.baseUrl === 'string' ? src.baseUrl.trim() : '';
+  const envBaseUrl = String(process.env.REDMINE_BASE_URL ?? '').trim();
+  const baseUrlCandidate = rawBaseUrl || envBaseUrl || DEFAULT_BASE_URL;
+  const baseUrl = normalizeRedmineBaseUrl(baseUrlCandidate, { allowEmpty: !requireBaseUrl });
+
+  const rawProjectId = src.defaultProjectId;
+  const defaultProjectId =
+    rawProjectId !== undefined && rawProjectId !== null && rawProjectId !== ''
+      ? Number(rawProjectId)
+      : DEFAULT_PROJECT_ID;
+  if (!Number.isInteger(defaultProjectId) || defaultProjectId < 0) {
+    throw new Error('defaultProjectId must be a non-negative integer');
   }
 
-  const rawProjectKey = unwrapVolatile(src.defaultProjectKey);
-  const defaultProjectKey = String(
-    rawProjectKey !== undefined && rawProjectKey !== null && String(rawProjectKey).trim() !== ''
-      ? rawProjectKey
-      : DEFAULT_PROJECT_KEY
-  ).trim();
-  if (!defaultProjectKey) {
-    throw new Error('defaultProjectKey must not be empty');
-  }
+  const rawProjectKey = src.defaultProjectKey;
+  const defaultProjectKey =
+    rawProjectKey !== undefined && rawProjectKey !== null ? String(rawProjectKey).trim() : DEFAULT_PROJECT_KEY;
 
-  const rawQaId = unwrapVolatile(src.defaultQaAssigneeId);
+  const rawQaId = src.defaultQaAssigneeId;
   const defaultQaAssigneeId =
     rawQaId !== undefined && rawQaId !== null && rawQaId !== '' && Number(rawQaId) !== 0
       ? Number(rawQaId)
@@ -156,38 +217,27 @@ export function normalizePluginConfig(raw = {}, { requireApiKey = true, resolved
     throw new Error('defaultQaAssigneeId must be a positive integer when provided');
   }
 
-  const rawAllowInsecure = unwrapVolatile(src.allowInsecureTls);
   const allowInsecureTls = Boolean(
-    rawAllowInsecure !== undefined ? rawAllowInsecure : process.env.REDMINE_NO_SSL_VERIFY === 'true'
+    src.allowInsecureTls !== undefined ? src.allowInsecureTls : process.env.REDMINE_NO_SSL_VERIFY === 'true'
   );
 
-  const rawKrokiVal = unwrapVolatile(src.krokiBaseUrl);
-  const rawKroki = typeof rawKrokiVal === 'string' ? rawKrokiVal.trim() : '';
+  const rawKroki = typeof src.krokiBaseUrl === 'string' ? src.krokiBaseUrl.trim() : '';
   const krokiBaseUrl = normalizeKrokiBaseUrl(rawKroki || process.env.REDMINE_KROKI_BASE_URL);
 
-  const rawCacheTtl = unwrapVolatile(src.cacheTtlMs);
-  const cacheTtlMs = Number(rawCacheTtl ?? 60_000);
+  const cacheTtlMs = Number(src.cacheTtlMs ?? 60_000);
 
-  const rawThemeVal = unwrapVolatile(src.theme);
-  const normalizedTheme = typeof rawThemeVal === 'string' ? rawThemeVal.trim().toLowerCase() : 'auto';
+  const normalizedTheme = typeof src.theme === 'string' ? src.theme.trim().toLowerCase() : 'auto';
   const theme = VALID_THEME_MODES.has(normalizedTheme) ? normalizedTheme : 'auto';
 
-  const rawAutoRefresh = unwrapVolatile(src.autoRefreshMinutes);
-  const parsedAutoRefresh = Number(rawAutoRefresh ?? 5);
+  const parsedAutoRefresh = Number(src.autoRefreshMinutes ?? 5);
   const autoRefreshMinutes = VALID_AUTO_REFRESH_MINUTES.has(parsedAutoRefresh) ? parsedAutoRefresh : 5;
 
-  const rawDesktopNotif = unwrapVolatile(src.desktopNotifications);
-  const desktopNotifications = Boolean(rawDesktopNotif);
+  const desktopNotifications = Boolean(src.desktopNotifications);
+  const updateManifestUrl = typeof src.updateManifestUrl === 'string' ? src.updateManifestUrl.trim() : '';
 
-  const rawUpdateManifestUrl = unwrapVolatile(src.updateManifestUrl);
-  const updateManifestUrl = typeof rawUpdateManifestUrl === 'string' ? rawUpdateManifestUrl.trim() : '';
-
-  const rawDefaultGitlabRepo = unwrapVolatile(src.defaultGitlabRepoUrl);
-  const candidateGitlabRepo = typeof rawDefaultGitlabRepo === 'string' ? rawDefaultGitlabRepo.trim() : '';
+  const candidateGitlabRepo = typeof src.defaultGitlabRepoUrl === 'string' ? src.defaultGitlabRepoUrl.trim() : '';
   let defaultGitlabRepoUrl = '';
   if (candidateGitlabRepo) {
-    // Accept safe http/https URLs (without credentials) or SCP-style git@host:owner/repo(.git);
-    // silently ignore malformed optional fallback URL so it never disables the Redmine runtime.
     if (/^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+:[a-zA-Z0-9._/-]+$/.test(candidateGitlabRepo)) {
       defaultGitlabRepoUrl = candidateGitlabRepo;
     } else {
@@ -206,15 +256,39 @@ export function normalizePluginConfig(raw = {}, { requireApiKey = true, resolved
     }
   }
 
-  const quotaRaw = unwrapVolatile(src.dailyQuota) ?? {};
+  // Text formatting priority: explicit Profile setting (if non-auto) -> explicit Config setting -> 'auto'
+  const rawCfgFormat = typeof src.textFormatting === 'string' ? src.textFormatting.trim().toLowerCase() : '';
+  const cfgTextFormatting = VALID_TEXT_FORMATTINGS.includes(rawCfgFormat) ? rawCfgFormat : '';
+  const profileFormat = effectiveProfile.textFormatting || 'auto';
+  const textFormatting =
+    profileState.source !== 'builtin-default' && profileFormat !== 'auto'
+      ? profileFormat
+      : cfgTextFormatting || profileFormat || 'auto';
+
+  // IANA timezone priority: Profile timezone -> Config timezone -> system timezone
+  const rawCfgTz = typeof src.timezone === 'string' ? src.timezone.trim() : '';
+  if (rawCfgTz && !isValidIanaTimezone(rawCfgTz)) {
+    throw new Error(`Invalid IANA timezone: ${rawCfgTz}`);
+  }
+  const timezone = resolveEffectiveTimezone(effectiveProfile.timezone || rawCfgTz);
+  const configuredTimezone = effectiveProfile.timezone || rawCfgTz || '';
+
+  const quotaRaw = src.dailyQuota ?? {};
   const monToThuHours = Number(quotaRaw.monToThuHours ?? 8.0);
-  const fridayHours = Number(quotaRaw.fridayHours ?? 6.0);
+  const fridayHours = Number(quotaRaw.fridayHours ?? 8.0);
   const weekendHours = Number(quotaRaw.weekendHours ?? 0.0);
 
+  const projectConfigured = Boolean(defaultProjectId > 0 || defaultProjectKey);
+
   return Object.freeze({
+    schemaVersion: CONFIG_SCHEMA_VERSION,
+    migratedFromV1,
     baseUrl,
     apiKey,
-    configured: Boolean(apiKey),
+    configured: Boolean(apiKey && baseUrl),
+    missingBaseUrl: Boolean(!baseUrl),
+    missingApiKey: Boolean(!apiKey),
+    projectConfigured,
     configSource,
     defaultProjectId,
     defaultProjectKey,
@@ -226,10 +300,22 @@ export function normalizePluginConfig(raw = {}, { requireApiKey = true, resolved
     desktopNotifications,
     updateManifestUrl,
     defaultGitlabRepoUrl,
+    textFormatting,
+    timezone,
+    configuredTimezone,
+    profile: effectiveProfile,
+    profileState: Object.freeze({
+      source: profileState.source,
+      locked: profileState.locked,
+      envPath: profileState.envPath,
+      valid: profileState.valid,
+      failClosed: profileState.failClosed,
+      error: profileState.error,
+    }),
     cacheTtlMs: Number.isFinite(cacheTtlMs) && cacheTtlMs >= 0 ? cacheTtlMs : 60_000,
     dailyQuota: Object.freeze({
       monToThuHours: Number.isFinite(monToThuHours) && monToThuHours >= 0 ? monToThuHours : 8.0,
-      fridayHours: Number.isFinite(fridayHours) && fridayHours >= 0 ? fridayHours : 6.0,
+      fridayHours: Number.isFinite(fridayHours) && fridayHours >= 0 ? fridayHours : 8.0,
       weekendHours: Number.isFinite(weekendHours) && weekendHours >= 0 ? weekendHours : 0.0,
       quotaOverrides: Object.freeze({ ...(quotaRaw.quotaOverrides ?? {}) }),
     }),
@@ -237,11 +323,17 @@ export function normalizePluginConfig(raw = {}, { requireApiKey = true, resolved
 }
 
 /**
- * Safely reads live configuration without throwing on missing `apiKey` or transiently invalid user edits.
+ * Safely reads live configuration without throwing on missing `apiKey`/`baseUrl` or transiently invalid user edits.
  */
-export function tryReadLiveConfig(raw = {}, { resolvedCredential = null } = {}) {
+export function tryReadLiveConfig(raw = {}, { resolvedCredential = null, envProfileState = null, envProfilePath = undefined } = {}) {
   try {
-    const config = normalizePluginConfig(raw, { requireApiKey: false, resolvedCredential });
+    const config = normalizePluginConfig(raw, {
+      requireApiKey: false,
+      requireBaseUrl: false,
+      resolvedCredential,
+      envProfileState,
+      envProfilePath,
+    });
     const {
       theme: _ignoredTheme,
       autoRefreshMinutes: _ignoredRefresh,
@@ -266,32 +358,113 @@ export function tryReadLiveConfig(raw = {}, { resolvedCredential = null } = {}) 
 }
 
 /**
- * Builds a `@deepseek-ai/schemastery` volatile schema when loaded inside DSH 0.3.x,
- * or returns a lightweight callable validator when running standalone without peerDependencies installed.
+ * Builds a `@deepseek-ai/schemastery` volatile schema (Config v2, backwards-compatible with v1 persisted configs).
+ * Enforces DSH Schemastery invariants:
+ * - Only fixed top-level fields carry `.volatile()` (never nested inside arrays or objects).
+ * - Profile collections use object arrays (`fieldMeta[]`, `projectOverrides[]`, etc.) instead of dynamic-key dicts.
+ * - `projectOverrides[]` override arrays NEVER declare `.default([])` (`undefined` = inherit, `[]` = disable).
  */
 export function buildSchemasteryConfig(Schema) {
   if (Schema && typeof Schema.object === 'function') {
     const withVolatile = (s) => (typeof s?.volatile === 'function' ? s.volatile() : s);
+
+    const transitionRuleSchema = Schema.object({
+      trackerIds: Schema.array(Schema.natural()),
+      fromStatusIds: Schema.array(Schema.natural()),
+      toStatusIds: Schema.array(Schema.natural()),
+      requiredFieldIds: Schema.array(Schema.natural()),
+    });
+
+    const subissueTemplateSchema = Schema.object({
+      key: Schema.string(),
+      label: Schema.string(),
+      trackerId: Schema.natural(),
+      copyFieldIds: Schema.array(Schema.natural()),
+      defaultCustomFields: Schema.array(
+        Schema.object({
+          id: Schema.natural(),
+          value: Schema.union([Schema.string(), Schema.array(Schema.string())]),
+        })
+      ),
+      requiredFieldIds: Schema.array(Schema.natural()),
+      subjectPrefix: Schema.string(),
+    });
+
+    const fieldMetaSchema = Schema.object({
+      id: Schema.natural(),
+      expectedName: Schema.string(),
+      expectedAliases: Schema.array(Schema.string()),
+      format: Schema.string(),
+      multiple: Schema.boolean(),
+      options: Schema.array(Schema.string()),
+      filterable: Schema.union([Schema.const(true), Schema.const(false), Schema.const('unknown')]),
+    });
+
+    const containerIssueSchema = Schema.object({
+      issueId: Schema.natural(),
+      title: Schema.string(),
+      activityId: Schema.natural(),
+      activityName: Schema.string(),
+      defaultHours: Schema.number(),
+    });
+
+    // IMPORTANT: `transitionRequiredFields` and `subissueTemplates` MUST NOT set `.default([])`
+    // so omission (`undefined`) inherits top-level Profile rules while explicit `[]` disables them.
+    const projectOverrideSchema = Schema.object({
+      projectId: Schema.natural(),
+      transitionRequiredFields: Schema.array(transitionRuleSchema),
+      subissueTemplates: Schema.array(subissueTemplateSchema),
+    });
+
+    const profileObjectSchema = Schema.object({
+      schemaVersion: Schema.const(PROFILE_SCHEMA_VERSION),
+      name: Schema.string(),
+      instanceBaseUrl: Schema.string(),
+      textFormatting: Schema.union(['auto', 'textile', 'markdown']),
+      timezone: Schema.string(),
+      fieldMapping: Schema.object({
+        branchFieldId: Schema.union([Schema.natural(), Schema.const(null)]),
+        multiAssigneeFieldId: Schema.union([Schema.natural(), Schema.const(null)]),
+        completionDateFieldId: Schema.union([Schema.natural(), Schema.const(null)]),
+        progressNoteFieldId: Schema.union([Schema.natural(), Schema.const(null)]),
+        reopenReasonFieldId: Schema.union([Schema.natural(), Schema.const(null)]),
+      }),
+      fieldMeta: Schema.array(fieldMetaSchema),
+      transitionRequiredFields: Schema.array(transitionRuleSchema),
+      subissueTemplates: Schema.array(subissueTemplateSchema),
+      containerIssues: Schema.array(containerIssueSchema),
+      projectOverrides: Schema.array(projectOverrideSchema),
+      quirks: Schema.object({
+        batchQueryHonorsIncludeChildren: Schema.boolean(),
+        upgradeSameHostAttachmentHttp: Schema.boolean(),
+      }),
+    });
+
     return Schema.object({
+      schemaVersion: withVolatile(
+        Schema.union([1, 2])
+          .default(CONFIG_SCHEMA_VERSION)
+          .description('配置结构版本（兼容 v1 持久化形态并自动读时迁移至 v2）')
+      ),
       baseUrl: withVolatile(
         Schema.string()
           .default('')
-          .description('Scutech Redmine 基地址（留空时回退 REDMINE_BASE_URL 或默认值，自动保留 /redmine/ 子路径）')
+          .description('Redmine 服务基地址（如 https://redmine.example.com/，留空时回退 REDMINE_BASE_URL 环境变量）')
       ),
       apiKey: withVolatile(
         Schema.string()
           .role('secret')
           .default('')
-          .description('Redmine API 访问密钥（留空时回退读取 REDMINE_API_KEY 环境变量）')
+          .description('Redmine API 访问密钥（优先存入本机 DSH 凭据存储，留空时回退 REDMINE_API_KEY 环境变量）')
       ),
       defaultProjectId: withVolatile(
-        Schema.natural().default(DEFAULT_PROJECT_ID).description('默认项目数值 ID (DBackup=13)')
+        Schema.natural().default(DEFAULT_PROJECT_ID).description('默认项目数值 ID（0 表示首启通过项目选择器选定）')
       ),
       defaultProjectKey: withVolatile(
-        Schema.string().default(DEFAULT_PROJECT_KEY).description('默认项目标识 (dbackup2)')
+        Schema.string().default(DEFAULT_PROJECT_KEY).description('默认项目标识（identifier，可选）')
       ),
       defaultQaAssigneeId: withVolatile(
-        Schema.natural().default(0).description('提测子任务默认测试负责人 ID（0 表示不指定）')
+        Schema.natural().default(0).description('创建测试子任务时的默认指派人 ID（0 表示不指定）')
       ),
       allowInsecureTls: withVolatile(
         Schema.boolean().default(false).description('是否跳过上游 TLS 证书校验（默认关闭）')
@@ -316,20 +489,35 @@ export function buildSchemasteryConfig(Schema) {
         Schema.string().default('').description('可选：覆写插件在线更新清单 URL（默认指向 catwithoutear/dsh-plugins）')
       ),
       defaultGitlabRepoUrl: withVolatile(
-        Schema.string().default('').description('可选：无 Git 工作区会话下按 cf_56 分支反查 GitLab MR 的默认仓库地址（如 https://gitlab.scutech.com/dbackup/dbackup2）')
+        Schema.string().default('').description('可选：无 Git 工作区会话下按分支字段反查 GitLab MR 的默认仓库地址（如 https://gitlab.example.com/group/project）')
+      ),
+      textFormatting: withVolatile(
+        Schema.union(['auto', 'textile', 'markdown'])
+          .default('auto')
+          .description('Redmine 正文格式（auto 自动读取/纯文本安全写入，或显式指定 textile / markdown）')
+      ),
+      timezone: withVolatile(
+        Schema.string()
+          .default('')
+          .description('IANA 时区（如 Asia/Shanghai、UTC、America/Los_Angeles；留空默认使用系统/浏览器时区）')
+      ),
+      profile: withVolatile(
+        Schema.union([profileObjectSchema, Schema.const(null)])
+          .default(null)
+          .description('可选自定义 Profile JSON（schemaVersion: 2，用于映射自定义字段、流转必填项与子单模板）')
       ),
       cacheTtlMs: withVolatile(
-        Schema.natural().default(60_000).description('迭代单据池服务端内存缓存毫秒数')
+        Schema.natural().default(60_000).description('单据池服务端内存缓存毫秒数')
       ),
       dailyQuota: withVolatile(
         Schema.object({
           monToThuHours: Schema.number().default(8.0),
-          fridayHours: Schema.number().default(6.0),
+          fridayHours: Schema.number().default(8.0),
           weekendHours: Schema.number().default(0.0),
           quotaOverrides: Schema.dict(Schema.number()).default({}),
         }).default({
           monToThuHours: 8.0,
-          fridayHours: 6.0,
+          fridayHours: 8.0,
           weekendHours: 0.0,
           quotaOverrides: {},
         })
