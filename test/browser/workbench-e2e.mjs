@@ -44,10 +44,24 @@ function shanghaiToday() {
   return `${y}-${m}-${d}`;
 }
 
+function collectJsFilesRecursive(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const results = [];
+  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectJsFilesRecursive(full));
+    } else if (entry.isFile() && entry.name.endsWith('.js')) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
 function collectDeclaredDataActions() {
   const files = [
-    path.join(ROOT, 'web/views/workbench.js'),
-    path.join(ROOT, 'web/views/companion-bar.js'),
+    ...collectJsFilesRecursive(path.join(ROOT, 'web/views')),
     path.join(ROOT, 'src/adapters/textile-macro-codec.js'),
   ];
   const actions = new Set();

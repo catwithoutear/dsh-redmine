@@ -1,0 +1,597 @@
+/**
+ * DSH Settings section panel for `dsh-redmine` configuration & connection checks.
+ */
+import { RedmineWorkbenchApiClient } from '../../web/core/api-client.js';
+import {
+  normalizeAutoRefreshMinutes,
+  normalizeClientThemeMode,
+  parseNonNegativeNumber,
+  resolveEffectiveTheme,
+} from './constants.js';
+
+export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}) {
+  const h = React.createElement;
+  const SafeStyleSheet = StyleSheet || (() => null);
+
+  function SettingsPanel({ ctx, configBridge, t, onClose }) {
+    const snap = React.useSyncExternalStore(configBridge.subscribe, configBridge.getSnapshot);
+    const val = snap?.value && typeof snap.value === 'object' ? snap.value : {};
+    const form = configBridge.getForm();
+    const writable = Boolean(form && snap?.status !== 'unavailable' && snap?.writable !== false);
+
+    const [baseUrl, setBaseUrl] = React.useState(() => String(val.baseUrl ?? ''));
+    const [apiKeyInput, setApiKeyInput] = React.useState('');
+    const [hasStoredKey, setHasStoredKey] = React.useState(() => Boolean(val.apiKey));
+    const [projectId, setProjectId] = React.useState(() => String(val.defaultProjectId ?? 13));
+    const [projectKey, setProjectKey] = React.useState(() => String(val.defaultProjectKey ?? 'dbackup2'));
+    const [qaId, setQaId] = React.useState(() => String(val.defaultQaAssigneeId ?? 0));
+    const [krokiBaseUrl, setKrokiBaseUrl] = React.useState(() => String(val.krokiBaseUrl ?? ''));
+    const [defaultGitlabRepoUrl, setDefaultGitlabRepoUrl] = React.useState(() => String(val.defaultGitlabRepoUrl ?? ''));
+    const [allowInsecureTls, setAllowInsecureTls] = React.useState(() => Boolean(val.allowInsecureTls));
+    const [themeMode, setThemeMode] = React.useState(() => normalizeClientThemeMode(val.theme));
+    const [autoRefreshMinutes, setAutoRefreshMinutes] = React.useState(() =>
+      normalizeAutoRefreshMinutes(val.autoRefreshMinutes)
+    );
+    const [desktopNotifications, setDesktopNotifications] = React.useState(() => Boolean(val.desktopNotifications));
+    const [monToThu, setMonToThu] = React.useState(() => String(val.dailyQuota?.monToThuHours ?? 8));
+    const [friday, setFriday] = React.useState(() => String(val.dailyQuota?.fridayHours ?? 6));
+    const [weekend, setWeekend] = React.useState(() => String(val.dailyQuota?.weekendHours ?? 0));
+
+    const [credStorage, setCredStorage] = React.useState({
+      available: false,
+      writable: false,
+      hasStoredRecord: false,
+      recordKey: 'dsh-redmine/default',
+    });
+    const [pluginVersion, setPluginVersion] = React.useState('');
+
+    const mountedRef = React.useRef(true);
+    React.useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+      };
+    }, []);
+
+    const [saving, setSaving] = React.useState(false);
+    const [saveMsg, setSaveMsg] = React.useState('');
+    const [connStatus, setConnStatus] = React.useState('');
+    const [testing, setTesting] = React.useState(false);
+
+    const loadCredentialStatus = React.useCallback(async () => {
+      try {
+        const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const status = await apiClient.getCredentialsStatus();
+        if (!mountedRef.current) return status;
+        if (status?.pluginVersion) setPluginVersion(String(status.pluginVersion));
+        if (status?.credentialStorage) {
+          setCredStorage(status.credentialStorage);
+          setHasStoredKey(Boolean(status.credentialStorage.hasStoredRecord || status.configSource === 'settings' || val.apiKey));
+        }
+        return status;
+      } catch {
+        return null;
+      }
+    }, [val.apiKey]);
+
+    React.useEffect(() => {
+      setBaseUrl(String(val.baseUrl ?? ''));
+      setProjectId(String(val.defaultProjectId ?? 13));
+      setProjectKey(String(val.defaultProjectKey ?? 'dbackup2'));
+      setQaId(String(val.defaultQaAssigneeId ?? 0));
+      setKrokiBaseUrl(String(val.krokiBaseUrl ?? ''));
+      setDefaultGitlabRepoUrl(String(val.defaultGitlabRepoUrl ?? ''));
+      setAllowInsecureTls(Boolean(val.allowInsecureTls));
+      setThemeMode(normalizeClientThemeMode(val.theme));
+      setAutoRefreshMinutes(normalizeAutoRefreshMinutes(val.autoRefreshMinutes));
+      setDesktopNotifications(Boolean(val.desktopNotifications));
+      setMonToThu(String(val.dailyQuota?.monToThuHours ?? 8));
+      setFriday(String(val.dailyQuota?.fridayHours ?? 6));
+      setWeekend(String(val.dailyQuota?.weekendHours ?? 0));
+    }, [
+      val.baseUrl,
+      val.defaultProjectId,
+      val.defaultProjectKey,
+      val.defaultQaAssigneeId,
+      val.krokiBaseUrl,
+      val.defaultGitlabRepoUrl,
+      val.allowInsecureTls,
+      val.theme,
+      val.autoRefreshMinutes,
+      val.desktopNotifications,
+      val.dailyQuota?.monToThuHours,
+      val.dailyQuota?.fridayHours,
+      val.dailyQuota?.weekendHours,
+    ]);
+
+    const runConnectionCheck = React.useCallback(async () => {
+      setTesting(true);
+      setConnStatus(t('testingConn'));
+      try {
+        const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const boot = await apiClient.getBootstrap();
+        if (boot?.pluginVersion) setPluginVersion(String(boot.pluginVersion));
+        if (boot?.credentialStorage) {
+          setCredStorage(boot.credentialStorage);
+          setHasStoredKey(Boolean(boot.credentialStorage.hasStoredRecord || boot.configSource === 'settings'));
+        } else {
+          setHasStoredKey(Boolean(val.apiKey || boot?.configSource === 'settings'));
+        }
+        if (boot.configured === false) {
+          setConnStatus(boot.configMessage || '尚未配置 Redmine API 密钥。');
+        } else {
+          const userLabel = boot.currentUser?.name || boot.currentUser?.login || `ID ${boot.currentUser?.id || ''}`;
+          const srcMap = {
+            credentials: 'DSH 凭据存储 (~/.dsh/.credentials.yaml)',
+            'credentials-ref': 'DSH 凭据引用',
+            env: '环境变量',
+            settings: '旧版插件配置',
+          };
+          const srcLabel = srcMap[boot.configSource] || '插件设置';
+          setConnStatus(
+            `连接正常：当前用户 ${userLabel}，活跃版本 ${boot.openVersions?.length ?? 0} 个，凭据来源：${srcLabel}（${boot.baseUrl || ''}）`
+          );
+        }
+      } catch (err) {
+        setConnStatus(`连接检测失败：${err?.message || String(err)}`);
+      } finally {
+        setTesting(false);
+      }
+    }, [t, val.apiKey]);
+
+    React.useEffect(() => {
+      void loadCredentialStatus();
+      void runConnectionCheck();
+    }, [loadCredentialStatus, runConnectionCheck]);
+
+    const handleSave = async (event) => {
+      if (event) event.preventDefault();
+      if (!writable && !credStorage.writable) return;
+      setSaving(true);
+      setSaveMsg('');
+      try {
+        const pidNum = Math.max(1, parseInt(projectId, 10) || 13);
+        const qaNum = Math.max(0, parseInt(qaId, 10) || 0);
+        const mth = parseNonNegativeNumber(monToThu, 8);
+        const fri = parseNonNegativeNumber(friday, 6);
+        const wk = parseNonNegativeNumber(weekend, 0);
+        const normBaseUrl = baseUrl.trim();
+        const normProjectKey = projectKey.trim() || 'dbackup2';
+        const normKroki = krokiBaseUrl.trim();
+        const normGitlabRepo = defaultGitlabRepoUrl.trim();
+        const normTheme = normalizeClientThemeMode(themeMode);
+        const normRefresh = normalizeAutoRefreshMinutes(autoRefreshMinutes);
+        const normNotif = Boolean(desktopNotifications);
+
+        const prevBaseUrl = String(val.baseUrl ?? '').trim();
+        const prevPid = Math.max(1, parseInt(String(val.defaultProjectId ?? 13), 10) || 13);
+        const prevProjectKey = String(val.defaultProjectKey ?? 'dbackup2').trim() || 'dbackup2';
+        const prevQa = Math.max(0, parseInt(String(val.defaultQaAssigneeId ?? 0), 10) || 0);
+        const prevInsecure = Boolean(val.allowInsecureTls);
+        const prevKroki = String(val.krokiBaseUrl ?? '').trim();
+        const prevGitlabRepo = String(val.defaultGitlabRepoUrl ?? '').trim();
+        const prevMth = parseNonNegativeNumber(val.dailyQuota?.monToThuHours ?? 8, 8);
+        const prevFri = parseNonNegativeNumber(val.dailyQuota?.fridayHours ?? 6, 6);
+        const prevWk = parseNonNegativeNumber(val.dailyQuota?.weekendHours ?? 0, 0);
+
+        const hasNewApiKey = Boolean(apiKeyInput.trim());
+        const nonUiChanged =
+          normBaseUrl !== prevBaseUrl ||
+          hasNewApiKey ||
+          pidNum !== prevPid ||
+          normProjectKey !== prevProjectKey ||
+          qaNum !== prevQa ||
+          Boolean(allowInsecureTls) !== prevInsecure ||
+          normKroki !== prevKroki ||
+          normGitlabRepo !== prevGitlabRepo ||
+          mth !== prevMth ||
+          fri !== prevFri ||
+          wk !== prevWk;
+
+        if (writable && form) {
+          await form.set('theme', normTheme);
+          await form.set('autoRefreshMinutes', normRefresh);
+          await form.set('desktopNotifications', normNotif);
+        }
+
+        if (nonUiChanged) {
+          if (hasNewApiKey) {
+            const trimmedKey = apiKeyInput.trim();
+            const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+            let savedToHostCreds = false;
+            try {
+              const credRes = await apiClient.saveCredentials(trimmedKey);
+              savedToHostCreds = true;
+              if (credRes?.credentialStorage) {
+                setCredStorage(credRes.credentialStorage);
+              }
+              if (writable && form) {
+                if (typeof form.unset === 'function') {
+                  await form.unset('apiKey').catch(() => form.set('apiKey', ''));
+                } else {
+                  await form.set('apiKey', '');
+                }
+              }
+            } catch (credErr) {
+              if (credErr?.status === 503 && credErr?.payload?.code === 'CREDENTIALS_UNAVAILABLE' && writable && form) {
+                await form.set('apiKey', trimmedKey);
+              } else {
+                throw credErr;
+              }
+            }
+            if (savedToHostCreds || (writable && form)) {
+              setApiKeyInput('');
+              setHasStoredKey(true);
+            }
+          }
+          if (writable && form) {
+            await form.set('baseUrl', normBaseUrl);
+            await form.set('defaultProjectId', pidNum);
+            await form.set('defaultProjectKey', normProjectKey);
+            await form.set('defaultQaAssigneeId', qaNum);
+            await form.set('allowInsecureTls', Boolean(allowInsecureTls));
+            await form.set('krokiBaseUrl', normKroki);
+            await form.set('defaultGitlabRepoUrl', normGitlabRepo);
+            await form.set('dailyQuota', {
+              monToThuHours: mth,
+              fridayHours: fri,
+              weekendHours: wk,
+              quotaOverrides: val.dailyQuota?.quotaOverrides || {},
+            });
+          }
+          setSaveMsg(t('saved'));
+          configBridge.notifySaved();
+          await loadCredentialStatus();
+          await runConnectionCheck();
+        } else {
+          setSaveMsg(t('savedPrefs'));
+        }
+      } catch (err) {
+        setSaveMsg(`${t('saveFailed')} ${err?.message || ''}`.trim());
+      } finally {
+        setSaving(false);
+      }
+    };
+
+    const handleClearKey = async () => {
+      if (!writable && !credStorage.writable) return;
+      setSaving(true);
+      try {
+        const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        try {
+          const credRes = await apiClient.clearCredentials();
+          if (credRes?.credentialStorage) {
+            setCredStorage(credRes.credentialStorage);
+          }
+        } catch (credErr) {
+          if (!(credErr?.status === 503 && credErr?.payload?.code === 'CREDENTIALS_UNAVAILABLE')) {
+            throw credErr;
+          }
+        }
+        if (writable && form) {
+          if (typeof form.unset === 'function') {
+            await form.unset('apiKey').catch(() => form.set('apiKey', ''));
+          } else {
+            await form.set('apiKey', '');
+          }
+        }
+        setApiKeyInput('');
+        setHasStoredKey(false);
+        setSaveMsg('已清空保存的 API 密钥（如环境变量存在则自动回退）。');
+        configBridge.notifySaved();
+        await loadCredentialStatus();
+        await runConnectionCheck();
+      } catch (err) {
+        setSaveMsg(`${t('saveFailed')} ${err?.message || ''}`.trim());
+      } finally {
+        setSaving(false);
+      }
+    };
+
+    const handleToggleDesktopNotif = async (checked) => {
+      if (checked && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+        try {
+          const perm = await Notification.requestPermission();
+          if (perm !== 'granted') {
+            setDesktopNotifications(false);
+            setSaveMsg('系统通知权限未授予，已保持仅应用内角标提醒。');
+            return;
+          }
+        } catch {
+          setDesktopNotifications(false);
+          return;
+        }
+      }
+      setDesktopNotifications(Boolean(checked));
+    };
+
+    const openWorkbench = () => {
+      if (typeof onClose === 'function') onClose();
+      if (typeof ctx?.layout?.selectPanel === 'function') {
+        ctx.layout.selectPanel('dsh-redmine');
+      }
+    };
+
+    const effectiveSettingsTheme = resolveEffectiveTheme(themeMode);
+    const isSettingsThemeOverride = themeMode !== 'auto';
+
+    return h(
+      'div',
+      {
+        className: 'rm-settings-wrap',
+        'data-theme': effectiveSettingsTheme,
+        'data-theme-override': isSettingsThemeOverride ? 'true' : undefined,
+        'data-dsh-redmine-settings': '1',
+      },
+      h(SafeStyleSheet),
+      h(
+        'div',
+        { className: 'rm-settings-card' },
+        h(
+          'div',
+          { className: 'rm-settings-row', style: { justifyContent: 'space-between' } },
+          h(
+            'div',
+            null,
+            h('h2', { className: 'rm-settings-title' }, t('settingsTitle')),
+            h('p', { className: 'rm-settings-subtitle' }, t('settingsDesc'))
+          ),
+          h('button', { type: 'button', className: 'rm-btn rm-btn-primary', onClick: openWorkbench }, t('openWorkbench'))
+        ),
+        connStatus && h('div', { className: 'rm-settings-status', role: 'status' }, connStatus),
+        !writable && h('div', { className: 'rm-settings-status', role: 'status' }, t('formUnavailable'))
+      ),
+      h(
+        'form',
+        { className: 'rm-settings-card', onSubmit: handleSave },
+        h(
+          'div',
+          { className: 'rm-settings-field' },
+          h('label', { className: 'rm-settings-label', htmlFor: 'rm-cfg-baseurl' }, t('fieldBaseUrl')),
+          h('input', {
+            id: 'rm-cfg-baseurl',
+            type: 'url',
+            className: 'rm-input',
+            value: baseUrl,
+            disabled: !writable || saving,
+            placeholder: 'https://redmine.scutech.com/redmine/',
+            onChange: (e) => setBaseUrl(e.target.value),
+          }),
+          h('span', { className: 'rm-settings-help' }, t('helpBaseUrl'))
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-field' },
+          h('label', { className: 'rm-settings-label', htmlFor: 'rm-cfg-apikey' }, t('fieldApiKey')),
+          h(
+            'div',
+            { className: 'rm-settings-row' },
+            h('input', {
+              id: 'rm-cfg-apikey',
+              type: 'password',
+              className: 'rm-input',
+              style: { flex: '1 1 260px' },
+              value: apiKeyInput,
+              disabled: (!writable && !credStorage.writable) || saving,
+              autoComplete: 'off',
+              placeholder: hasStoredKey ? '已保存密钥（留空保持不变，输入新值可覆盖）' : '输入个人 Redmine API Access Key',
+              onChange: (e) => setApiKeyInput(e.target.value),
+            }),
+            hasStoredKey &&
+              h(
+                'button',
+                { type: 'button', className: 'rm-btn', disabled: (!writable && !credStorage.writable) || saving, onClick: handleClearKey },
+                t('clearApiKey')
+              )
+          ),
+          h('span', { className: 'rm-settings-help' }, t('helpApiKey'))
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-grid' },
+          h(
+            'div',
+            { className: 'rm-settings-field' },
+            h('label', { className: 'rm-settings-label', htmlFor: 'rm-cfg-pid' }, t('fieldProjectId')),
+            h('input', {
+              id: 'rm-cfg-pid',
+              type: 'number',
+              min: 1,
+              className: 'rm-input',
+              value: projectId,
+              disabled: !writable || saving,
+              onChange: (e) => setProjectId(e.target.value),
+            })
+          ),
+          h(
+            'div',
+            { className: 'rm-settings-field' },
+            h('label', { className: 'rm-settings-label', htmlFor: 'rm-cfg-pkey' }, t('fieldProjectKey')),
+            h('input', {
+              id: 'rm-cfg-pkey',
+              type: 'text',
+              className: 'rm-input',
+              value: projectKey,
+              disabled: !writable || saving,
+              onChange: (e) => setProjectKey(e.target.value),
+            })
+          ),
+          h(
+            'div',
+            { className: 'rm-settings-field' },
+            h('label', { className: 'rm-settings-label', htmlFor: 'rm-cfg-qaid' }, t('fieldQaId')),
+            h('input', {
+              id: 'rm-cfg-qaid',
+              type: 'number',
+              min: 0,
+              className: 'rm-input',
+              value: qaId,
+              disabled: !writable || saving,
+              onChange: (e) => setQaId(e.target.value),
+            }),
+            h('span', { className: 'rm-settings-help' }, t('helpQaId'))
+          )
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-field' },
+          h('label', { className: 'rm-settings-label', htmlFor: 'rm-cfg-kroki' }, t('fieldKroki')),
+          h('input', {
+            id: 'rm-cfg-kroki',
+            type: 'url',
+            className: 'rm-input',
+            value: krokiBaseUrl,
+            disabled: !writable || saving,
+            placeholder: '留空禁用外部图表渲染',
+            onChange: (e) => setKrokiBaseUrl(e.target.value),
+          }),
+          h('span', { className: 'rm-settings-help' }, t('helpKroki'))
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-field' },
+          h('label', { className: 'rm-settings-label', htmlFor: 'rm-cfg-gitlab-repo' }, t('fieldGitlabRepo')),
+          h('input', {
+            id: 'rm-cfg-gitlab-repo',
+            type: 'text',
+            className: 'rm-input',
+            value: defaultGitlabRepoUrl,
+            disabled: !writable || saving,
+            placeholder: 'https://gitlab.scutech.com/dbackup/dbackup2',
+            onChange: (e) => setDefaultGitlabRepoUrl(e.target.value),
+          }),
+          h('span', { className: 'rm-settings-help' }, t('helpGitlabRepo'))
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-field' },
+          h('span', { className: 'rm-settings-label' }, t('fieldThemeTitle')),
+          h(
+            'div',
+            { className: 'rm-settings-row', role: 'group', 'aria-label': t('fieldThemeTitle') },
+            [
+              ['auto', t('themeAuto')],
+              ['light', t('themeLight')],
+              ['dark', t('themeDark')],
+            ].map(([modeKey, label]) =>
+              h(
+                'button',
+                {
+                  key: modeKey,
+                  type: 'button',
+                  className: `rm-btn${themeMode === modeKey ? ' rm-btn-active' : ''}`,
+                  'aria-pressed': String(themeMode === modeKey),
+                  disabled: !writable || saving,
+                  onClick: () => setThemeMode(modeKey),
+                },
+                label
+              )
+            )
+          ),
+          h('span', { className: 'rm-settings-help' }, t('helpTheme'))
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-field' },
+          h('span', { className: 'rm-settings-label' }, t('fieldAutoRefreshTitle')),
+          h(
+            'div',
+            { className: 'rm-settings-row', role: 'group', 'aria-label': t('fieldAutoRefreshTitle') },
+            [
+              [0, t('refreshOff')],
+              [1, '1 分钟'],
+              [5, '5 分钟'],
+              [10, '10 分钟'],
+              [15, '15 分钟'],
+            ].map(([mins, label]) =>
+              h(
+                'button',
+                {
+                  key: mins,
+                  type: 'button',
+                  className: `rm-btn${autoRefreshMinutes === mins ? ' rm-btn-active' : ''}`,
+                  'aria-pressed': String(autoRefreshMinutes === mins),
+                  disabled: !writable || saving,
+                  onClick: () => setAutoRefreshMinutes(mins),
+                },
+                label
+              )
+            )
+          ),
+          h('span', { className: 'rm-settings-help' }, t('helpAutoRefresh')),
+          h(
+            'label',
+            { className: 'rm-settings-row', style: { cursor: 'pointer', marginTop: '4px' } },
+            h('input', {
+              type: 'checkbox',
+              checked: desktopNotifications,
+              disabled: !writable || saving || autoRefreshMinutes === 0,
+              onChange: (e) => handleToggleDesktopNotif(e.target.checked),
+            }),
+            h('span', { className: 'rm-settings-help' }, t('fieldDesktopNotif'))
+          )
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-field' },
+          h('span', { className: 'rm-settings-label' }, t('fieldQuotaTitle')),
+          h(
+            'div',
+            { className: 'rm-settings-grid' },
+            [
+              ['rm-cfg-q-mth', t('fieldMonThu'), monToThu, setMonToThu],
+              ['rm-cfg-q-fri', t('fieldFri'), friday, setFriday],
+              ['rm-cfg-q-wk', t('fieldWeekend'), weekend, setWeekend],
+            ].map(([inputId, labelText, fieldVal, setter]) =>
+              h(
+                'div',
+                { key: inputId, className: 'rm-settings-field' },
+                h('label', { className: 'rm-settings-help', htmlFor: inputId }, labelText),
+                h('input', {
+                  id: inputId,
+                  type: 'number',
+                  step: '0.5',
+                  min: 0,
+                  max: 24,
+                  className: 'rm-input',
+                  value: fieldVal,
+                  disabled: !writable || saving,
+                  onChange: (e) => setter(e.target.value),
+                })
+              )
+            )
+          )
+        ),
+        h(
+          'label',
+          { className: 'rm-settings-row', style: { cursor: 'pointer' } },
+          h('input', {
+            type: 'checkbox',
+            checked: allowInsecureTls,
+            disabled: !writable || saving,
+            onChange: (e) => setAllowInsecureTls(e.target.checked),
+          }),
+          h('span', { className: 'rm-settings-label' }, t('fieldInsecureTls'))
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-row' },
+          h(
+            'button',
+            { type: 'submit', className: 'rm-btn rm-btn-primary', disabled: (!writable && !credStorage.writable) || saving },
+            saving ? t('saving') : t('save')
+          ),
+          h(
+            'button',
+            { type: 'button', className: 'rm-btn', disabled: testing, onClick: runConnectionCheck },
+            testing ? t('testingConn') : t('testConn')
+          )
+        ),
+        saveMsg && h('div', { className: 'rm-settings-status', role: 'status' }, saveMsg)
+      ),
+      SettingsUpdateCard ? h(SettingsUpdateCard, { pluginVersion, onVersionUpdated: setPluginVersion, t }) : null
+    );
+  }
+
+  return SettingsPanel;
+}

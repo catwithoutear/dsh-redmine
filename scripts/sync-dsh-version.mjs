@@ -98,6 +98,21 @@ export function computeUpdatedRange(currentRange, targetVersion) {
   return `${lowerToken} <=${target.raw}`;
 }
 
+function collectJsFilesRecursive(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const results = [];
+  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectJsFilesRecursive(full));
+    } else if (entry.isFile() && entry.name.endsWith('.js')) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
 function runStaticChecks(pkg) {
   const errors = [];
   if (pkg.private !== true) {
@@ -112,8 +127,8 @@ function runStaticChecks(pkg) {
   }
 
   const jsFiles = [
-    ...fs.readdirSync(path.join(ROOT, 'web/core')).filter((f) => f.endsWith('.js')).map((f) => path.join(ROOT, 'web/core', f)),
-    ...fs.readdirSync(path.join(ROOT, 'web/views')).filter((f) => f.endsWith('.js')).map((f) => path.join(ROOT, 'web/views', f)),
+    ...collectJsFilesRecursive(path.join(ROOT, 'web')),
+    ...collectJsFilesRecursive(path.join(ROOT, 'src/client')),
     path.join(ROOT, 'src/client-entry.js'),
   ];
   const hexColorRe = /#[0-9a-fA-F]{3,8}\b|rgba?\s*\(/;
@@ -134,7 +149,7 @@ function runStaticChecks(pkg) {
   if (!fs.existsSync(clientOut)) {
     errors.push('client.js is missing (run `npm run build:client`)');
   } else if (fs.readFileSync(clientOut, 'utf8') !== buildClientSource()) {
-    errors.push('client.js is out of date with web/ or src/client-entry.js (run `npm run build:client`)');
+    errors.push('client.js is out of date with web/ or src/client* (run `npm run build:client`)');
   }
   return errors;
 }
