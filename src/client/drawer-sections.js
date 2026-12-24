@@ -1,0 +1,317 @@
+/**
+ * Presentational section components for `RedmineIssueDrawer` (`src/client/drawer-sections.js`).
+ */
+import { isSafeClientHttpUrl } from './constants.js';
+
+export function makeDrawerSections(React) {
+  const h = React.createElement;
+
+  function DrawerIssuePicker({
+    pickerQuery,
+    onPickerQueryChange,
+    pickerLoading,
+    filteredPicker,
+    targetIssueId,
+    onSelectIssue,
+  }) {
+    return h(
+      'div',
+      {
+        className: 'rm-card',
+        role: 'listbox',
+        'aria-label': '选择要绑定的 Redmine 单据',
+        style: { maxHeight: '220px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' },
+      },
+      h('input', {
+        type: 'search',
+        className: 'rm-input',
+        placeholder: '输入单号或标题筛选...',
+        value: pickerQuery,
+        onChange: (e) => onPickerQueryChange(e.target.value),
+      }),
+      pickerLoading && h('div', { className: 'rm-mr-hint' }, '加载经办单据中...'),
+      !pickerLoading &&
+        filteredPicker.slice(0, 20).map((iss) =>
+          h(
+            'button',
+            {
+              key: iss.id,
+              type: 'button',
+              role: 'option',
+              'aria-selected': String(iss.id === targetIssueId),
+              className: 'rm-listbox-option',
+              onClick: () => onSelectIssue(iss.id),
+            },
+            h(
+              'span',
+              { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+              `#${iss.id} ${iss.subject}`
+            )
+          )
+        )
+    );
+  }
+
+  function DrawerLinkedMrsSection({
+    linkedMrs,
+    mrItems,
+    showForgeHint,
+    sessionId,
+    onOpenForgeMr,
+    onOpenForgeChanges,
+    onTrackMr,
+  }) {
+    return h(
+      'div',
+      { className: 'rm-mr-section' },
+      h(
+        'div',
+        { className: 'rm-mr-section-head' },
+        h('span', null, `关联 GitLab MR (${mrItems.length})`),
+        linkedMrs?.cf_56 && h('span', { className: 'rm-code' }, linkedMrs.cf_56)
+      ),
+      showForgeHint && h('div', { className: 'rm-mr-hint' }, linkedMrs.forgeHint),
+      mrItems.map((mr) =>
+        h(
+          'div',
+          { key: mr.url, className: 'rm-mr-card' },
+          h(
+            'div',
+            { className: 'rm-group', style: { flexWrap: 'wrap' } },
+            mr.iid ? h('span', { className: 'rm-code' }, `!${mr.iid}`) : null,
+            mr.state &&
+              h(
+                'span',
+                { className: 'rm-badge', 'data-tone': mr.draft ? 'todo' : mr.state === 'merged' ? 'done' : 'doing' },
+                mr.draft ? 'Draft' : mr.state
+              ),
+            mr.checksRollup &&
+              mr.checksRollup !== 'none' &&
+              h(
+                'span',
+                {
+                  className: 'rm-badge',
+                  'data-tone':
+                    mr.checksRollup === 'success' ? 'done' : mr.checksRollup === 'failure' ? 'danger' : 'review',
+                },
+                mr.checksRollup === 'success'
+                  ? 'Pipeline 通过'
+                  : mr.checksRollup === 'failure'
+                    ? 'Pipeline 失败'
+                    : 'Pipeline 运行中'
+              ),
+            mr.unresolvedThreads > 0 &&
+              h('span', { className: 'rm-badge', 'data-tone': 'danger' }, `${mr.unresolvedThreads} 条未决讨论`)
+          ),
+          h('div', { className: 'rm-mr-title' }, mr.title || mr.url),
+          isSafeClientHttpUrl(mr.url) &&
+            h(
+              'div',
+              { className: 'rm-mr-actions' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rm-btn rm-btn-primary',
+                  onClick: () =>
+                    onOpenForgeMr(mr.url, { preferNewPane: false, sessionId, canOpenInForge: mr.canOpenInForge }),
+                },
+                mr.canOpenInForge ? '打开 MR 评审' : '浏览器打开 MR'
+              ),
+              mr.canOpenInForge &&
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'rm-btn',
+                    onClick: () =>
+                      onOpenForgeMr(mr.url, { preferNewPane: true, sessionId, canOpenInForge: mr.canOpenInForge }),
+                  },
+                  '分屏查看'
+                ),
+              mr.canOpenInForge &&
+                mr.trackedInSession &&
+                sessionId &&
+                onOpenForgeChanges &&
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'rm-btn',
+                    onClick: () => onOpenForgeChanges(sessionId, mr.url),
+                  },
+                  '代码差异'
+                ),
+              sessionId &&
+                !mr.trackedInSession &&
+                linkedMrs?.forgeState === 'ready' &&
+                h(
+                  'button',
+                  { type: 'button', className: 'rm-btn', onClick: () => onTrackMr(mr.url) },
+                  '关联到会话'
+                )
+            )
+        )
+      )
+    );
+  }
+
+  function DrawerOverviewTab({ detail, commentText, submitting, onCommentTextChange, onAddComment }) {
+    return h(
+      'div',
+      { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+      h('div', {
+        className: 'rm-prose',
+        dangerouslySetInnerHTML: { __html: detail.renderedDescriptionHtml || '<p>暂无任务描述</p>' },
+      }),
+      h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+        h('textarea', {
+          className: 'rm-textarea',
+          placeholder: '追加 Markdown 评论（自动转 Redmine Textile）...',
+          value: commentText,
+          disabled: submitting,
+          onChange: (e) => onCommentTextChange(e.target.value),
+        }),
+        h(
+          'div',
+          null,
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'rm-btn rm-btn-primary',
+              disabled: submitting || !commentText.trim(),
+              onClick: onAddComment,
+            },
+            '发表评论'
+          )
+        )
+      ),
+      Array.isArray(detail.journals) &&
+        detail.journals
+          .filter((j) => j.renderedNotesHtml)
+          .slice(-5)
+          .reverse()
+          .map((j) =>
+            h(
+              'div',
+              { key: j.id, className: 'rm-card' },
+              h('div', { className: 'rm-code' }, `${j.user?.name || ''} / ${j.createdOnUtc || ''}`),
+              h('div', { className: 'rm-prose', dangerouslySetInnerHTML: { __html: j.renderedNotesHtml } })
+            )
+          )
+    );
+  }
+
+  function DrawerActionsTab({
+    detail,
+    submitting,
+    tsHours,
+    tsActivityId,
+    tsComments,
+    activities,
+    onQuickTransition,
+    onTsHoursChange,
+    onTsActivityChange,
+    onTsCommentsChange,
+    onCommitQuickTime,
+  }) {
+    return h(
+      'div',
+      { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
+      h(
+        'div',
+        { className: 'rm-card', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+        h('div', { style: { fontWeight: 600 } }, '快捷状态流转'),
+        h(
+          'div',
+          { className: 'rm-group', style: { flexWrap: 'wrap' } },
+          (detail.allowedStatuses || [])
+            .filter((st) => st.id !== detail.status?.id)
+            .map((st) =>
+              h(
+                'button',
+                {
+                  key: st.id,
+                  type: 'button',
+                  className: 'rm-btn',
+                  disabled: submitting,
+                  onClick: () => onQuickTransition(st.id),
+                },
+                st.displayLabelZh || st.name
+              )
+            )
+        )
+      ),
+      h(
+        'div',
+        { className: 'rm-card', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+        h('div', { style: { fontWeight: 600 } }, '快捷登记工时（创建后不可删改）'),
+        h(
+          'div',
+          { className: 'rm-group', style: { flexWrap: 'wrap' } },
+          h('input', {
+            type: 'number',
+            step: '0.5',
+            min: '0.1',
+            max: '24',
+            className: 'rm-input',
+            style: { width: '90px' },
+            value: tsHours,
+            disabled: submitting,
+            onChange: (e) => onTsHoursChange(e.target.value),
+          }),
+          h('span', { className: 'rm-mr-hint' }, '小时')
+        ),
+        h(
+          'div',
+          { className: 'rm-group', style: { flexWrap: 'wrap' } },
+          activities.slice(0, 6).map((act) =>
+            h(
+              'button',
+              {
+                key: act.id,
+                type: 'button',
+                className: `rm-btn${Number(tsActivityId) === Number(act.id) ? ' rm-btn-active' : ''}`,
+                disabled: submitting,
+                onClick: () => onTsActivityChange(act.id),
+              },
+              act.name
+            )
+          )
+        ),
+        h('input', {
+          type: 'text',
+          className: 'rm-input',
+          placeholder: '工时说明（可选）',
+          value: tsComments,
+          disabled: submitting,
+          onChange: (e) => onTsCommentsChange(e.target.value),
+        }),
+        h(
+          'div',
+          null,
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'rm-btn rm-btn-primary',
+              disabled: submitting,
+              onClick: onCommitQuickTime,
+            },
+            '提交工时'
+          )
+        )
+      )
+    );
+  }
+
+  return {
+    DrawerIssuePicker,
+    DrawerLinkedMrsSection,
+    DrawerOverviewTab,
+    DrawerActionsTab,
+  };
+}

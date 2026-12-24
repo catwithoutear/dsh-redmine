@@ -19,6 +19,14 @@ Every change touching `web/styles/tokens.css`, `web/core/*.js`, `web/views/*.js`
    - **Natural Plain Chinese Labels**: Write user-facing buttons, tabs, empty states, and tooltips in natural engineer-friendly Chinese (`归属于我`, `多人协作`, `任务层级`, `每日工时`, `状态流转`, `登记工时`). Never leak internal protocol jargon (`INV-4`, `CAS`, `cf_106`, `SessionProjection`, `RFC`) into visible UI copy.
 5. **Proactive Headless Browser Dogfooding**:
    - Whenever `web/**` changes, load the workbench in a headless browser, toggle Light/Dark mode, open an issue detail drawer, test `Escape` inside an open dropdown, and verify zero console errors or text overflow before handing off.
+6. **Frontend Single-File Soft Limit**:
+   - Every frontend `.js` module under `web/` and `src/client*` (`web/**/*.js`, `src/client/**/*.js`, `src/client-entry.js`) MUST stay `<= 800` lines (target `<= 600` lines per module).
+7. **Bundle Concatenation & ESM Whitelist (`scripts/build-client.mjs`)**:
+   - `JS_SOURCES` MUST form a strict bottom-up **DAG** (every dependency ordered strictly before its dependents; zero circular ESM imports).
+   - Zero top-level identifier collisions across all files in `JS_SOURCES` (all concatenated chunks share one `'use strict'` `factory(require)` scope in `client.js`).
+   - Enforced strict ESM syntax whitelist (`validateModuleSyntaxForBundle`):
+     - Allowed `import`: ONLY unaliased named imports (`import { a, b } from '...';`, multi-line braces allowed, optional semicolon, NO trailing non-whitespace or comments on the closing line). Default, side-effect, namespace (`import * as`), and aliased (`as`) imports are forbidden.
+     - Allowed `export`: ONLY inline `export [async] function`, `export class`, `export const`, `export let`, or `export var` declarations. `export default`, `export *`, and `export { ... }` are forbidden.
 
 ---
 

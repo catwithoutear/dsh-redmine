@@ -1,0 +1,670 @@
+/**
+ * Right-sidebar Redmine issue drawer container (`RedmineIssueDrawer`).
+ */
+import { RedmineWorkbenchApiClient } from '../../web/core/api-client.js';
+import {
+  formatTimerHms,
+  isSafeClientHttpUrl,
+  normalizeClientThemeMode,
+  resolveEffectiveTheme,
+} from './constants.js';
+
+export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {}) {
+  const h = React.createElement;
+  const SafeStyleSheet = StyleSheet || (() => null);
+
+  function RedmineIssueDrawer({
+    ctx,
+    sessionId,
+    configBridge,
+    activityMonitor,
+    sessionIssueStore,
+    onOpenForgeMr,
+    onOpenForgeChanges,
+    onOpenInWorkbench,
+    onOpenSettings,
+  }) {
+    const {
+      DrawerIssuePicker,
+      DrawerLinkedMrsSection,
+      DrawerOverviewTab,
+      DrawerActionsTab,
+    } = DrawerSections || {};
+
+    const configSnap = React.useSyncExternalStore(
+      configBridge ? configBridge.subscribe : () => () => {},
+      configBridge ? configBridge.getSnapshot : () => null
+    );
+    const storeEntry = React.useSyncExternalStore(
+      sessionIssueStore.subscribe,
+      () => sessionIssueStore.getEntry(sessionId)
+    );
+    const configuredTheme = normalizeClientThemeMode(configSnap?.value?.theme);
+    const effectiveTheme = resolveEffectiveTheme(configuredTheme);
+    const isThemeOverride = configuredTheme !== 'auto';
+
+    const [detail, setDetail] = React.useState(null);
+    const [linkedMrs, setLinkedMrs] = React.useState(null);
+    const [loading, setLoading] = React.useState(false);
+    const [errorMsg, setErrorMsg] = React.useState('');
+    const [noticeMsg, setNoticeMsg] = React.useState('');
+    const [drawerTab, setDrawerTab] = React.useState('overview');
+    const [pickerOpen, setPickerOpen] = React.useState(false);
+    const [pickerQuery, setPickerQuery] = React.useState('');
+    const [pickerIssues, setPickerIssues] = React.useState([]);
+    const [pickerLoading, setPickerLoading] = React.useState(false);
+    const [commentText, setCommentText] = React.useState('');
+    const [submitting, setSubmitting] = React.useState(false);
+    const [tsHours, setTsHours] = React.useState('1.0');
+    const [tsActivityId, setTsActivityId] = React.useState(27);
+    const [tsComments, setTsComments] = React.useState('');
+    const [activities, setActivities] = React.useState([
+      { id: 27, name: '后端编码' },
+      { id: 34, name: '技术预研' },
+      { id: 17, name: '测试执行' },
+    ]);
+    const [timerTick, setTimerTick] = React.useState(0);
+    const [timerBusy, setTimerBusy] = React.useState(false);
+    const mountedRef = React.useRef(true);
+    const loadSeqRef = React.useRef(0);
+    const loadAbortRef = React.useRef(null);
+    const activitiesLoadedRef = React.useRef(false);
+    const targetIssueRef = React.useRef(null);
+
+    React.useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        if (loadAbortRef.current) {
+          try {
+            loadAbortRef.current.abort();
+          } catch {
+            // ignore
+          }
+          loadAbortRef.current = null;
+        }
+      };
+    }, []);
+
+    const projection = storeEntry?.projection || null;
+    const boundIssueId = projection?.boundIssue?.id || null;
+    const overrideIssueId = storeEntry?.overrideIssueId || null;
+    const targetIssueId = overrideIssueId || boundIssueId || null;
+    targetIssueRef.current = targetIssueId;
+
+    // Live 1s timer tick while session timer is running
+    React.useEffect(() => {
+      if (!projection?.timer?.running) return undefined;
+      const id = setInterval(() => setTimerTick((n) => n + 1), 1000);
+      return () => clearInterval(id);
+    }, [projection?.timer?.running]);
+
+    React.useEffect(() => {
+      if (sessionId) {
+        void sessionIssueStore.refresh(sessionId);
+      }
+    }, [sessionId, sessionIssueStore]);
+
+    const loadIssueAndMrs = React.useCallback(
+      async (issueId) => {
+        if (loadAbortRef.current) {
+          try {
+            loadAbortRef.current.abort();
+          } catch {
+            // ignore
+          }
+          loadAbortRef.current = null;
+        }
+        if (!issueId) {
+          setDetail(null);
+          setLinkedMrs(null);
+          setErrorMsg('');
+          setLoading(false);
+          return;
+        }
+        const seq = ++loadSeqRef.current;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        loadAbortRef.current = controller;
+        setLoading(true);
+        setErrorMsg('');
+        setLinkedMrs((prev) => (prev && Number(prev.issueId) === Number(issueId) ? prev : null));
+        try {
+          const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+          const detailPromise = api.getIssueDetail(issueId, {
+            sessionId: sessionId || undefined,
+            signal: controller?.signal,
+          });
+          const bootPromise = !activitiesLoadedRef.current
+            ? api.getBootstrap().catch(() => null)
+            : Promise.resolve(null);
+          const [detailRes, bootRes] = await Promise.all([detailPromise, bootPromise]);
+          if (!mountedRef.current || seq !== loadSeqRef.current) return;
+          setDetail(detailRes?.issue || null);
+          if (Array.isArray(bootRes?.activities) && bootRes.activities.length > 0) {
+            activitiesLoadedRef.current = true;
+            setActivities(bootRes.activities);
+          }
+          const mrsRes = await api
+            .getIssueLinkedMrs(issueId, {
+              sessionId: sessionId || undefined,
+              signal: controller?.signal,
+            })
+            .catch(() => null);
+          if (!mountedRef.current || seq !== loadSeqRef.current) return;
+          setLinkedMrs(mrsRes || null);
+        } catch (err) {
+          if (!mountedRef.current || seq !== loadSeqRef.current || err?.name === 'AbortError') return;
+          setErrorMsg(err?.message || '加载工单详情失败');
+        } finally {
+          if (loadAbortRef.current === controller) {
+            loadAbortRef.current = null;
+          }
+          if (mountedRef.current && seq === loadSeqRef.current) {
+            setLoading(false);
+          }
+        }
+      },
+      [sessionId]
+    );
+
+    React.useEffect(() => {
+      void loadIssueAndMrs(targetIssueId);
+    }, [targetIssueId, loadIssueAndMrs]);
+
+    const openPicker = async () => {
+      const next = !pickerOpen;
+      setPickerOpen(next);
+      if (next && pickerIssues.length === 0) {
+        setPickerLoading(true);
+        try {
+          const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+          const res = await api.listIssues({ scope: 'collab', includeClosed: false });
+          if (mountedRef.current) {
+            setPickerIssues(Array.isArray(res?.issues) ? res.issues.slice(0, 60) : []);
+          }
+        } catch {
+          // ignore
+        } finally {
+          if (mountedRef.current) setPickerLoading(false);
+        }
+      }
+    };
+
+    const handleBindIssue = async (issueId) => {
+      if (!sessionId) return;
+      setSubmitting(true);
+      setNoticeMsg('');
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const curRev = projection?.rev;
+        const res = await api.updateSessionBinding(sessionId, {
+          action: 'bind_issue',
+          issueId,
+          ...(curRev !== undefined ? { expectedRev: curRev } : {}),
+        });
+        if (!mountedRef.current) return;
+        sessionIssueStore.clearOverrideIssue(sessionId);
+        if (res?.projection) sessionIssueStore.setProjection(sessionId, res.projection);
+        setPickerOpen(false);
+        setNoticeMsg(`已绑定单据 #${issueId}`);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        if (err?.status === 409) {
+          void sessionIssueStore.refresh(sessionId);
+          setNoticeMsg('会话绑定状态已被外部更新，已自动刷新，请重试。');
+        } else {
+          setNoticeMsg(err?.message || '绑定单据失败');
+        }
+      } finally {
+        if (mountedRef.current) setSubmitting(false);
+      }
+    };
+
+    const handleUnbindIssue = async () => {
+      if (!sessionId) return;
+      setSubmitting(true);
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const res = await api.updateSessionBinding(sessionId, {
+          action: 'unbind_issue',
+          ...(projection?.rev !== undefined ? { expectedRev: projection.rev } : {}),
+        });
+        if (!mountedRef.current) return;
+        sessionIssueStore.clearOverrideIssue(sessionId);
+        if (res?.projection) sessionIssueStore.setProjection(sessionId, res.projection);
+        setDetail(null);
+        setLinkedMrs(null);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        if (err?.status === 409) {
+          void sessionIssueStore.refresh(sessionId);
+          setNoticeMsg('会话绑定状态已变更，已自动刷新，请重试。');
+        } else {
+          setNoticeMsg(err?.message || '解除绑定失败');
+        }
+      } finally {
+        if (mountedRef.current) setSubmitting(false);
+      }
+    };
+
+    const handleToggleTimer = async () => {
+      if (!sessionId || timerBusy) return;
+      const isRunning = Boolean(projection?.timer?.running);
+      setTimerBusy(true);
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const res = await api.updateSessionBinding(sessionId, {
+          action: isRunning ? 'pause_timer' : 'start_timer',
+          ...(projection?.rev !== undefined ? { expectedRev: projection.rev } : {}),
+        });
+        if (mountedRef.current && res?.projection) {
+          sessionIssueStore.setProjection(sessionId, res.projection);
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        if (err?.status === 409) {
+          void sessionIssueStore.refresh(sessionId);
+          setNoticeMsg('计时状态已同步更新，请重试。');
+        } else {
+          setNoticeMsg(err?.message || '计时操作失败');
+        }
+      } finally {
+        if (mountedRef.current) setTimerBusy(false);
+      }
+    };
+
+    const handleQuickTransition = async (statusId) => {
+      if (!detail) return;
+      const reqIssueId = detail.id;
+      setSubmitting(true);
+      setNoticeMsg('');
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const res = await api.updateIssue(reqIssueId, {
+          statusId,
+          expectedUpdatedOnUtc: detail.updatedOnUtc,
+          sessionId: sessionId || undefined,
+        });
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        if (res?.issue) {
+          setDetail(res.issue);
+          const nextStatusLabel = res.issue.status?.displayLabelZh || res.issue.status?.name || '';
+          activityMonitor?.recordOwnMutation(res.issue.id, res.issue.updatedOnUtc);
+          sessionIssueStore.syncBoundIssueStatus(sessionId, res.issue.id, nextStatusLabel);
+          setNoticeMsg(`单据 #${res.issue.id} 状态已更新为「${nextStatusLabel}」`);
+        }
+      } catch (err) {
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        if (err?.status === 422 && Array.isArray(err?.payload?.missingFields)) {
+          const labels = err.payload.missingFields.map((f) => f.label || f.key).join('、');
+          setNoticeMsg(`该流转需要补充必填字段（${labels}），请点击底部「在完整工作台打开」填写后提交。`);
+        } else {
+          setNoticeMsg(err?.message || '状态流转失败');
+        }
+      } finally {
+        if (mountedRef.current) setSubmitting(false);
+      }
+    };
+
+    const handleAddComment = async () => {
+      if (!detail || !commentText.trim()) return;
+      const reqIssueId = detail.id;
+      setSubmitting(true);
+      setNoticeMsg('');
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const res = await api.updateIssue(reqIssueId, {
+          commentMd: commentText.trim(),
+          appendAiNote: false,
+          expectedUpdatedOnUtc: detail.updatedOnUtc,
+          sessionId: sessionId || undefined,
+        });
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        if (res?.issue) {
+          setDetail(res.issue);
+          activityMonitor?.recordOwnMutation(res.issue.id, res.issue.updatedOnUtc);
+        }
+        setCommentText('');
+        setNoticeMsg('评论已发表。');
+      } catch (err) {
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        setNoticeMsg(err?.message || '发表评论失败');
+      } finally {
+        if (mountedRef.current) setSubmitting(false);
+      }
+    };
+
+    const handleCommitQuickTime = async () => {
+      if (!detail) return;
+      const reqIssueId = detail.id;
+      const hrs = Number(tsHours);
+      if (!Number.isFinite(hrs) || hrs <= 0) {
+        setNoticeMsg('请输入大于 0 的工时小时数。');
+        return;
+      }
+      setSubmitting(true);
+      setNoticeMsg('');
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const d = new Date(Date.now() + 8 * 3600_000);
+        const spentOn = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+        const res = await api.commitTimesheet({
+          batchIdempotencyKey: `drawer-${reqIssueId}-${Date.now()}`,
+          entries: [
+            {
+              issueId: reqIssueId,
+              hours: hrs,
+              activityId: Number(tsActivityId) || 27,
+              spentOn,
+              comments: tsComments.trim(),
+            },
+          ],
+        });
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        if (Array.isArray(res?.failedEntries) && res.failedEntries.length > 0) {
+          setNoticeMsg(res.failedEntries[0].message || '登记工时未成功');
+        } else {
+          setTsComments('');
+          setNoticeMsg(`已登记 ${hrs}h 工时至 #${reqIssueId}（${spentOn}）。`);
+          void loadIssueAndMrs(reqIssueId);
+        }
+      } catch (err) {
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        setNoticeMsg(err?.message || '登记工时失败');
+      } finally {
+        if (mountedRef.current) setSubmitting(false);
+      }
+    };
+
+    const handleTrackMr = async (mrUrl) => {
+      if (!sessionId || !isSafeClientHttpUrl(mrUrl)) return;
+      const reqIssueId = targetIssueRef.current;
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        await api.trackSessionMr(sessionId, mrUrl);
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        setLinkedMrs((prev) =>
+          prev && Array.isArray(prev.items)
+            ? { ...prev, items: prev.items.map((x) => (x.url === mrUrl ? { ...x, trackedInSession: true } : x)) }
+            : prev
+        );
+        setNoticeMsg('已将该 GitLab MR 关联到当前会话。');
+      } catch (err) {
+        if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
+        setNoticeMsg(err?.message || '关联 MR 失败');
+      }
+    };
+
+    const computeTimerSec = () => {
+      const tmr = projection?.timer;
+      if (!tmr) return 0;
+      const base = Number(tmr.accumulatedSec || 0);
+      if (tmr.running && typeof tmr.lastResumedAtMs === 'number') {
+        return base + Math.max(0, Math.floor((Date.now() - tmr.lastResumedAtMs) / 1000));
+      }
+      return base;
+    };
+
+    const elapsedSec = computeTimerSec();
+    void timerTick;
+    const filteredPicker = pickerQuery.trim()
+      ? pickerIssues.filter((iss) => {
+          const q = pickerQuery.trim().toLowerCase();
+          return String(iss.id).includes(q) || String(iss.subject || '').toLowerCase().includes(q);
+        })
+      : pickerIssues;
+
+    const activeLinkedMrs = linkedMrs && detail && Number(linkedMrs.issueId) === Number(detail.id) ? linkedMrs : null;
+    const mrItems = Array.isArray(activeLinkedMrs?.items) ? activeLinkedMrs.items : [];
+    const showForgeHint =
+      Boolean(activeLinkedMrs?.forgeHint) &&
+      (activeLinkedMrs.forgeState === 'unauthenticated' ||
+        activeLinkedMrs.forgeState === 'tool-missing' ||
+        activeLinkedMrs.forgeState === 'degraded');
+
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape' && pickerOpen) {
+        e.stopPropagation();
+        e.preventDefault();
+        setPickerOpen(false);
+      }
+    };
+
+    return h(
+      'div',
+      {
+        className: 'rm-drawer-root',
+        'data-theme': effectiveTheme,
+        'data-theme-override': isThemeOverride ? 'true' : undefined,
+        'data-dsh-redmine-drawer': '1',
+        onKeyDown: handleKeyDown,
+      },
+      h(SafeStyleSheet),
+      h(
+        'div',
+        { className: 'rm-drawer-header' },
+        h(
+          'div',
+          { className: 'rm-group', style: { justifyContent: 'space-between', width: '100%' } },
+          h(
+            'div',
+            { className: 'rm-group', style: { minWidth: 0 } },
+            targetIssueId ? h('span', { className: 'rm-code' }, `#${targetIssueId}`) : h('strong', null, 'Redmine 关联工单'),
+            detail?.status &&
+              h(
+                'span',
+                { className: 'rm-badge', 'data-tone': detail.status.columnKey || 'todo' },
+                detail.status.displayLabelZh || detail.status.name
+              )
+          ),
+          h(
+            'div',
+            { className: 'rm-group' },
+            sessionId &&
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rm-btn',
+                  disabled: submitting,
+                  'aria-expanded': String(pickerOpen),
+                  onClick: openPicker,
+                },
+                targetIssueId ? '切换单据' : '绑定单据'
+              ),
+            sessionId &&
+              projection?.boundIssue?.id &&
+              h(
+                'button',
+                { type: 'button', className: 'rm-btn', disabled: submitting, onClick: handleUnbindIssue },
+                '解绑'
+              )
+          )
+        ),
+        detail?.subject && h('div', { style: { fontWeight: 600, lineHeight: 1.4 } }, detail.subject),
+        detail &&
+          h(
+            'div',
+            { className: 'rm-group', style: { flexWrap: 'wrap' } },
+            detail.customFields?.cf_56 &&
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rm-btn',
+                  onClick: () => {
+                    const branch = detail.customFields.cf_56;
+                    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                      navigator.clipboard
+                        .writeText(branch)
+                        .then(() => {
+                          if (mountedRef.current) setNoticeMsg(`已复制分支名：${branch}`);
+                        })
+                        .catch(() => {
+                          if (mountedRef.current) setNoticeMsg(`分支名：${branch}`);
+                        });
+                    } else {
+                      setNoticeMsg(`分支名：${branch}`);
+                    }
+                  },
+                },
+                `分支: ${detail.customFields.cf_56}`
+              ),
+            sessionId &&
+              boundIssueId === detail.id &&
+              h(
+                'button',
+                { type: 'button', className: 'rm-btn', disabled: timerBusy, onClick: handleToggleTimer },
+                `${projection.timer?.running ? '暂停' : '计时'} ${formatTimerHms(elapsedSec)}`
+              ),
+            sessionId &&
+              overrideIssueId &&
+              boundIssueId &&
+              overrideIssueId !== boundIssueId &&
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rm-btn',
+                  onClick: () => sessionIssueStore.clearOverrideIssue(sessionId),
+                },
+                `返回绑定 #${boundIssueId}`
+              )
+          ),
+        pickerOpen &&
+          DrawerIssuePicker &&
+          h(DrawerIssuePicker, {
+            pickerQuery,
+            onPickerQueryChange: setPickerQuery,
+            pickerLoading,
+            filteredPicker,
+            targetIssueId,
+            onSelectIssue: handleBindIssue,
+          })
+      ),
+      h(
+        'div',
+        { className: 'rm-drawer-body' },
+        noticeMsg && h('div', { className: 'rm-banner-bar', role: 'status' }, noticeMsg),
+        errorMsg &&
+          h(
+            'div',
+            { className: 'rm-banner-bar', 'data-tone': 'danger', role: 'alert' },
+            errorMsg,
+            onOpenSettings &&
+              h(
+                'button',
+                { type: 'button', className: 'rm-btn', style: { marginLeft: '8px' }, onClick: onOpenSettings },
+                '打开设置'
+              )
+          ),
+        !targetIssueId &&
+          !loading &&
+          h(
+            'div',
+            { className: 'rm-card', style: { padding: '14px' } },
+            h('div', { style: { fontWeight: 600, marginBottom: '6px' } }, '当前会话尚未绑定 Redmine 工单'),
+            h(
+              'p',
+              { className: 'rm-mr-hint', style: { margin: '0 0 10px 0' } },
+              '点击上方「绑定单据」选择当前正在处理的工单，即可同步查看关联 GitLab MR、流转状态与记录工时。'
+            )
+          ),
+        loading && !detail && h('div', { className: 'rm-mr-hint' }, '正在加载工单详情与关联 MR...'),
+        detail &&
+          (mrItems.length > 0 || showForgeHint) &&
+          DrawerLinkedMrsSection &&
+          h(DrawerLinkedMrsSection, {
+            linkedMrs,
+            mrItems,
+            showForgeHint,
+            sessionId,
+            onOpenForgeMr,
+            onOpenForgeChanges,
+            onTrackMr: handleTrackMr,
+          }),
+        detail &&
+          h(
+            'div',
+            { className: 'rm-tabs', role: 'tablist', 'aria-label': '工单抽屉分栏' },
+            h(
+              'button',
+              {
+                type: 'button',
+                role: 'tab',
+                className: 'rm-tab-btn',
+                'aria-selected': String(drawerTab === 'overview'),
+                onClick: () => setDrawerTab('overview'),
+              },
+              `详情与评论 (${detail.journals?.length || 0})`
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                role: 'tab',
+                className: 'rm-tab-btn',
+                'aria-selected': String(drawerTab === 'actions'),
+                onClick: () => setDrawerTab('actions'),
+              },
+              '状态与工时'
+            )
+          ),
+        detail &&
+          drawerTab === 'overview' &&
+          DrawerOverviewTab &&
+          h(DrawerOverviewTab, {
+            detail,
+            commentText,
+            submitting,
+            onCommentTextChange: setCommentText,
+            onAddComment: handleAddComment,
+          }),
+        detail &&
+          drawerTab === 'actions' &&
+          DrawerActionsTab &&
+          h(DrawerActionsTab, {
+            detail,
+            submitting,
+            tsHours,
+            tsActivityId,
+            tsComments,
+            activities,
+            onQuickTransition: handleQuickTransition,
+            onTsHoursChange: setTsHours,
+            onTsActivityChange: setTsActivityId,
+            onTsCommentsChange: setTsComments,
+            onCommitQuickTime: handleCommitQuickTime,
+          })
+      ),
+      h(
+        'div',
+        { className: 'rm-drawer-footer' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'rm-btn',
+            onClick: () => onOpenInWorkbench(sessionId, targetIssueId),
+          },
+          '在完整工作台打开'
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'rm-btn',
+            disabled: loading,
+            onClick: () => {
+              if (sessionId) void sessionIssueStore.refresh(sessionId);
+              if (targetIssueId) void loadIssueAndMrs(targetIssueId);
+            },
+          },
+          loading ? '刷新中...' : '刷新'
+        )
+      )
+    );
+  }
+
+  return RedmineIssueDrawer;
+}
