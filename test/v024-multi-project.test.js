@@ -769,20 +769,24 @@ test('V24-08 (P0 #1 & P1 #5): Package entry exports, real DSH ctx/session reader
     assert.equal(boundSnap.boundIssue.timeTracking, true);
     assert.equal(boundSnap.instanceBaseUrl, mock.baseUrl);
 
-    // Real DSH 0.2.3+/0.3.0-rc.1 Cordis ctx with sessionProjections.getProjections(session, keys) -> { values }
+    // Real DSH 0.2.3+/0.3.0-rc.1 Cordis ctx with ctx.get('sessionProjections') -> getProjections(session, keys) -> { values }
     const sessionObj = { id: 'sess-bound', workspaceRoot: os.tmpdir() };
     let capturedArgs = null;
+    const spService = {
+      async getProjections(sess, keys) {
+        capturedArgs = { sess, keys };
+        return { values: { redmineSession: boundSnap } };
+      },
+      stateOf() {
+        throw new Error('Deprecated stateOf must never be called when getProjections exists');
+      },
+    };
     const realCordisCtx = {
       inject() {},
       effect() {},
-      get() {
-        throw new Error('Must never call Cordis ctx.get(sessionId)');
-      },
-      sessionProjections: {
-        async getProjections(sess, keys) {
-          capturedArgs = { sess, keys };
-          return { values: { redmineSession: boundSnap } };
-        },
+      get(name) {
+        if (name === 'sessionProjections') return spService;
+        throw new Error(`Unexpected Cordis ctx.get(${String(name)})`);
       },
     };
     const fromCordisCtx = await pkgReadRedmineSessionProjection(realCordisCtx, sessionObj);
@@ -791,11 +795,33 @@ test('V24-08 (P0 #1 & P1 #5): Package entry exports, real DSH ctx/session reader
     assert.equal(fromCordisCtx.issueId, 901);
     assert.equal(fromCordisCtx.projectId, 10);
 
-    // Empty `{ values: {} }` must return null, NOT fabricate a synthetic projection
+    // Empty `{ values: {} }` must return null AND must NOT fall through to deprecated `stateOf()`!
+    let deprecatedStateOfCalls = 0;
     const emptyValuesCtx = {
-      sessionProjections: { getProjections: async () => ({ values: {} }) },
+      sessionProjections: {
+        getProjections: async () => ({ values: {} }),
+        stateOf: () => {
+          deprecatedStateOfCalls += 1;
+          return boundSnap;
+        },
+      },
     };
     assert.equal(await pkgReadRedmineSessionProjection(emptyValuesCtx, sessionObj), null);
+    assert.equal(deprecatedStateOfCalls, 0, 'Must never call deprecated stateOf when getProjections exists');
+
+    // Cordis v4 proxy ctx that throws synchronously on direct `.sessionProjections` access must return null safely
+    const throwingProxyCtx = {
+      inject() {},
+      effect() {},
+      get(name) {
+        if (name === 'sessionProjections') return undefined;
+        return undefined;
+      },
+      get sessionProjections() {
+        throw new Error('Cordis proxy throw: service not injected');
+      },
+    };
+    assert.equal(await pkgReadRedmineSessionProjection(throwingProxyCtx, sessionObj), null);
 
     // Handle `stateOf(session)` + throwing host graceful null + boolean ID rejection
     const handleHost = { stateOf: (sess) => (sess === sessionObj ? boundSnap : null) };

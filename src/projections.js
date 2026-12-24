@@ -23,15 +23,33 @@ export async function readRedmineSessionProjection(hostOrRegistry, sessionOrId) 
       : '';
   if (!isSessionObj && !sid) return null;
 
-  // Unwrap Cordis `ctx` -> `ctx.sessionProjections` when passed directly
+  // Safely unwrap Cordis v4 `ctx` via `ctx.get('sessionProjections')` inside try/catch so
+  // uninjected/inactive Cordis proxies never throw synchronously.
   const isCordisCtx =
     typeof hostOrRegistry === 'object' &&
     typeof hostOrRegistry.inject === 'function' &&
     typeof hostOrRegistry.effect === 'function';
-  const target =
-    hostOrRegistry.sessionProjections && typeof hostOrRegistry.sessionProjections === 'object'
-      ? hostOrRegistry.sessionProjections
-      : hostOrRegistry;
+  let target = null;
+  if (isCordisCtx) {
+    try {
+      target =
+        typeof hostOrRegistry.get === 'function'
+          ? hostOrRegistry.get('sessionProjections')
+          : hostOrRegistry.sessionProjections;
+    } catch {
+      return null;
+    }
+    if (!target || typeof target !== 'object') return null;
+  } else {
+    try {
+      target =
+        hostOrRegistry.sessionProjections && typeof hostOrRegistry.sessionProjections === 'object'
+          ? hostOrRegistry.sessionProjections
+          : hostOrRegistry;
+    } catch {
+      return null;
+    }
+  }
 
   const looksLikeProjection = (obj) =>
     Boolean(
@@ -64,6 +82,8 @@ export async function readRedmineSessionProjection(hostOrRegistry, sessionOrId) 
   };
 
   let raw = null;
+  // When `getProjections` is present (DSH 0.2.3+ / 0.3.0-rc.1), treat it as authoritative and
+  // never fall through to deprecated `ctx.sessionProjections.stateOf()` on empty `{ values: {} }`.
   if (typeof target.getProjections === 'function') {
     try {
       const res = await target.getProjections(sessionOrId, [REDMINE_SESSION_PROJECTION_KEY]);
@@ -71,31 +91,27 @@ export async function readRedmineSessionProjection(hostOrRegistry, sessionOrId) 
     } catch {
       raw = null;
     }
-  }
-  if (!raw && typeof target.stateOf === 'function') {
+  } else if (typeof target.stateOf === 'function') {
     try {
       const res = await target.stateOf(sessionOrId, REDMINE_SESSION_PROJECTION_KEY);
       raw = unwrapProjectionPayload(res);
     } catch {
       raw = null;
     }
-  }
-  if (!raw && typeof target.getState === 'function') {
+  } else if (typeof target.getState === 'function') {
     try {
       const res = await target.getState(sessionOrId, REDMINE_SESSION_PROJECTION_KEY);
       raw = unwrapProjectionPayload(res);
     } catch {
       raw = null;
     }
-  }
-  if (!raw && typeof target.getProjection === 'function' && sid) {
+  } else if (typeof target.getProjection === 'function' && sid) {
     try {
       raw = await target.getProjection(sid);
     } catch {
       raw = null;
     }
-  }
-  if (!raw && typeof target.get === 'function' && !(isCordisCtx && target === hostOrRegistry)) {
+  } else if (typeof target.get === 'function') {
     try {
       const res = await target.get(isSessionObj ? (sid || sessionOrId) : sid);
       raw = unwrapProjectionPayload(res);

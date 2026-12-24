@@ -518,7 +518,6 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
         d.projectActivities?.[0]?.id || wb.state.bootstrap?.activities?.[0]?.id || 1;
       wb.stageTimesheetEntry({
         issueId: d.id,
-        projectId: d.projectId || undefined,
         subject: d.subject,
         hours: 2.0,
         activityId: defaultActId,
