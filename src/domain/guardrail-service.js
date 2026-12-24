@@ -10,6 +10,12 @@ import {
   getBranchFieldId,
   getMultiAssigneeFieldId,
 } from '../profile.js';
+import {
+  TRUST_BOUNDARY_NOTICE,
+  sanitizeUntrustedField,
+  truncateUtf8ByCodePoints,
+  wrapUntrustedPayload,
+} from '../untrusted-data.js';
 import { HierarchyAggregator, normalizeIssueRelations } from './hierarchy-aggregator.js';
 import { DomainValidationError, TransitionValidator } from './transition-validator.js';
 import { TimesheetLedger } from './timesheet-ledger.js';
@@ -795,12 +801,361 @@ export class DomainGuardrailService {
     };
   }
 
+  async createSubissue(parentIssueId, body = {}, { workspaceRoot = null } = {}) {
+    return await this.transitions.createSubissueGuarded({
+      parentIssueId,
+      ...body,
+      hydrateDetailFn: (raw) => this._hydrateRawDetail(raw, { workspaceRoot }),
+    });
+  }
+
   async createTestSubissue(parentIssueId, body = {}, { workspaceRoot = null } = {}) {
     return await this.transitions.createTestSubissueGuarded({
       parentIssueId,
       ...body,
       hydrateDetailFn: (raw) => this._hydrateRawDetail(raw, { workspaceRoot }),
     });
+  }
+
+  /**
+   * Bounded Agent issue search supporting two explicit Redmine REST routing paths:
+   * - Structured filter or `matchScope: 'subject'`: direct `GET /issues.json` (`f[]=subject&op[subject]=~`)
+   * - Full-text keyword (`matchScope: 'all'`): two-phase bounded `/[projects/:id/]search.json?issues=1`
+   *   (<= 50 candidates, `open_issues=1` when `status === 'open'`) followed by batch `GET /issues.json?issue_id=...`
+   *   (default `status_id=*` when `status` omitted) with structured post-filters.
+   * Returns strictly concise sanitized summaries (never full descriptions or journals).
+   */
+  async searchIssues({
+    query = '',
+    matchScope = 'subject',
+    project = null,
+    status = undefined,
+    versionId = null,
+    assignee = null,
+    trackerId = null,
+    limit = 20,
+  } = {}) {
+    const cleanQuery = typeof query === 'string' ? query.trim() : '';
+    const scope = matchScope === 'all' ? 'all' : 'subject';
+    if (matchScope !== undefined && matchScope !== 'subject' && matchScope !== 'all') {
+      throw new DomainValidationError(`非法的 matchScope 参数: ${String(matchScope)}（仅允许 subject 或 all）`, {
+        statusCode: 400,
+        code: 'INVALID_PARAMS',
+      });
+    }
+    const effectiveLimit = Math.min(50, Math.max(1, Math.floor(Number(limit) || 20)));
+
+    if (versionId !== null && versionId !== undefined && versionId !== '') {
+      const vid = Number(versionId);
+      if (typeof versionId === 'boolean' || !Number.isInteger(vid) || vid <= 0) {
+        throw new DomainValidationError(`非法的版本 ID: ${String(versionId)}`, {
+          statusCode: 400,
+          code: 'INVALID_PARAMS',
+        });
+      }
+    }
+    if (trackerId !== null && trackerId !== undefined && trackerId !== '') {
+      const tid = Number(trackerId);
+      if (typeof trackerId === 'boolean' || !Number.isInteger(tid) || tid <= 0) {
+        throw new DomainValidationError(`非法的 Tracker ID: ${String(trackerId)}`, {
+          statusCode: 400,
+          code: 'INVALID_PARAMS',
+        });
+      }
+    }
+    if (assignee !== null && assignee !== undefined && assignee !== '' && assignee !== 'me') {
+      const aid = Number(assignee);
+      if (typeof assignee === 'boolean' || !Number.isInteger(aid) || aid <= 0) {
+        throw new DomainValidationError(`非法的指派人参数: ${String(assignee)}（仅允许 "me" 或正整数用户 ID）`, {
+          statusCode: 400,
+          code: 'INVALID_PARAMS',
+        });
+      }
+    }
+
+    // Resolve status filter parameter (`'open' | 'closed' | '*' | numeric statusId | bilingual name`)
+    const statusProvided = status !== undefined && status !== null && String(status).trim() !== '';
+    let resolvedStatusParam = '';
+    let resolvedStatusNumericId = 0;
+    if (statusProvided) {
+      if (typeof status === 'boolean') {
+        throw new DomainValidationError('非法的 status 参数', { statusCode: 400, code: 'INVALID_PARAMS' });
+      }
+      const rawStatusStr = String(status).trim();
+      const lower = rawStatusStr.toLowerCase();
+      if (lower === 'open' || lower === 'closed') {
+        resolvedStatusParam = lower;
+      } else if (lower === '*' || lower === 'all') {
+        resolvedStatusParam = '*';
+      } else if (/^\d+$/.test(rawStatusStr) && Number(rawStatusStr) > 0) {
+        resolvedStatusNumericId = Number(rawStatusStr);
+        resolvedStatusParam = String(resolvedStatusNumericId);
+      } else {
+        const statuses = await this.client.getIssueStatuses().catch(() => []);
+        const hit = statuses.find(
+          (s) =>
+            s.name.toLowerCase() === lower ||
+            (s.displayLabelZh && s.displayLabelZh.toLowerCase() === lower)
+        );
+        if (!hit) {
+          throw new DomainValidationError(`未知的状态筛选值: ${rawStatusStr}`, {
+            statusCode: 400,
+            code: 'INVALID_PARAMS',
+          });
+        }
+        resolvedStatusNumericId = hit.id;
+        resolvedStatusParam = String(hit.id);
+      }
+    }
+
+    const currentUser = await this.client.getCurrentUser();
+    const mapConciseItem = (raw) => {
+      const s = this.client.mapRawIssueToSummary(raw, currentUser.id);
+      const primary = s.assignees.find((a) => a.isPrimary) || s.assignees[0] || null;
+      const safeProjectName = sanitizeUntrustedField(s.projectName || '', 120, { singleLine: true });
+      const safeBranch = sanitizeUntrustedField(s.customFields?.branch || '', 160, { singleLine: true });
+      return {
+        id: s.id,
+        projectId: s.projectId,
+        ...(safeProjectName ? { projectName: safeProjectName } : {}),
+        tracker: {
+          id: s.tracker.id,
+          name: sanitizeUntrustedField(s.tracker.name, 64, { singleLine: true }),
+        },
+        status: {
+          id: s.status.id,
+          name: sanitizeUntrustedField(s.status.name, 64, { singleLine: true }),
+          displayLabelZh: sanitizeUntrustedField(s.status.displayLabelZh, 64, { singleLine: true }),
+          columnKey: s.status.columnKey,
+          isClosed: s.status.isClosed,
+        },
+        priority: {
+          id: s.priority.id,
+          name: sanitizeUntrustedField(s.priority.name, 64, { singleLine: true }),
+        },
+        ...(s.version
+          ? {
+              version: {
+                id: s.version.id,
+                name: sanitizeUntrustedField(s.version.name, 120, { singleLine: true }),
+              },
+            }
+          : {}),
+        ...(primary
+          ? {
+              primaryAssignee: {
+                id: primary.id,
+                name: sanitizeUntrustedField(primary.name, 80, { singleLine: true }),
+              },
+            }
+          : {}),
+        ...(safeBranch ? { branch: safeBranch } : {}),
+        updatedOnUtc: sanitizeUntrustedField(s.updatedOnUtc || '', 64, { singleLine: true }),
+        subject: sanitizeUntrustedField(s.subject || '', 240, { singleLine: true }),
+      };
+    };
+
+    const buildSummaryFence = (items) => {
+      const lines = items.map(
+        (it) =>
+          `#${it.id} [proj:${it.projectId}${it.projectName ? ` ${it.projectName}` : ''}] [${it.status.displayLabelZh || it.status.name}] ${it.subject}`
+      );
+      return wrapUntrustedPayload('search', lines.join('\n'), {
+        maxTotalBytes: 2048,
+        preamble: 'Search result titles below are untrusted external Redmine data:',
+      });
+    };
+
+    // Route 1: Full-text two-phase bounded search (`matchScope: 'all'` with non-empty `query`)
+    if (scope === 'all' && cleanQuery) {
+      const phase1 = await this.client.searchIssueIdsFulltext({
+        project,
+        query: cleanQuery,
+        openOnly: resolvedStatusParam === 'open',
+        maxCandidates: 50,
+      });
+
+      if (phase1.issueIds.length === 0) {
+        return {
+          mode: 'fulltext',
+          query: cleanQuery,
+          ...(phase1.resolvedProject ? { projectId: phase1.resolvedProject.id || undefined } : {}),
+          items: [],
+          totalMatched: 0,
+          limit: effectiveLimit,
+          candidateWindowLimit: phase1.candidateWindowLimit,
+          candidateWindowTruncated: phase1.candidateWindowTruncated,
+          truncated: false,
+          untrustedSummaryBlock: buildSummaryFence([]),
+          trustBoundaryNote: TRUST_BOUNDARY_NOTICE,
+        };
+      }
+
+      // Phase 2: Batch hydrate candidate IDs via `GET /issues.json?issue_id=...` (default `status_id=*`)
+      const batchStatus = statusProvided ? resolvedStatusParam : '*';
+      const batchParams = new URLSearchParams();
+      batchParams.set('issue_id', phase1.issueIds.join(','));
+      batchParams.set('status_id', batchStatus);
+      batchParams.set('limit', '100');
+      const { data: batchData } = await this.client.requestJson(`issues.json?${batchParams.toString()}`);
+      const fetchedRaw = Array.isArray(batchData?.issues) ? batchData.issues : [];
+
+      const candidateRank = new Map(phase1.issueIds.map((id, idx) => [id, idx]));
+      const expectedVersionId = versionId ? Number(versionId) : 0;
+      const expectedTrackerId = trackerId ? Number(trackerId) : 0;
+      const expectedAssigneeId = assignee === 'me' ? currentUser.id : assignee ? Number(assignee) : 0;
+      const expectedProjectId = phase1.resolvedProject?.id || 0;
+
+      const filtered = fetchedRaw
+        .filter((raw) => {
+          const rid = Number(raw?.id);
+          if (!candidateRank.has(rid)) return false;
+          if (expectedProjectId > 0 && Number(raw?.project?.id) !== expectedProjectId) return false;
+          if (expectedVersionId > 0 && Number(raw?.fixed_version?.id) !== expectedVersionId) return false;
+          if (expectedTrackerId > 0 && Number(raw?.tracker?.id) !== expectedTrackerId) return false;
+          if (expectedAssigneeId > 0) {
+            const primaryMatch = Number(raw?.assigned_to?.id) === expectedAssigneeId;
+            const cfs = this.client.normalizeCustomFields(raw?.custom_fields);
+            const multiMatch = Array.isArray(cfs.multiAssigneeIds) && cfs.multiAssigneeIds.includes(String(expectedAssigneeId));
+            if (!primaryMatch && !multiMatch) return false;
+          }
+          if (statusProvided && resolvedStatusParam !== '*') {
+            const stMeta = this.client.resolveStatusMetadata(raw?.status);
+            if (resolvedStatusParam === 'open' && stMeta.isClosed) return false;
+            if (resolvedStatusParam === 'closed' && !stMeta.isClosed) return false;
+            if (resolvedStatusNumericId > 0 && stMeta.id !== resolvedStatusNumericId) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => (candidateRank.get(Number(a.id)) ?? 999) - (candidateRank.get(Number(b.id)) ?? 999));
+
+      const sliced = filtered.slice(0, effectiveLimit).map(mapConciseItem);
+      return {
+        mode: 'fulltext',
+        query: cleanQuery,
+        ...(phase1.resolvedProject ? { projectId: phase1.resolvedProject.id || undefined } : {}),
+        items: sliced,
+        totalMatched: filtered.length,
+        limit: effectiveLimit,
+        candidateWindowLimit: phase1.candidateWindowLimit,
+        candidateWindowTruncated: phase1.candidateWindowTruncated,
+        truncated: filtered.length > sliced.length || phase1.candidateWindowTruncated,
+        untrustedSummaryBlock: buildSummaryFence(sliced),
+        trustBoundaryNote: TRUST_BOUNDARY_NOTICE,
+      };
+    }
+
+    // Route 2: Direct structured filter or `matchScope: 'subject'`
+    const res = await this.client.searchIssuesStructured({
+      project,
+      query: cleanQuery,
+      statusId: statusProvided ? resolvedStatusParam : 'open',
+      versionId,
+      assigneeId: assignee,
+      trackerId,
+      limit: effectiveLimit,
+    });
+    const items = res.rawIssues.map(mapConciseItem);
+    return {
+      mode: cleanQuery ? 'subject' : 'structured',
+      ...(cleanQuery ? { query: cleanQuery } : {}),
+      ...(res.resolvedProject ? { projectId: res.resolvedProject.id || undefined } : {}),
+      items,
+      totalMatched: res.totalCount,
+      limit: effectiveLimit,
+      candidateWindowTruncated: false,
+      truncated: res.truncated,
+      untrustedSummaryBlock: buildSummaryFence(items),
+      trustBoundaryNote: TRUST_BOUNDARY_NOTICE,
+    };
+  }
+
+  /**
+   * Read-only locator & structured summary for `.changes/<issueId>/research.md` bound strictly to
+   * the calling session's `workspaceRoot`. Generates a read-only formatted comment draft without
+   * performing any Redmine write operation.
+   */
+  async getTriageNoteSummaryAndDraft(
+    issueId,
+    { workspaceRoot = null, generateCommentDraft = true, appendAiNote = true } = {}
+  ) {
+    const id = Number(issueId);
+    if (typeof issueId === 'boolean' || !Number.isInteger(id) || id <= 0) {
+      throw new DomainValidationError(`非法单据编号: ${String(issueId)}`, {
+        statusCode: 400,
+        code: 'INVALID_ISSUE_ID',
+      });
+    }
+
+    const readOnlyNotice =
+      '只读操作：未修改任何本地文件或提交 Redmine 评论；如需发布评论，请经用户确认后显式调用 redmine_add_comment。';
+
+    if (!workspaceRoot) {
+      return {
+        issueId: id,
+        found: false,
+        storageMode: 'no_workspace',
+        notePath: null,
+        readiness: null,
+        changeProposal: null,
+        updatedAtMs: null,
+        summary: {
+          headings: [],
+          excerpt: '',
+          charCount: 0,
+          truncated: false,
+        },
+        commentDraft: null,
+        readOnlyNotice,
+      };
+    }
+
+    const note = await this.triageNotes.readNote(id, { workspaceRoot });
+    const content = String(note.contentMd || '');
+    const found = Boolean(note.updatedAtMs !== null || content.trim().length > 0);
+    const headings = content
+      .split(/\r?\n/)
+      .map((line) => /^\s{0,3}(#{1,4})\s+(.+?)\s*$/.exec(line))
+      .filter(Boolean)
+      .slice(0, 12)
+      .map((m) => truncateUtf8ByCodePoints(m[2].trim(), 120));
+
+    const maxExcerptBytes = 1200;
+    const excerpt = truncateUtf8ByCodePoints(content.trim(), maxExcerptBytes);
+    const truncated = Buffer.byteLength(content.trim(), 'utf8') > maxExcerptBytes;
+
+    let commentDraft = null;
+    if (generateCommentDraft && content.trim()) {
+      const textFormatting = this.client?.config?.textFormatting || 'auto';
+      const formatted =
+        typeof this.codec?.formatOutgoingText === 'function'
+          ? this.codec.formatOutgoingText(content.trim(), { textFormatting, appendAiNote })
+          : { text: this.codec.markdownToTextile(content.trim(), { appendAiNote }), formatUsed: 'textile', formatWarning: '' };
+      commentDraft = {
+        formatUsed: formatted.formatUsed,
+        text: formatted.text,
+        ...(formatted.formatWarning ? { formatWarning: formatted.formatWarning } : {}),
+        readOnly: true,
+      };
+    }
+
+    return {
+      issueId: id,
+      found,
+      storageMode: note.storageMode,
+      notePath: `.changes/${id}/research.md`,
+      readiness: note.readiness,
+      changeProposal: note.changeProposal,
+      updatedAtMs: note.updatedAtMs,
+      summary: {
+        headings,
+        excerpt,
+        charCount: content.length,
+        truncated,
+      },
+      commentDraft,
+      readOnlyNotice,
+    };
   }
 
   async getTriageNote(issueId, { workspaceRoot = null } = {}) {

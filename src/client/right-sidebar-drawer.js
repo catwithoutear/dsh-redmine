@@ -3,7 +3,6 @@
  */
 import { RedmineWorkbenchApiClient } from '../../web/core/api-client.js';
 import {
-  formatTimerHms,
   isSafeClientHttpUrl,
   normalizeClientThemeMode,
   resolveEffectiveTheme,
@@ -25,6 +24,7 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
     onOpenSettings,
   }) {
     const {
+      DrawerHeader,
       DrawerIssuePicker,
       DrawerLinkedMrsSection,
       DrawerOverviewTab,
@@ -532,6 +532,21 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
       }
     };
 
+    const handleCopyBranch = (branch) => {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard
+          .writeText(branch)
+          .then(() => {
+            if (mountedRef.current) setNoticeMsg(`已复制分支名：${branch}`);
+          })
+          .catch(() => {
+            if (mountedRef.current) setNoticeMsg(`分支名：${branch}`);
+          });
+      } else {
+        setNoticeMsg(`分支名：${branch}`);
+      }
+    };
+
     return h(
       'div',
       {
@@ -542,108 +557,37 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
         onKeyDown: handleKeyDown,
       },
       h(SafeStyleSheet),
-      h(
-        'div',
-        { className: 'rm-drawer-header' },
+      DrawerHeader &&
         h(
-          'div',
-          { className: 'rm-group', style: { justifyContent: 'space-between', width: '100%' } },
-          h(
-            'div',
-            { className: 'rm-group', style: { minWidth: 0 } },
-            targetIssueId ? h('span', { className: 'rm-code' }, `#${targetIssueId}`) : h('strong', null, 'Redmine 关联工单'),
-            detail?.status &&
-              h(
-                'span',
-                { className: 'rm-badge', 'data-tone': detail.status.columnKey || 'todo' },
-                detail.status.displayLabelZh || detail.status.name
-              )
-          ),
-          h(
-            'div',
-            { className: 'rm-group' },
-            sessionId &&
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'rm-btn',
-                  disabled: submitting,
-                  'aria-expanded': String(pickerOpen),
-                  onClick: openPicker,
-                },
-                targetIssueId ? '切换单据' : '绑定单据'
-              ),
-            sessionId &&
-              projection?.boundIssue?.id &&
-              h(
-                'button',
-                { type: 'button', className: 'rm-btn', disabled: submitting, onClick: handleUnbindIssue },
-                '解绑'
-              )
-          )
-        ),
-        detail?.subject && h('div', { style: { fontWeight: 600, lineHeight: 1.4 } }, detail.subject),
-        detail &&
-          h(
-            'div',
-            { className: 'rm-group', style: { flexWrap: 'wrap' } },
-            detail.customFields?.branch &&
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'rm-btn',
-                  onClick: () => {
-                    const branch = detail.customFields.branch;
-                    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-                      navigator.clipboard
-                        .writeText(branch)
-                        .then(() => {
-                          if (mountedRef.current) setNoticeMsg(`已复制分支名：${branch}`);
-                        })
-                        .catch(() => {
-                          if (mountedRef.current) setNoticeMsg(`分支名：${branch}`);
-                        });
-                    } else {
-                      setNoticeMsg(`分支名：${branch}`);
-                    }
-                  },
-                },
-                `分支: ${detail.customFields.branch}`
-              ),
-            sessionId &&
-              boundIssueId === detail.id &&
-              h(
-                'button',
-                { type: 'button', className: 'rm-btn', disabled: timerBusy, onClick: handleToggleTimer },
-                `${projection.timer?.running ? '暂停' : '计时'} ${formatTimerHms(elapsedSec)}`
-              ),
-            sessionId &&
-              overrideIssueId &&
-              boundIssueId &&
-              overrideIssueId !== boundIssueId &&
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'rm-btn',
-                  onClick: () => sessionIssueStore.clearOverrideIssue(sessionId),
-                },
-                `返回绑定 #${boundIssueId}`
-              )
-          ),
-        pickerOpen &&
-          DrawerIssuePicker &&
-          h(DrawerIssuePicker, {
-            pickerQuery,
-            onPickerQueryChange: setPickerQuery,
-            pickerLoading,
-            filteredPicker,
+          DrawerHeader,
+          {
             targetIssueId,
-            onSelectIssue: handleBindIssue,
-          })
-      ),
+            detail,
+            sessionId,
+            submitting,
+            pickerOpen,
+            projection,
+            boundIssueId,
+            overrideIssueId,
+            timerBusy,
+            elapsedSec,
+            onOpenPicker: openPicker,
+            onUnbindIssue: handleUnbindIssue,
+            onCopyBranch: handleCopyBranch,
+            onToggleTimer: handleToggleTimer,
+            onClearOverride: () => sessionIssueStore.clearOverrideIssue(sessionId),
+          },
+          pickerOpen &&
+            DrawerIssuePicker &&
+            h(DrawerIssuePicker, {
+              pickerQuery,
+              onPickerQueryChange: setPickerQuery,
+              pickerLoading,
+              filteredPicker,
+              targetIssueId,
+              onSelectIssue: handleBindIssue,
+            })
+        ),
       h(
         'div',
         { className: 'rm-drawer-body' },

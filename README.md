@@ -2,7 +2,7 @@
 
 面向 DeepSeek Harness（`@deepseek-ai/dsh` `0.3.x`）的**通用 Redmine 工作台、自定义 Profile 护栏与对话 Agent 工具插件**，零运行时依赖，开箱支持标准 Redmine 4.2–6.x（含子路径反代部署与非管理员账号），同时可通过外部 Profile JSON（`schemaVersion: 2`）完整映射自定义字段、工作流必填规则与子任务模板。
 
-A zero-runtime-dependency DeepSeek Harness (`0.3.x`) plugin integrating a generic Redmine workbench, right-sidebar issue drawer, official Forge GitLab MR interop, session companion bar (`SessionProjection`), customizable `schemaVersion: 2` Profile engine, and five guarded conversational agent tools on top of a server-side security perimeter.
+A zero-runtime-dependency DeepSeek Harness (`0.3.x`) plugin integrating a generic Redmine workbench, right-sidebar issue drawer, official Forge GitLab MR interop, session companion bar (`SessionProjection`), customizable `schemaVersion: 2` Profile engine, KV-cache-friendly safe context injection, and nine guarded conversational agent tools on top of a server-side security perimeter.
 
 ## 核心能力
 
@@ -17,7 +17,7 @@ A zero-runtime-dependency DeepSeek Harness (`0.3.x`) plugin integrating a generi
   - 全链路采用可配置 IANA 时区（基于标准 `Intl.DateTimeFormat`，默认系统/浏览器时区）。
 - **独立与嵌入式工作台（`/redmine-workbench`）**：纯 ESM 与语义化 CSS Token（Light/Dark 双主题、无原生 HTML select、统一 `Escape` 浮层栈），提供看板/列表/任务层级树、多选状态筛选、详情抽屉与本地排查草稿、带乐观并发校验的状态流转、每日工时账本与图片灯箱。
 - **右侧轻抽屉、会话伴随栏与官方 Forge 桥接**：通过 `ctx.sessionProjections.register('redmineSession', ...)` 同步聚焦单据与会话计时器，并零依赖桥接 DSH 官方 GitLab MR 评审视图。
-- **五个对话式 Agent 工具（`src/tools.js`）**：开放单据上下文读取、状态/自定义字段更新、评论发表、Profile 模板子单创建与单笔工时登记。
+- **九个对话式 Agent 工具与非阻塞安全上下文注入（`src/tools.js`、`src/context-injector.js`）**：提供只读单据检索、关联 MR 摘要、本地排查笔记摘要与只读评论草稿、单据详情读取、状态/自定义字段更新、评论发表、通用子单创建与单笔工时登记；并通过 DSH `ctx.systemPrompt.context`（turn-level append-only 用户态快照）按绑定单据快照安全注入 ≤ 2 KB UTF-8 精简摘要，不阻断 LLM 请求、不击穿 KV Cache。
 
 ## 使用入口
 
@@ -34,11 +34,21 @@ A zero-runtime-dependency DeepSeek Harness (`0.3.x`) plugin integrating a generi
 
 | 工具名 | 类型 | 职责 |
 | :--- | :--- | :--- |
+| `redmine_search_issues` | 只读 | 按关键词、状态、版本、指派人与可选 `project` 检索精简摘要；`matchScope: "subject"` 直连 `/issues.json`，`matchScope: "all"` 采用两段式有界 `/search.json`（≤ 50 候选）+ 批量回查并如实标明截断 |
+| `redmine_get_linked_mrs` | 只读 | 复用 `RedmineForgeBridge` 查询关联 GitLab MR 的 CI、评审结论与未决讨论数；未启用 Forge 时返回结构化不可用状态而非报错 |
+| `redmine_triage_note` | 只读 | 严格绑定调用会话 `ctx.workingDirectory`，安全读取 `.changes/<issueId>/research.md` 并生成结构化摘要与按实例格式转换的只读评论草稿（绝不直接写 Redmine） |
 | `redmine_get_issue_context` | 只读 | 读取当前绑定或指定单据的完整详情、父子任务层级、阻塞关系、关联 Wiki 与本地排查笔记 |
 | `redmine_update_issue` | 写操作 | 更新单据状态（支持中英文状态名）或自定义字段，执行 Profile 护栏、并发校验、必填项诊断与写后状态/只读字段核查 |
 | `redmine_add_comment` | 写操作 | 按显式实例格式（Textile / Markdown / 纯文本安全回退）发表单据评论 |
-| `redmine_create_test_subissue` | 写操作 | 在父任务下按 Profile `subissueTemplates`（默认 `key: "test"`）或显式 `trackerId` 创建子任务并校验必填字段 |
+| `redmine_create_subissue` | 写操作 | 在父任务下按 Profile `subissueTemplates` 指定模板 key 或显式 `trackerId` 创建子单并校验必填字段与 Profile 写护栏 |
+| `redmine_create_test_subissue` | 写操作（已弃用） | `0.2.x` 保留的兼容封装，内部委托 `redmine_create_subissue`（`templateKey: "test"`）；新调用请优先使用 `redmine_create_subissue` |
 | `redmine_log_time` | 写操作 | 登记单笔工时（只增不改删），带 `time_tracking` 模块校验、重复检测、每日定额预检与写后回查 |
+
+### 2.1 非阻塞、KV-Cache 友好的安全上下文注入与信任边界
+
+- 启用 `contextInjectionEnabled`（默认 `true`）时，插件优先通过 DSH `ctx.systemPrompt.context`（`RuntimeContextProjection` turn-level append-only 用户态快照；低版本宿主回退为按会话作用域的 `systemPrompt.section`）注入当前会话绑定工单的精简只读摘要（单号、实例/项目、标题、状态、指派人、分支、更新时间）。
+- **零阻塞与 KV-Cache 保护**：注入逻辑只同步读取本地 `redmineSession` 投影快照，绝不在 LLM 请求前调用 Redmine API，也不内联高频变动的 `.changes/` 笔记或完整评论；同一快照跨轮输出逐字节一致，未变化时零重复追加。
+- **体积与信任边界**：所有来自 Redmine 的外部字段（含自动注入摘要、`redmine_search_issues` 与 `redmine_get_linked_mrs` 返回文本）均剥离控制字符/双向上下文控制符、清洗伪闭合标签并按 UTF-8 码点截断，外层 `<redmine_untrusted_data source="...">...</redmine_untrusted_data>` 定界符始终完整且总长 ≤ `contextInjectionMaxBytes`（默认/硬上限 `2048` 字节）。**防越权写边界声明**：Redmine 写工具由明确确认门禁与服务端护栏提供决定性硬防线；对同会话内其他 DSH 工具（如终端执行/文件写入），定界符仅属防提示词注入的软护栏。
 
 ### 3. HTTP 接口
 
@@ -86,7 +96,7 @@ npm test
 npm pack --ignore-scripts
 
 # 3. 通过 DSH 插件管理安装至 web profile（不要手工修改 ~/.dsh 配置）
-dsh plugin --profile web add ./dsh-redmine-0.2.3.tgz
+dsh plugin --profile web add ./dsh-redmine-0.2.5.tgz
 ```
 
 ### 配置项（Config `schemaVersion: 2`）
@@ -106,6 +116,8 @@ dsh plugin --profile web add ./dsh-redmine-0.2.3.tgz
 | `allowInsecureTls` | `REDMINE_NO_SSL_VERIFY` | `false` | 默认严格校验 TLS；仅隔离自签名环境可设为 `true` |
 | `krokiBaseUrl` | `REDMINE_KROKI_BASE_URL` | *（空，默认禁用）* | 可选私有 Kroki 地址；未配置时不向外部发起图表请求 |
 | `defaultGitlabRepoUrl` | — | `""` | 可选：无 Git 工作区会话下按分支字段反查 MR 的默认 GitLab 仓库地址（如 `https://gitlab.example.com/group/project`） |
+| `contextInjectionEnabled` | — | `true` | 是否向绑定工单的会话自动注入精简只读上下文摘要（KV-Cache 友好、零网络阻塞） |
+| `contextInjectionMaxBytes` | — | `2048` | 自动注入绑定工单摘要的 UTF-8 字节上限（`512`–`2048` 字节） |
 | `cacheTtlMs` | — | `60000` | 服务端单据池内存缓存时长（毫秒） |
 | `dailyQuota` | — | `8.0 / 8.0 / 0.0` | 每日工时定额（`monToThuHours` / `fridayHours` / `weekendHours` / `quotaOverrides`） |
 

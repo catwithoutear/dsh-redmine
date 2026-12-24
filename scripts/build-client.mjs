@@ -42,6 +42,7 @@ export const JS_SOURCES = [
   'src/client/forge-actions.js',
   'src/client/embedded-workbench.js',
   'src/client/settings-profile-card.js',
+  'src/client/settings-context-card.js',
   'src/client/settings-update-card.js',
   'src/client/settings-panel.js',
   'src/client/drawer-sections.js',

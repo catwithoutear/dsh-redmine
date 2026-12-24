@@ -2,6 +2,29 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.2.5] - 2026-12-24
+
+### New features
+- **Completed Read-Only Agent Toolset & Generalized Sub-Issue Creation (`src/tools.js`, `src/domain/guardrail-service.js`, `src/adapters/redmine-client.js`)**:
+  - Added `redmine_search_issues` with strict two-path Redmine REST routing: direct `GET /issues.json` (`f[]=subject&op[subject]=~`) for structured or `matchScope: 'subject'` queries, and two-phase bounded full-text search (`matchScope: 'all'`) querying `/projects/:id/search.json?issues=1` or global `/search.json?issues=1` (`open_issues=1` for open filter, `<= 50` candidate cap with explicit `candidateWindowTruncated` reporting) followed by batch `GET /issues.json?issue_id=...` (`status_id=*` by default) and structured post-filters. Returns strictly concise sanitized summaries without full descriptions or journals.
+  - Added `redmine_get_linked_mrs` reusing `RedmineForgeBridge` to return CI rollup, review decision, and unresolved discussion count summaries; degrades cleanly to a structured unavailable payload when Forge is disabled/unauthenticated/missing instead of throwing.
+  - Added `redmine_triage_note` strictly bound to the calling session's live `ctx.workingDirectory` (`agent.session`), reusing `TriageNoteStore` symlink/hardlink/FIFO/realpath/size protections to produce a read-only structured summary and formatted comment draft without writing to Redmine.
+  - Added generalized `redmine_create_subissue` supporting Profile `subissueTemplates` by `templateKey` or explicit `trackerId`; preserved `redmine_create_test_subissue` in `0.2.x` as a deprecated thin wrapper (`templateKey: "test"`).
+- **Non-Blocking, KV-Cache-Friendly Safe Context Injection (`src/context-injector.js`, `src/untrusted-data.js`, `src/client/settings-context-card.js`)**:
+  - Verified DSH `0.3.x` `ctx.systemPrompt.context(...)` (`RuntimeContextProjection`) as the primary turn-level append-only user-role snapshot seam (with per-session `ctx.systemPrompt.section` fallback), emitting zero duplicate messages on unchanged turns and never mutating the system prompt prefix or blocking on Redmine HTTP / `.changes/` filesystem I/O.
+  - Added volatile config controls (`contextInjectionEnabled`, `contextInjectionMaxBytes` clamped to `512–2048` bytes UTF-8) and a Settings card so users can toggle or tune injection without restarting DSH.
+  - Framed untrusted external Redmine fields in `<redmine_untrusted_data source="...">...</redmine_untrusted_data>` with control-character/bidi stripping, pseudo-closing-tag neutralization, and Unicode code-point safe truncation guaranteeing outer delimiters are never broken, accompanied by an honest soft-vs-hard trust-boundary notice.
+
+### Fixed bugs
+- **Per-session `workingDirectory` resolution for DSH `0.3.x` (`src/index.js`, `src/tools.js`)**:
+  - **Symptom**: `resolveWorkspaceForAgent()` passed `agent` instead of `agent.session` to `ctx.workingDirectory.get()`, risking fallback to the default directory across concurrent worktree sessions.
+  - **Fix**: `resolveWorkspaceForAgent()` now queries `workingDirectory.get(agent.session)` first (falling back to `agent` for custom hosts), and `RedmineToolBridge._extractTrustedSessionContext()` prioritizes live `workingDirectory` resolution over cached startup fields.
+
+### Other changes and upgrade steps
+- Extracted `DrawerHeader` from `src/client/right-sidebar-drawer.js` into `src/client/drawer-sections.js` (keeping every frontend module comfortably below the 800-line ceiling), rebuilt zero-dependency `client.js`, and added `test/v025-agent-tools-context.test.js`.
+- Concrete upgrade command:
+  已在 DSH 发现页接入 `https://raw.githubusercontent.com/catwithoutear/dsh-plugins/main/index.json` 的用户可直接在插件设置页点击「检查更新 → 立即升级」；本地包用户可执行 `dsh plugin --profile web add ./dsh-redmine-0.2.5.tgz`（或通过 DSH 桌面端插件管理界面安装）。
+
 ## [0.2.4] - 2026-12-24
 
 ### New features

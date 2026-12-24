@@ -9,7 +9,7 @@ import {
   resolveEffectiveTheme,
 } from './constants.js';
 
-export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, SettingsUpdateCard } = {}) {
+export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, SettingsContextCard, SettingsUpdateCard } = {}) {
   const h = React.createElement;
   const SafeStyleSheet = StyleSheet || (() => null);
 
@@ -741,6 +741,7 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
       SettingsProfileCard
         ? h(SettingsProfileCard, { configBridge, writable, t, onProfileChanged: runConnectionCheck })
         : null,
+      SettingsContextCard ? h(SettingsContextCard, { configBridge, writable }) : null,
       SettingsUpdateCard ? h(SettingsUpdateCard, { pluginVersion, onVersionUpdated: setPluginVersion, t }) : null
     );
   }

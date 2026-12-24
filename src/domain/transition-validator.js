@@ -13,6 +13,7 @@ import {
   getFieldMetaById,
   getMatchingTransitionRequiredFieldIds,
   getMultiAssigneeFieldId,
+  resolveProfileForProject,
 } from '../profile.js';
 import { RedmineHttpError } from '../adapters/redmine-client.js';
 
@@ -443,13 +444,13 @@ export class TransitionValidator {
   }
 
   /**
-   * Creates a child sub-issue driven by Profile `subissueTemplates` (e.g. `key: "test"`),
-   * or explicit `trackerId`/`customFields`. Enforces `copyFieldIds`, `defaultCustomFields`,
-   * `requiredFieldIds`, and Profile anti-drift write guards.
+   * Generalized guarded child sub-issue creation driven by Profile `subissueTemplates`
+   * (named `templateKey` or explicit `trackerId`). Enforces `copyFieldIds`, `defaultCustomFields`,
+   * `requiredFieldIds`, `projectOverrides[]`, and Profile anti-drift write guards.
    */
-  async createTestSubissueGuarded({
+  async createSubissueGuarded({
     parentIssueId,
-    templateKey = 'test',
+    templateKey = '',
     trackerId = null,
     subject,
     customFields = {},
@@ -459,8 +460,17 @@ export class TransitionValidator {
   }) {
     this.assertProfileWriteAllowed();
     const pid = Number(parentIssueId);
-    if (!Number.isInteger(pid) || pid <= 0) {
+    if (typeof parentIssueId === 'boolean' || !Number.isInteger(pid) || pid <= 0) {
       throw new DomainValidationError('非法的父单据编号', { statusCode: 400, code: 'INVALID_PARAMS' });
+    }
+    if (trackerId !== null && trackerId !== undefined && trackerId !== '') {
+      const tidCheck = Number(trackerId);
+      if (typeof trackerId === 'boolean' || !Number.isInteger(tidCheck) || tidCheck <= 0) {
+        throw new DomainValidationError(`非法的 Tracker ID: ${String(trackerId)}`, {
+          statusCode: 400,
+          code: 'INVALID_PARAMS',
+        });
+      }
     }
     const parentRaw = await this.client.getRawIssueDetail(pid);
     // Re-check after observing live custom field names on a cold runtime before creating sub-issue
@@ -468,21 +478,35 @@ export class TransitionValidator {
 
     const parentProjectId = Number(parentRaw?.project?.id || 0);
     const profile = this.client?.profile;
-    const template = findSubissueTemplate(profile, templateKey, { projectId: parentProjectId || null });
+    const effectiveProfile = resolveProfileForProject(profile, parentProjectId || null);
+    const availableKeys = (effectiveProfile?.subissueTemplates || []).map((t) => t.key).filter(Boolean);
+    const cleanKey = typeof templateKey === 'string' ? templateKey.trim() : '';
+    let template = null;
+    if (cleanKey) {
+      template = findSubissueTemplate(profile, cleanKey, { projectId: parentProjectId || null });
+    } else if (!(Number(trackerId) > 0) && availableKeys.length > 0) {
+      template = findSubissueTemplate(profile, availableKeys[0], { projectId: parentProjectId || null });
+    }
     const resolvedTrackerId =
       Number(trackerId) > 0 ? Number(trackerId) : template?.trackerId ? Number(template.trackerId) : 0;
 
     if (!resolvedTrackerId) {
+      const keyLabel = cleanKey || '(default)';
+      const availHint =
+        availableKeys.length > 0
+          ? `当前项目可用模板 key: ${availableKeys.join(', ')}。`
+          : '当前项目未配置任何 subissueTemplates，请传入显式 trackerId 或在 Profile 中配置模板。';
       throw new DomainValidationError(
-        `当前项目未配置 "${templateKey}" 子单模板（且未指定 trackerId），请在 Profile 的 subissueTemplates 中配置模板后重试。`,
+        `未找到子单模板 "${keyLabel}"（且未指定 trackerId）。${availHint}`,
         {
           statusCode: 422,
           code: 'SUBISSUE_TEMPLATE_NOT_CONFIGURED',
           payload: {
             code: 'SUBISSUE_TEMPLATE_NOT_CONFIGURED',
-            templateKey,
+            templateKey: cleanKey || undefined,
+            availableTemplateKeys: availableKeys,
             projectId: parentProjectId || undefined,
-            message: `当前项目未配置 "${templateKey}" 子单模板，请在设置页导入或配置包含 subissueTemplates 的 Profile。`,
+            message: `未找到子单模板 "${keyLabel}"。${availHint}`,
           },
         }
       );
@@ -609,5 +633,15 @@ export class TransitionValidator {
       }
       throw err;
     }
+  }
+
+  /**
+   * Backwards-compatible alias defaulting `templateKey` to `'test'`.
+   */
+  async createTestSubissueGuarded(params = {}) {
+    return await this.createSubissueGuarded({
+      ...params,
+      templateKey: params.templateKey ?? 'test',
+    });
   }
 }

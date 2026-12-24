@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import {
+  DEFAULT_CONTEXT_INJECTION_MAX_BYTES,
+  MAX_CONTEXT_INJECTION_MAX_BYTES,
+  MIN_CONTEXT_INJECTION_MAX_BYTES,
+  clampContextInjectionMaxBytes,
+} from './context-injector.js';
+import {
   DEFAULT_BASE_URL,
   DEFAULT_PROJECT_ID,
   DEFAULT_PROJECT_KEY,
@@ -74,6 +80,8 @@ export function migrateConfigV1ToV2(raw = {}) {
     theme: unwrapVolatile(src.theme) ?? 'auto',
     autoRefreshMinutes: unwrapVolatile(src.autoRefreshMinutes) ?? 5,
     desktopNotifications: unwrapVolatile(src.desktopNotifications) ?? false,
+    contextInjectionEnabled: unwrapVolatile(src.contextInjectionEnabled) ?? true,
+    contextInjectionMaxBytes: unwrapVolatile(src.contextInjectionMaxBytes) ?? DEFAULT_CONTEXT_INJECTION_MAX_BYTES,
     updateManifestUrl: unwrapVolatile(src.updateManifestUrl) ?? '',
     defaultGitlabRepoUrl: unwrapVolatile(src.defaultGitlabRepoUrl) ?? '',
     textFormatting: unwrapVolatile(src.textFormatting) ?? '',
@@ -233,6 +241,9 @@ export function normalizePluginConfig(
   const autoRefreshMinutes = VALID_AUTO_REFRESH_MINUTES.has(parsedAutoRefresh) ? parsedAutoRefresh : 5;
 
   const desktopNotifications = Boolean(src.desktopNotifications);
+  const contextInjectionEnabled =
+    src.contextInjectionEnabled === undefined ? true : Boolean(src.contextInjectionEnabled);
+  const contextInjectionMaxBytes = clampContextInjectionMaxBytes(src.contextInjectionMaxBytes);
   const updateManifestUrl = typeof src.updateManifestUrl === 'string' ? src.updateManifestUrl.trim() : '';
 
   const candidateGitlabRepo = typeof src.defaultGitlabRepoUrl === 'string' ? src.defaultGitlabRepoUrl.trim() : '';
@@ -298,6 +309,8 @@ export function normalizePluginConfig(
     theme,
     autoRefreshMinutes,
     desktopNotifications,
+    contextInjectionEnabled,
+    contextInjectionMaxBytes,
     updateManifestUrl,
     defaultGitlabRepoUrl,
     textFormatting,
@@ -338,6 +351,8 @@ export function tryReadLiveConfig(raw = {}, { resolvedCredential = null, envProf
       theme: _ignoredTheme,
       autoRefreshMinutes: _ignoredRefresh,
       desktopNotifications: _ignoredNotif,
+      contextInjectionEnabled: _ignoredCtxInj,
+      contextInjectionMaxBytes: _ignoredCtxMax,
       updateManifestUrl: _ignoredManifest,
       defaultGitlabRepoUrl: _ignoredGitlabRepo,
       ...runtimeCore
@@ -485,6 +500,18 @@ export function buildSchemasteryConfig(Schema) {
       ),
       desktopNotifications: withVolatile(
         Schema.boolean().default(false).description('检测到新动态时发送系统桌面通知（需浏览器授权）')
+      ),
+      contextInjectionEnabled: withVolatile(
+        Schema.boolean()
+          .default(true)
+          .description('是否向当前绑定工单的 DSH 会话自动注入精简只读上下文摘要（≤ 2 KB，KV-Cache 友好）')
+      ),
+      contextInjectionMaxBytes: withVolatile(
+        Schema.natural()
+          .min(MIN_CONTEXT_INJECTION_MAX_BYTES)
+          .max(MAX_CONTEXT_INJECTION_MAX_BYTES)
+          .default(DEFAULT_CONTEXT_INJECTION_MAX_BYTES)
+          .description('单次自动注入绑定工单摘要的 UTF-8 字节上限（512–2048 字节）')
       ),
       updateManifestUrl: withVolatile(
         Schema.string().default('').description('可选：覆写插件在线更新清单 URL（默认指向 catwithoutear/dsh-plugins）')

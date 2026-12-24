@@ -1610,6 +1610,128 @@ export class RedmineClient {
       buffer,
     };
   }
+
+  /**
+   * Direct structured or subject-contains search (`GET /issues.json`, bounded `limit <= 50`).
+   */
+  async searchIssuesStructured({
+    project = null,
+    query = '',
+    statusId = 'open',
+    versionId = null,
+    assigneeId = null,
+    trackerId = null,
+    limit = 20,
+  } = {}) {
+    this._ensureInstanceCacheBucket();
+    const effectiveLimit = Math.min(50, Math.max(1, Math.floor(Number(limit) || 20)));
+    const params = new URLSearchParams();
+    params.set('limit', String(effectiveLimit));
+    params.set('sort', 'updated_on:desc');
+    params.set('status_id', String(statusId || 'open'));
+
+    let resolvedProject = null;
+    const hasProject =
+      project !== undefined && project !== null && (typeof project !== 'string' || project.trim() !== '');
+    if (hasProject) {
+      resolvedProject = await this.resolveProjectRef(project);
+      params.set('project_id', resolvedProject.id > 0 ? String(resolvedProject.id) : resolvedProject.ref);
+    }
+
+    if (versionId !== null && versionId !== undefined && versionId !== '') {
+      const vid = Number(versionId);
+      if (Number.isInteger(vid) && vid > 0) params.set('fixed_version_id', String(vid));
+    }
+    if (trackerId !== null && trackerId !== undefined && trackerId !== '') {
+      const tid = Number(trackerId);
+      if (Number.isInteger(tid) && tid > 0) params.set('tracker_id', String(tid));
+    }
+    if (assigneeId === 'me') {
+      params.set('assigned_to_id', 'me');
+    } else if (assigneeId !== null && assigneeId !== undefined && assigneeId !== '') {
+      const aid = Number(assigneeId);
+      if (Number.isInteger(aid) && aid > 0) params.set('assigned_to_id', String(aid));
+    }
+
+    const trimmedQuery = typeof query === 'string' ? query.trim() : '';
+    if (trimmedQuery) {
+      params.append('f[]', 'subject');
+      params.set('op[subject]', '~');
+      params.append('v[subject][]', trimmedQuery);
+    }
+
+    const { data } = await this.requestJson(`issues.json?${params.toString()}`);
+    const rawIssues = Array.isArray(data?.issues) ? data.issues.slice(0, effectiveLimit) : [];
+    for (const raw of rawIssues) {
+      if (raw?.author) this.rememberUser(raw.author);
+      if (raw?.assigned_to) this.rememberUser(raw.assigned_to);
+      if (Array.isArray(raw?.custom_fields)) this.rememberCustomFieldMeta(raw.custom_fields);
+    }
+    const totalCount = typeof data?.total_count === 'number' ? data.total_count : rawIssues.length;
+    return {
+      rawIssues,
+      totalCount,
+      truncated: totalCount > rawIssues.length,
+      resolvedProject,
+    };
+  }
+
+  /**
+   * Phase-1 bounded full-text search via Redmine Search API:
+   * - When `project` is specified: `GET /projects/:project/search.json?issues=1&q=...`
+   * - When `project` is omitted: `GET /search.json?issues=1&q=...`
+   * Adds `open_issues=1` when `openOnly` is true and caps candidate IDs at `maxCandidates` (<= 50).
+   */
+  async searchIssueIdsFulltext({ project = null, query = '', openOnly = false, maxCandidates = 50 } = {}) {
+    this._ensureInstanceCacheBucket();
+    const trimmedQuery = typeof query === 'string' ? query.trim() : '';
+    if (!trimmedQuery) {
+      throw new RedmineHttpError('全文检索关键词不能为空', { statusCode: 400, code: 'INVALID_PARAMS' });
+    }
+    const cap = Math.min(50, Math.max(1, Math.floor(Number(maxCandidates) || 50)));
+    const params = new URLSearchParams();
+    params.set('issues', '1');
+    params.set('q', trimmedQuery);
+    params.set('limit', String(cap));
+    if (openOnly) {
+      params.set('open_issues', '1');
+    }
+
+    let resolvedProject = null;
+    let relPath = `search.json?${params.toString()}`;
+    const hasProject =
+      project !== undefined && project !== null && (typeof project !== 'string' || project.trim() !== '');
+    if (hasProject) {
+      resolvedProject = await this.resolveProjectRef(project);
+      const seg = encodeURIComponent(resolvedProject.id > 0 ? String(resolvedProject.id) : resolvedProject.ref);
+      relPath = `projects/${seg}/search.json?${params.toString()}`;
+    }
+
+    const { data } = await this.requestJson(relPath);
+    const rawResults = Array.isArray(data?.results) ? data.results : [];
+    const seen = new Set();
+    const issueIds = [];
+    for (const item of rawResults) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.type && !String(item.type).toLowerCase().startsWith('issue')) continue;
+      const id = Number(item.id);
+      if (Number.isInteger(id) && id > 0 && !seen.has(id)) {
+        seen.add(id);
+        issueIds.push(id);
+        if (issueIds.length >= cap) break;
+      }
+    }
+    const hasTotalCount = typeof data?.total_count === 'number';
+    const totalCount = hasTotalCount ? data.total_count : rawResults.length;
+    const candidateWindowTruncated = hasTotalCount ? data.total_count > cap : rawResults.length >= cap;
+    return {
+      issueIds,
+      totalCount,
+      candidateWindowLimit: cap,
+      candidateWindowTruncated,
+      resolvedProject,
+    };
+  }
 }
 
 export { isIssueStatusResolvedOrClosed };

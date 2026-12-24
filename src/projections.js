@@ -519,6 +519,13 @@ export class RedmineProjectionService {
           }
         }
 
+        const assigneesList = Array.isArray(issue.assignees) ? issue.assignees : [];
+        const assigneesSummary = assigneesList
+          .map((a) => String(a?.name || '').trim())
+          .filter(Boolean)
+          .slice(0, 4)
+          .join(', ');
+
         nextBoundIssue = {
           id: issue.id,
           projectId: Number(issue.projectId || 0) || null,
@@ -529,6 +536,7 @@ export class RedmineProjectionService {
           statusId: issue.status.id,
           statusName: issue.status.name,
           statusLabelZh: issue.status.displayLabelZh,
+          ...(assigneesSummary ? { assigneesSummary } : {}),
           branch: issue.customFields?.branch || '',
           readiness: issue.triageNote.readiness,
           updatedOnUtc: issue.updatedOnUtc || '',
