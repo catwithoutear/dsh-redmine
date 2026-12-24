@@ -1,4 +1,4 @@
-// TypeScript contract definitions for dsh-redmine (v0.2.4 multi-project context + redmineSession v1-provisional)
+// TypeScript contract definitions for dsh-redmine (v0.2.5 agent read-only tools + safe context injection)
 
 export type WorkbenchThemeMode = 'auto' | 'light' | 'dark';
 export type AutoRefreshMinutes = 0 | 1 | 5 | 10 | 15;
@@ -73,6 +73,8 @@ export interface RedminePluginConfig {
   theme?: WorkbenchThemeMode;
   autoRefreshMinutes?: AutoRefreshMinutes;
   desktopNotifications?: boolean;
+  contextInjectionEnabled?: boolean;
+  contextInjectionMaxBytes?: number;
   updateManifestUrl?: string;
   defaultGitlabRepoUrl?: string;
   textFormatting?: RedmineTextFormatting;
@@ -394,6 +396,7 @@ export interface RedmineSessionProjection {
     statusId: RedmineStatusId;
     statusName: string;
     statusLabelZh: string;
+    assigneesSummary?: string;
     branch: string;
     readiness: TriageReadiness;
     updatedOnUtc?: string;
@@ -472,11 +475,118 @@ export type ToolCommonError = {
     | 'PROFILE_INSTANCE_MISMATCH'
     | 'PROFILE_LOAD_FAILED'
     | 'PROFILE_FIELD_DRIFT_UNACKNOWLEDGED'
-    | 'SUBISSUE_TEMPLATE_NOT_CONFIGURED';
+    | 'SUBISSUE_TEMPLATE_NOT_CONFIGURED'
+    | 'SYMLINK_ESCAPE_REJECTED'
+    | 'HARDLINK_ESCAPE_REJECTED'
+    | 'WORKSPACE_PATH_ESCAPE'
+    | 'INVALID_PATH_TYPE'
+    | 'NOTE_TOO_LARGE'
+    | 'INVALID_ISSUE_ID';
   message: string;
 };
 
+export interface RedmineSearchResultItemDto {
+  id: number;
+  projectId: number;
+  projectName?: string;
+  tracker: { id: number; name: string };
+  status: {
+    id: RedmineStatusId;
+    name: string;
+    displayLabelZh: string;
+    columnKey: KanbanColumnKey;
+    isClosed: boolean;
+  };
+  priority: { id: number; name: string };
+  version?: { id: number; name: string };
+  primaryAssignee?: { id: number; name: string };
+  branch?: string;
+  updatedOnUtc: string;
+  subject: string;
+}
+
+export interface RedmineLinkedMrSummaryDto {
+  iid: number;
+  url: string;
+  title: string;
+  state: string | null;
+  draft: boolean;
+  headBranch: string;
+  baseBranch: string;
+  checksRollup: string | null;
+  reviewDecision: string | null;
+  unresolvedThreads: number;
+  mergeReady: boolean;
+  sources: string[];
+  trackedInSession: boolean;
+}
+
 export interface DshRedmineAgentTools {
+  redmine_search_issues(input?: {
+    query?: string;
+    matchScope?: 'subject' | 'all';
+    project?: number | string;
+    status?: number | string;
+    versionId?: number;
+    assignee?: 'me' | number;
+    trackerId?: number;
+    limit?: number;
+  }): Promise<
+    | {
+        ok: true;
+        mode: 'structured' | 'subject' | 'fulltext';
+        query?: string;
+        projectId?: number;
+        items: RedmineSearchResultItemDto[];
+        totalMatched: number;
+        limit: number;
+        candidateWindowLimit?: number;
+        candidateWindowTruncated: boolean;
+        truncated: boolean;
+        untrustedSummaryBlock: string;
+        trustBoundaryNote: string;
+      }
+    | ToolCommonError
+  >;
+
+  redmine_get_linked_mrs(input?: {
+    issueId?: number;
+  }): Promise<
+    | {
+        ok: true;
+        issueId: number;
+        branch: string;
+        forgeState: string;
+        forgeHint: string;
+        available: boolean;
+        items: RedmineLinkedMrSummaryDto[];
+        untrustedSummaryBlock: string;
+        trustBoundaryNote: string;
+      }
+    | ToolCommonError
+  >;
+
+  redmine_triage_note(input?: {
+    issueId?: number;
+    generateCommentDraft?: boolean;
+    appendAiNote?: boolean;
+  }): Promise<
+    | {
+        ok: true;
+        issueId: number;
+        found: boolean;
+        storageMode: 'workspace' | 'no_workspace' | 'memory_fallback';
+        notePath: string | null;
+        readiness: TriageReadiness | null;
+        changeProposal: ChangeProposalFlag | null;
+        updatedAtMs: number | null;
+        summary: { headings: string[]; excerpt: string; charCount: number; truncated: boolean };
+        commentDraft: { formatUsed: string; text: string; formatWarning?: string; readOnly: true } | null;
+        readOnlyNotice: string;
+      }
+    | ToolCommonError
+  >;
+
   redmine_get_issue_context(input: {
     issueId?: number;
     includeSubtree?: boolean;
@@ -502,7 +612,7 @@ export interface DshRedmineAgentTools {
     appendAiNote?: boolean;
   }): Promise<{ ok: true; journalId: number; textile: string } | ToolCommonError>;
 
-  redmine_create_test_subissue(input: {
+  redmine_create_subissue(input: {
     parentIssueId?: number;
     templateKey?: string;
     trackerId?: number;
@@ -512,6 +622,21 @@ export interface DshRedmineAgentTools {
     [dynamicFieldKey: string]: unknown;
   }): Promise<
     | { ok: true; createdIssueId: number; subject: string }
+    | { ok: false; code: 'MISSING_REQUIRED_FIELDS'; missingFields: MissingFieldDiagnosticDto[] }
+    | ToolCommonError
+  >;
+
+  /** @deprecated Use `redmine_create_subissue` instead. Retained in 0.2.x for compatibility. */
+  redmine_create_test_subissue(input: {
+    parentIssueId?: number;
+    templateKey?: string;
+    trackerId?: number;
+    subject: string;
+    customFields?: Record<string, unknown>;
+    assigneeId?: number;
+    [dynamicFieldKey: string]: unknown;
+  }): Promise<
+    | { ok: true; createdIssueId: number; subject: string; deprecated?: true }
     | { ok: false; code: 'MISSING_REQUIRED_FIELDS'; missingFields: MissingFieldDiagnosticDto[] }
     | ToolCommonError
   >;
@@ -540,6 +665,33 @@ export declare function readRedmineSessionProjection(
   hostOrRegistry: unknown,
   sessionOrId: string | { id?: string; sessionId?: string }
 ): Promise<RedmineSessionProjection | null>;
+export declare function renderBoundIssueContextSnapshot(
+  projection: RedmineSessionProjection | null | undefined,
+  options?: { maxBytes?: number }
+): string;
+export declare function registerRedmineContextInjection(
+  systemPromptService: unknown,
+  options: {
+    projections: unknown;
+    getContextConfig?: () => { enabled?: boolean; maxBytes?: number };
+  }
+): { mode: 'runtime-context' | 'scoped-section' | 'disabled'; dispose: () => void };
+export declare function sanitizeUntrustedField(
+  value: unknown,
+  maxBytes?: number,
+  options?: { singleLine?: boolean }
+): string;
+export declare function truncateUtf8ByCodePoints(
+  value: unknown,
+  maxBytes: number,
+  options?: { suffix?: string }
+): string;
+export declare function wrapUntrustedPayload(
+  sourceLabel: string,
+  innerPayload: unknown,
+  options?: { maxTotalBytes?: number; preamble?: string }
+): string;
+export declare const TRUST_BOUNDARY_NOTICE: string;
 
 export declare const name: 'dsh-redmine';
 export declare const inject: string[];

@@ -1,10 +1,101 @@
 /**
  * Presentational section components for `RedmineIssueDrawer` (`src/client/drawer-sections.js`).
  */
-import { isSafeClientHttpUrl } from './constants.js';
+import { formatTimerHms, isSafeClientHttpUrl } from './constants.js';
 
 export function makeDrawerSections(React) {
   const h = React.createElement;
+
+  function DrawerHeader({
+    targetIssueId,
+    detail,
+    sessionId,
+    submitting,
+    pickerOpen,
+    projection,
+    boundIssueId,
+    overrideIssueId,
+    timerBusy,
+    elapsedSec,
+    onOpenPicker,
+    onUnbindIssue,
+    onCopyBranch,
+    onToggleTimer,
+    onClearOverride,
+    children,
+  }) {
+    return h(
+      'div',
+      { className: 'rm-drawer-header' },
+      h(
+        'div',
+        { className: 'rm-group', style: { justifyContent: 'space-between', width: '100%' } },
+        h(
+          'div',
+          { className: 'rm-group', style: { minWidth: 0 } },
+          targetIssueId ? h('span', { className: 'rm-code' }, `#${targetIssueId}`) : h('strong', null, 'Redmine 关联工单'),
+          detail?.status &&
+            h(
+              'span',
+              { className: 'rm-badge', 'data-tone': detail.status.columnKey || 'todo' },
+              detail.status.displayLabelZh || detail.status.name
+            )
+        ),
+        h(
+          'div',
+          { className: 'rm-group' },
+          sessionId &&
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'rm-btn',
+                disabled: submitting,
+                'aria-expanded': String(pickerOpen),
+                onClick: onOpenPicker,
+              },
+              targetIssueId ? '切换单据' : '绑定单据'
+            ),
+          sessionId &&
+            projection?.boundIssue?.id &&
+            h(
+              'button',
+              { type: 'button', className: 'rm-btn', disabled: submitting, onClick: onUnbindIssue },
+              '解绑'
+            )
+        )
+      ),
+      detail?.subject && h('div', { style: { fontWeight: 600, lineHeight: 1.4 } }, detail.subject),
+      detail &&
+        h(
+          'div',
+          { className: 'rm-group', style: { flexWrap: 'wrap' } },
+          detail.customFields?.branch &&
+            h(
+              'button',
+              { type: 'button', className: 'rm-btn', onClick: () => onCopyBranch(detail.customFields.branch) },
+              `分支: ${detail.customFields.branch}`
+            ),
+          sessionId &&
+            boundIssueId === detail.id &&
+            h(
+              'button',
+              { type: 'button', className: 'rm-btn', disabled: timerBusy, onClick: onToggleTimer },
+              `${projection.timer?.running ? '暂停' : '计时'} ${formatTimerHms(elapsedSec)}`
+            ),
+          sessionId &&
+            overrideIssueId &&
+            boundIssueId &&
+            overrideIssueId !== boundIssueId &&
+            h(
+              'button',
+              { type: 'button', className: 'rm-btn', onClick: onClearOverride },
+              `返回绑定 #${boundIssueId}`
+            )
+        ),
+      children
+    );
+  }
 
   function DrawerIssuePicker({
     pickerQuery,
@@ -311,6 +402,7 @@ export function makeDrawerSections(React) {
   }
 
   return {
+    DrawerHeader,
     DrawerIssuePicker,
     DrawerLinkedMrsSection,
     DrawerOverviewTab,

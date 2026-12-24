@@ -1631,9 +1631,13 @@ test('dsh-redmine full verification matrix (T-01 through T-16 + Cordis host & Ag
       registeredTools.map((t) => t.name).sort(),
       [
         'redmine_add_comment',
+        'redmine_create_subissue',
         'redmine_create_test_subissue',
         'redmine_get_issue_context',
+        'redmine_get_linked_mrs',
         'redmine_log_time',
+        'redmine_search_issues',
+        'redmine_triage_note',
         'redmine_update_issue',
       ]
     );

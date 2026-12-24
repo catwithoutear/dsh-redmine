@@ -338,6 +338,17 @@ export class RedmineProjectionService {
     }
   }
 
+  /**
+   * Non-mutating, non-throwing local snapshot read for synchronous prompt/context assembly.
+   */
+  peekProjection(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return null;
+    const rec = this._sessions.get(sid);
+    if (!rec) return null;
+    return this._snapshotProjection(rec.projection);
+  }
+
   getProjection(sessionId) {
     const rec = this.resolveSessionRecord(sessionId);
     if (!rec) {
@@ -519,6 +530,13 @@ export class RedmineProjectionService {
           }
         }
 
+        const assigneesList = Array.isArray(issue.assignees) ? issue.assignees : [];
+        const assigneesSummary = assigneesList
+          .map((a) => String(a?.name || '').trim())
+          .filter(Boolean)
+          .slice(0, 4)
+          .join(', ');
+
         nextBoundIssue = {
           id: issue.id,
           projectId: Number(issue.projectId || 0) || null,
@@ -529,6 +547,7 @@ export class RedmineProjectionService {
           statusId: issue.status.id,
           statusName: issue.status.name,
           statusLabelZh: issue.status.displayLabelZh,
+          ...(assigneesSummary ? { assigneesSummary } : {}),
           branch: issue.customFields?.branch || '',
           readiness: issue.triageNote.readiness,
           updatedOnUtc: issue.updatedOnUtc || '',

@@ -22,6 +22,12 @@ import {
   toPublicStatusDto,
 } from './constants.js';
 import {
+  DEFAULT_CONTEXT_INJECTION_MAX_BYTES,
+  clampContextInjectionMaxBytes,
+  registerRedmineContextInjection,
+  renderBoundIssueContextSnapshot,
+} from './context-injector.js';
+import {
   DEFAULT_STANDARD_PROFILE,
   evaluateProfileGuard,
   loadEnvProfileSync,
@@ -42,6 +48,12 @@ import {
 import { createRedmineHttpHandler, readJsonBody, registerRoutesWithHost, sendJson } from './routes.js';
 import { RouteSecurityGuard, SecurityRejectionError } from './security.js';
 import { RedmineToolBridge } from './tools.js';
+import {
+  TRUST_BOUNDARY_NOTICE,
+  sanitizeUntrustedField,
+  truncateUtf8ByCodePoints,
+  wrapUntrustedPayload,
+} from './untrusted-data.js';
 
 export const name = 'dsh-redmine';
 export const CREDENTIAL_RECORD_KEY = 'dsh-redmine/default';
@@ -121,7 +133,9 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
     config,
     guardrails,
     projections,
+    forgeBridge,
     resolveWorkspaceRoot: options.resolveWorkspaceRoot,
+    resolveSessionObject: options.resolveSessionObject || null,
   });
   const tools = toolBridge.createToolHandlers();
 
@@ -440,18 +454,37 @@ export async function apply(ctx, rawConfig = {}) {
     }
   };
 
-  const resolveWorkspaceForAgent = (agent) => {
-    if (!agent) return null;
+  const resolveWorkspaceForAgent = (agentOrSession) => {
+    if (!agentOrSession) return null;
     try {
       const wd = readOptionalService(ctx, 'workingDirectory');
       if (wd && typeof wd.get === 'function') {
-        const dir = wd.get(agent);
-        if (typeof dir === 'string' && dir) return dir;
+        // Real `@deepseek-ai/dsh-working-directory` expects `agent.session` (Session object);
+        // try `agent.session` first and fall back to `agentOrSession` for mock/custom hosts.
+        const candidates = [];
+        if (agentOrSession.session && typeof agentOrSession.session === 'object') {
+          candidates.push(agentOrSession.session);
+        }
+        candidates.push(agentOrSession);
+        for (const cand of candidates) {
+          try {
+            const dir = wd.get(cand);
+            if (typeof dir === 'string' && dir) return dir;
+          } catch {
+            // try next candidate
+          }
+        }
       }
     } catch {
       // ignore optional workingDirectory lookup failures
     }
-    return agent.workspaceRoot || agent.cwd || null;
+    return (
+      agentOrSession.session?.workspaceRoot ||
+      agentOrSession.session?.cwd ||
+      agentOrSession.workspaceRoot ||
+      agentOrSession.cwd ||
+      null
+    );
   };
 
   const resolveSession = (sid) => {
@@ -464,7 +497,7 @@ export async function apply(ctx, rawConfig = {}) {
       const sessions = readOptionalService(ctx, 'sessions');
       if (sessions && typeof sessions.get === 'function') {
         const s = sessions.get(sid);
-        if (s) return { id: sid, workspaceRoot: s.workspaceRoot || s.cwd || null };
+        if (s) return { id: sid, workspaceRoot: resolveWorkspaceForAgent(s) };
       }
     } catch {
       // Never leak Cordis inactive-context or missing-inject errors into HTTP responses
@@ -576,8 +609,20 @@ export async function apply(ctx, rawConfig = {}) {
   let liveTheme = 'auto';
   let liveAutoRefreshMinutes = 5;
   let liveDesktopNotifications = false;
+  let liveContextInjectionEnabled = true;
+  let liveContextInjectionMaxBytes = DEFAULT_CONTEXT_INJECTION_MAX_BYTES;
   let liveUpdateManifestUrl = '';
   let liveDefaultGitlabRepoUrl = '';
+
+  const getContextInjectionConfig = () => {
+    const rawEnabled = unwrapVolatile(rawConfig?.contextInjectionEnabled);
+    const rawMax = unwrapVolatile(rawConfig?.contextInjectionMaxBytes);
+    const enabled =
+      rawEnabled === undefined ? liveContextInjectionEnabled : Boolean(rawEnabled);
+    const maxBytes =
+      rawMax === undefined ? liveContextInjectionMaxBytes : clampContextInjectionMaxBytes(rawMax);
+    return { enabled, maxBytes };
+  };
 
   const sharedForgeBridge = new RedmineForgeBridge({
     getForge: () => readOptionalService(ctx, 'forge'),
@@ -722,6 +767,8 @@ export async function apply(ctx, rawConfig = {}) {
       liveTheme = live.config.theme || 'auto';
       liveAutoRefreshMinutes = live.config.autoRefreshMinutes ?? 5;
       liveDesktopNotifications = Boolean(live.config.desktopNotifications);
+      liveContextInjectionEnabled = live.config.contextInjectionEnabled !== false;
+      liveContextInjectionMaxBytes = clampContextInjectionMaxBytes(live.config.contextInjectionMaxBytes);
       liveUpdateManifestUrl = live.config.updateManifestUrl || '';
       liveDefaultGitlabRepoUrl = live.config.defaultGitlabRepoUrl || '';
     }
@@ -945,6 +992,29 @@ export async function apply(ctx, rawConfig = {}) {
         }
       })
     );
+    disposers.push(
+      ctx.inject(['systemPrompt'], (scope) => {
+        const sp = scope?.systemPrompt || readOptionalService(scope, 'systemPrompt');
+        if (!sp) return;
+        if (typeof scope?.effect === 'function') {
+          scope.effect(() => {
+            const reg = registerRedmineContextInjection(sp, {
+              projections: sharedProjections,
+              getContextConfig: getContextInjectionConfig,
+            });
+            return () => runDisposer(reg.dispose);
+          });
+        } else {
+          const reg = registerRedmineContextInjection(sp, {
+            projections: sharedProjections,
+            getContextConfig: getContextInjectionConfig,
+          });
+          if (typeof scope?.on === 'function') {
+            scope.on('dispose', () => runDisposer(reg.dispose));
+          }
+        }
+      })
+    );
   } else {
     const handle = await sharedProjections.registerWithHost(ctx);
     if (handle && typeof handle.dispose === 'function') {
@@ -953,6 +1023,14 @@ export async function apply(ctx, rawConfig = {}) {
     disposers.push(...registerRoutesWithHost(ctx, liveHttpHandler));
     const { disposers: toolDisposers } = toolShell.registerWithHost(ctx);
     disposers.push(...toolDisposers);
+    const sp = readOptionalService(ctx, 'systemPrompt');
+    if (sp) {
+      const reg = registerRedmineContextInjection(sp, {
+        projections: sharedProjections,
+        getContextConfig: getContextInjectionConfig,
+      });
+      disposers.push(reg.dispose);
+    }
   }
 
   const cleanup = () => {
@@ -985,6 +1063,12 @@ export {
   RedmineToolBridge,
   convertAccumulatedSecToStagedHours,
   readRedmineSessionProjection,
+  registerRedmineContextInjection,
+  renderBoundIssueContextSnapshot,
+  sanitizeUntrustedField,
+  truncateUtf8ByCodePoints,
+  wrapUntrustedPayload,
+  TRUST_BOUNDARY_NOTICE,
   REDMINE_SESSION_PROJECTION_KEY,
   REDMINE_SESSION_SCHEMA_VERSION,
   REDMINE_SESSION_CONTRACT_STABILITY,

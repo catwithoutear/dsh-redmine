@@ -530,7 +530,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
       // 1. Activates cleanly even when apiKey is empty
       await apply(mockHostCtx, volatileConfig);
       assert.equal(webRoutes.length, 2);
-      assert.equal(registeredTools.size, 5);
+      assert.equal(registeredTools.size, 9);
 
       const apiRoute = webRoutes.find((r) => r.path === '/api/redmine');
       const invokeApi = async (method, urlPath) => {
@@ -1546,7 +1546,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     await plugin.apply(rootCtx, { baseUrl: 'http://127.0.0.1:19998/redmine/', apiKey: 'secret_t30' });
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(registeredRoutes.length, 2, 'webServer prefix routes must register');
-    assert.equal(registeredTools.length, 5, '5 agent tools must register');
+    assert.equal(registeredTools.length, 9, '9 agent tools must register');
 
     const invokeBinding = async (sid) => {
       let statusCode = 0;
