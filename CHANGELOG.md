@@ -2,6 +2,22 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.2.2] - 2026-12-24
+
+### New features
+- None (zero-behavior-change frontend modularization refactor).
+
+### Fixed bugs
+- None.
+
+### Other changes and upgrade steps
+- Split `web/views/workbench.js` (3,173 lines) bottom-up into 11 cohesive ESM modules (`web/views/workbench/{helpers,filter-menus,board-views,detail-drawer,modals,shell-dom,status-pool,issue-lifecycle,click-actions,interactions}.js` + `web/views/workbench.js` facade, every module ≤ 579 lines) preserving all 82 `RedmineWorkbenchView` methods, 40 declared click actions, and DOM/ARIA contracts.
+- Split `src/client-entry.js` (2,901 lines) bottom-up into 12 cohesive ESM modules (`src/client/{constants,ui-primitives,session-issue-store,config-bridge,activity-monitor,forge-actions,embedded-workbench,settings-update-card,settings-panel,drawer-sections,right-sidebar-drawer}.js` + 9-slot `src/client-entry.js` entry, every module ≤ 670 lines).
+- Upgraded `scripts/build-client.mjs` to topological 26-source bundling with strict syntax/lexical verification (distinguishing regex literals after control-flow parens from division `/`) and rebuilt zero-dependency `client.js` (`"dependencies": {}` preserved); upgraded `scripts/sync-dsh-version.mjs` and `test/browser/workbench-e2e.mjs` to scan `web/**/*.js` and `src/client/**/*.js` recursively; documented the ≤ 800-line frontend module soft cap in `.rules/ui-and-security-invariants.md`.
+- Added `test/modularization.test.js` (`M4-1`–`M4-6`) verifying the ≤ 800-line cap, acyclic ESM graph & `JS_SOURCES` topological order, `client.js` strict `vm` sandbox + 9-slot registration, bundler regex/division regressions, static asset routing & traversal blocks, and `npm pack` / hygiene parity.
+- Concrete upgrade command:
+  已在 DSH 发现页接入 `https://raw.githubusercontent.com/catwithoutear/dsh-plugins/main/index.json` 的用户可直接在插件设置页点击「检查更新 → 立即升级」；本地包用户可执行 `dsh plugin --profile web add ./dsh-redmine-0.2.2.tgz`（或通过 DSH 桌面端插件管理界面安装）。
+
 ## [0.2.1] - 2026-12-24
 
 ### New features
