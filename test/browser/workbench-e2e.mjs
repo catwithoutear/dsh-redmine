@@ -1395,6 +1395,25 @@ async function main() {
     markAction('reconcile-apply-query');
     await runAgentBrowser(['wait', '200']);
 
+    // Verify custom preset opens date pickers pre-synced to active week (not pinned to a single day) + baseline edit + refresh
+    await runAgentBrowser(['click', '[data-action="reconcile-preset"][data-preset="custom"]']);
+    await runAgentBrowser(['wait', '[data-role="reconcile-from-input"]']);
+    const customSyncCheck = await evalJson(`(() => {
+      const fromEl = document.querySelector('[data-role="reconcile-from-input"]');
+      const toEl = document.querySelector('[data-role="reconcile-to-input"]');
+      return { from: fromEl?.value || '', to: toEl?.value || '' };
+    })()`);
+    assert.ok(
+      customSyncCheck.from && customSyncCheck.to && customSyncCheck.from < customSyncCheck.to,
+      `Custom preset date inputs must sync active week range, got: ${JSON.stringify(customSyncCheck)}`
+    );
+    await runAgentBrowser(['fill', '[data-role="reconcile-baseline-input"]', '6']);
+    await runAgentBrowser(['click', '[data-action="reconcile-apply-query"]']);
+    await runAgentBrowser(['wait', '200']);
+    await runAgentBrowser(['fill', '[data-role="reconcile-baseline-input"]', '']);
+    await runAgentBrowser(['click', '[data-action="reconcile-preset"][data-preset="this_week"]']);
+    await runAgentBrowser(['wait', '200']);
+
     await runAgentBrowser(['click', '[data-action="reconcile-tab"][data-tab="projects"]']);
     markAction('reconcile-tab');
     await runAgentBrowser(['wait', '100']);

@@ -15,7 +15,8 @@ function dayStatusBadgeTone(status) {
 
 export function renderReconcileModalMarkup(m) {
   const data = m.data;
-  const s = data?.summary || null;
+  const hasFreshData = Boolean(data && !m.loading && !m.error);
+  const s = hasFreshData ? data.summary || null : null;
   const activeTab = m.tab || 'days';
   const activeFormat = m.format || 'markdown';
   const preset = m.preset || 'this_week';
@@ -46,9 +47,9 @@ export function renderReconcileModalMarkup(m) {
     : '';
 
   const anomaliesHtml =
-    data && Array.isArray(data.anomalies) && data.anomalies.length > 0
+    hasFreshData && Array.isArray(data.anomalies) && data.anomalies.length > 0
       ? `
-        <div class="rm-banner-bar" data-tone="review" role="status" data-role="reconcile-anomalies" style="display: flex; flex-direction: column; gap: 4px; align-items: flex-start">
+        <div class="rm-banner-bar" role="status" data-role="reconcile-anomalies" style="display: flex; flex-direction: column; gap: 4px; align-items: flex-start">
           <strong>漏填与异常工时提醒（${data.anomalies.length} 项）</strong>
           ${data.anomalies
             .slice(0, 8)
@@ -61,6 +62,11 @@ export function renderReconcileModalMarkup(m) {
           }
         </div>
       `
+      : '';
+
+  const unappliedHintHtml =
+    m.hasUnappliedEdits && !m.loading
+      ? '<div class="rm-banner-bar" role="status" data-role="reconcile-unapplied-hint">筛选条件已修改，请点击「刷新对账」重新拉取后再导出草稿。</div>'
       : '';
 
   let tabBodyHtml = '';
@@ -157,9 +163,16 @@ export function renderReconcileModalMarkup(m) {
             </div>
           `;
     } else {
+      const draftReady = Boolean(
+        !m.reportLoading && !m.hasUnappliedEdits && m.reportDraft && m.reportDraft.format === activeFormat
+      );
       const draftText = m.reportLoading
         ? '正在生成只读周报草稿...'
-        : m.reportDraft?.content || '请选择导出格式生成只读草稿';
+        : m.hasUnappliedEdits
+          ? '筛选条件已修改，请先点击「刷新对账」同步结果后再生成草稿'
+          : draftReady
+            ? m.reportDraft.content
+            : '请选择导出格式生成只读草稿';
       tabBodyHtml = `
         <div style="display: flex; flex-direction: column; gap: 8px" data-role="reconcile-draft-panel">
           <div class="rm-toolbar-row" style="flex-wrap: wrap; gap: 6px">
@@ -169,8 +182,8 @@ export function renderReconcileModalMarkup(m) {
               <button type="button" class="rm-btn ${activeFormat === 'json' ? 'rm-btn-active' : ''}" data-action="reconcile-format" data-format="json">JSON 数据</button>
             </div>
             <div class="rm-group" style="flex-wrap: wrap">
-              <button type="button" class="rm-btn" data-action="copy-report-draft" ${m.reportDraft ? '' : 'disabled'}>复制草稿</button>
-              <button type="button" class="rm-btn rm-btn-primary" data-action="download-report-draft" ${m.reportDraft ? '' : 'disabled'}>下载文件</button>
+              <button type="button" class="rm-btn" data-action="copy-report-draft" ${draftReady ? '' : 'disabled'}>复制草稿</button>
+              <button type="button" class="rm-btn rm-btn-primary" data-action="download-report-draft" ${draftReady ? '' : 'disabled'}>下载文件</button>
             </div>
           </div>
           ${
@@ -212,6 +225,7 @@ export function renderReconcileModalMarkup(m) {
           <button type="button" class="rm-btn rm-btn-primary" data-action="reconcile-apply-query">刷新对账</button>
         </div>
 
+        ${unappliedHintHtml}
         ${summaryHtml}
         ${anomaliesHtml}
 
@@ -248,27 +262,42 @@ export async function fetchReconcileDataFlow(wb) {
   wb._reconcileAbortController = controller;
 
   m.loading = true;
+  m.reportLoading = false;
+  m.reportDraft = null;
   m.error = '';
   m.draftNotice = '';
   wb._renderModalRegion();
 
   try {
+    const reqPreset = m.preset;
+    const reqFrom = reqPreset === 'custom' ? m.from : '';
+    const reqTo = reqPreset === 'custom' ? m.to : '';
+    const reqWeekStart = m.weekStartDay;
+    const reqBaseline = m.dailyBaselineHours || undefined;
     const res = await wb.api.reconcileTimesheetPeriod({
-      preset: m.preset,
-      from: m.preset === 'custom' ? m.from : '',
-      to: m.preset === 'custom' ? m.to : '',
-      weekStartDay: m.weekStartDay,
-      dailyBaselineHours: m.dailyBaselineHours || undefined,
+      preset: reqPreset,
+      from: reqFrom,
+      to: reqTo,
+      weekStartDay: reqWeekStart,
+      dailyBaselineHours: reqBaseline,
       signal: controller?.signal,
     });
     if (wb._reconcileSeq !== seq || wb.state.activeModal?.type !== 'reconcile') return;
     m.loading = false;
     m.data = res;
+    m.hasUnappliedEdits = false;
     if (res?.summary && Number.isInteger(Number(res.summary.weekStartDay))) {
       m.weekStartDay = Number(res.summary.weekStartDay);
     }
-    if (res?.summary?.from && !m.from) m.from = res.summary.from;
-    if (res?.summary?.to && !m.to) m.to = res.summary.to;
+    if (res?.summary?.from && (m.preset !== 'custom' || !m.from)) m.from = res.summary.from;
+    if (res?.summary?.to && (m.preset !== 'custom' || !m.to)) m.to = res.summary.to;
+    m.appliedQuery = {
+      preset: reqPreset,
+      from: res?.summary?.from || reqFrom,
+      to: res?.summary?.to || reqTo,
+      weekStartDay: res?.summary?.weekStartDay ?? m.weekStartDay,
+      dailyBaselineHours: reqBaseline,
+    };
     m.reportDraft = null;
     wb._renderModalRegion();
     if (m.tab === 'draft') {
@@ -277,6 +306,10 @@ export async function fetchReconcileDataFlow(wb) {
   } catch (err) {
     if (err?.name === 'AbortError' || wb._reconcileSeq !== seq || wb.state.activeModal?.type !== 'reconcile') return;
     m.loading = false;
+    m.reportLoading = false;
+    m.data = null;
+    m.appliedQuery = null;
+    m.reportDraft = null;
     m.error = err?.payload?.message || err?.message || '周期工时对账加载失败';
     wb._renderModalRegion();
   }
@@ -285,23 +318,32 @@ export async function fetchReconcileDataFlow(wb) {
 export async function fetchReportDraftFlow(wb, format = 'markdown') {
   const m = wb.state.activeModal;
   if (!m || m.type !== 'reconcile') return;
+  if (!m.appliedQuery || m.hasUnappliedEdits) {
+    m.format = format;
+    m.reportDraft = null;
+    m.draftNotice = '筛选条件已修改，请先点击「刷新对账」同步结果后再导出草稿';
+    wb._renderModalRegion();
+    return;
+  }
   abortPendingReconcileRequest(wb);
   const seq = ++wb._reconcileSeq;
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   wb._reconcileAbortController = controller;
 
   m.format = format;
+  m.reportDraft = null;
   m.reportLoading = true;
   m.draftNotice = '';
   wb._renderModalRegion();
 
   try {
+    const q = m.appliedQuery;
     const draft = await wb.api.exportTimesheetReport({
-      preset: m.preset,
-      from: m.preset === 'custom' ? m.from : '',
-      to: m.preset === 'custom' ? m.to : '',
-      weekStartDay: m.weekStartDay,
-      dailyBaselineHours: m.dailyBaselineHours || undefined,
+      preset: q.preset,
+      from: q.preset === 'custom' ? q.from : '',
+      to: q.preset === 'custom' ? q.to : '',
+      weekStartDay: q.weekStartDay,
+      dailyBaselineHours: q.dailyBaselineHours,
       format,
       signal: controller?.signal,
     });
@@ -312,6 +354,7 @@ export async function fetchReportDraftFlow(wb, format = 'markdown') {
   } catch (err) {
     if (err?.name === 'AbortError' || wb._reconcileSeq !== seq || wb.state.activeModal?.type !== 'reconcile') return;
     m.reportLoading = false;
+    m.reportDraft = null;
     m.draftNotice = err?.payload?.message || err?.message || '生成周报草稿失败';
     wb._renderModalRegion();
   }
@@ -330,6 +373,8 @@ export function openReconcileModalFlow(wb, triggerEl = null) {
     format: 'markdown',
     loading: true,
     reportLoading: false,
+    hasUnappliedEdits: false,
+    appliedQuery: null,
     error: '',
     draftNotice: '',
     data: null,
@@ -354,7 +399,12 @@ export function openReconcileModalFlow(wb, triggerEl = null) {
 
 export async function copyReportDraftFlow(wb) {
   const m = wb.state.activeModal;
-  if (!m || m.type !== 'reconcile' || !m.reportDraft?.content) return;
+  if (!m || m.type !== 'reconcile' || m.reportLoading) return;
+  if (m.hasUnappliedEdits || !m.reportDraft?.content || m.reportDraft.format !== (m.format || 'markdown')) {
+    m.draftNotice = '筛选条件已修改或草稿未就绪，请先点击「刷新对账」并选择导出格式';
+    wb._renderModalRegion();
+    return;
+  }
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       await navigator.clipboard.writeText(m.reportDraft.content);
@@ -370,7 +420,12 @@ export async function copyReportDraftFlow(wb) {
 
 export function downloadReportDraftFlow(wb) {
   const m = wb.state.activeModal;
-  if (!m || m.type !== 'reconcile' || !m.reportDraft?.content) return;
+  if (!m || m.type !== 'reconcile' || m.reportLoading) return;
+  if (m.hasUnappliedEdits || !m.reportDraft?.content || m.reportDraft.format !== (m.format || 'markdown')) {
+    m.draftNotice = '筛选条件已修改或草稿未就绪，请先点击「刷新对账」并选择导出格式';
+    wb._renderModalRegion();
+    return;
+  }
   const doc = wb.mountEl?.ownerDocument || globalThis.document;
   if (!doc || typeof doc.createElement !== 'function' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
     m.draftNotice = '当前运行环境不支持文件下载，请复制草稿内容保存';

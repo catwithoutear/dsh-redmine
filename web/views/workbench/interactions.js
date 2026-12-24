@@ -138,14 +138,20 @@ export function handleWorkbenchDelegatedInput(wb, event) {
   if (wb.state.activeModal?.type === 'reconcile') {
     if (role === 'reconcile-from-input') {
       wb.state.activeModal.from = el.value;
+      wb.state.activeModal.hasUnappliedEdits = true;
+      wb.state.activeModal.reportDraft = null;
       return;
     }
     if (role === 'reconcile-to-input') {
       wb.state.activeModal.to = el.value;
+      wb.state.activeModal.hasUnappliedEdits = true;
+      wb.state.activeModal.reportDraft = null;
       return;
     }
     if (role === 'reconcile-baseline-input') {
       wb.state.activeModal.dailyBaselineHours = el.value;
+      wb.state.activeModal.hasUnappliedEdits = true;
+      wb.state.activeModal.reportDraft = null;
       return;
     }
   }
@@ -224,14 +230,20 @@ export function handleWorkbenchDelegatedChange(wb, event) {
   if (wb.state.activeModal?.type === 'reconcile') {
     if (role === 'reconcile-from-input') {
       wb.state.activeModal.from = el.value;
+      wb.state.activeModal.hasUnappliedEdits = true;
+      wb.state.activeModal.reportDraft = null;
       return;
     }
     if (role === 'reconcile-to-input') {
       wb.state.activeModal.to = el.value;
+      wb.state.activeModal.hasUnappliedEdits = true;
+      wb.state.activeModal.reportDraft = null;
       return;
     }
     if (role === 'reconcile-baseline-input') {
       wb.state.activeModal.dailyBaselineHours = el.value;
+      wb.state.activeModal.hasUnappliedEdits = true;
+      wb.state.activeModal.reportDraft = null;
       return;
     }
   }

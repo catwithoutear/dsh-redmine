@@ -589,3 +589,153 @@ test('V27-06: Workbench reconcile modal aborts in-flight requests on dispose and
 
   wb.dispose();
 });
+
+test('V27-07 (Review Hardening #1..#6): Strict arg coercion, 0.004 baseline rejection, issue-hydrated projectName fallback, and reconcile modal state consistency on error/custom/format', async () => {
+  // 1. Finding #6: computeWeekCalendarRange & shiftCalendarDate reject null / "" / "   " / [] / booleans
+  for (const bad of [null, '', '   ', [], true, false, 1.5, NaN]) {
+    assert.throws(
+      () => computeWeekCalendarRange({ anchorYmd: '2026-12-24', weekStartDay: bad }),
+      (e) => e?.code === 'INVALID_PARAMS'
+    );
+    assert.throws(
+      () => shiftCalendarDate('2026-12-24', bad),
+      (e) => e?.code === 'INVALID_PARAMS'
+    );
+  }
+
+  // 2. Findings #4, #5, #6: issue-hydrated projectName prevents "未归属项目" poisoning; 0.004 baseline rejected; whitespace weekStartDay falls back to config
+  const entries = [
+    // First entry omits `project` entirely but links issue #101 (hydrated to Alpha Core, id 10)
+    { id: 1, project: null, issue: { id: 101 }, user: { id: 7 }, activity: { id: 8, name: 'Dev' }, hours: 4, comments: 'No project field', spent_on: '2026-12-21' },
+    // Second entry has full project metadata for id 10
+    { id: 2, project: { id: 10, name: 'Alpha Core' }, issue: { id: 101 }, user: { id: 7 }, activity: { id: 8, name: 'Dev' }, hours: 4, comments: 'With project', spent_on: '2026-12-21' },
+  ];
+  const mock = await startV27MockRedmine({
+    entries,
+    issues: [
+      { id: 101, project: { id: 10, name: 'Alpha Core' }, tracker: { id: 1, name: 'Bug' }, status: { id: 2, name: 'In Progress' }, subject: 'Hydrated project check' },
+    ],
+  });
+
+  try {
+    const cfg = normalizePluginConfig({
+      baseUrl: mock.baseUrl,
+      apiKey: 'v27_h_key',
+      timezone: 'Asia/Shanghai',
+      dailyQuota: { monToThuHours: 8, fridayHours: 8, weekendHours: 0, weekStartDay: 1 },
+    });
+    const reconciler = new PeriodTimesheetReconciler({
+      client: new RedmineClient(cfg),
+      nowFn: () => Date.parse('2026-12-24T04:00:00Z'),
+    });
+
+    // Sub-cent dailyBaselineHours (`0.004` rounds to `0`) must be rejected with 400 INVALID_PARAMS
+    await assert.rejects(
+      () => reconciler.reconcilePeriod({ preset: 'this_week', dailyBaselineHours: 0.004 }),
+      (e) => e?.statusCode === 400 && e?.code === 'INVALID_PARAMS'
+    );
+
+    // Whitespace-only weekStartDay falls back to config weekStartDay (1 = Monday), NOT Sunday (0)
+    const wsRes = await reconciler.reconcilePeriod({ preset: 'this_week', weekStartDay: '   ' });
+    assert.equal(wsRes.summary.weekStartDay, 1);
+    assert.equal(wsRes.summary.from, '2026-12-21');
+    // Issue-hydrated projectName must be 'Alpha Core', NOT '未归属项目'
+    assert.equal(wsRes.byProject.length, 1);
+    assert.equal(wsRes.byProject[0].projectId, 10);
+    assert.equal(wsRes.byProject[0].projectName, 'Alpha Core');
+    assert.equal(wsRes.byProject[0].totalHours, 8);
+  } finally {
+    mock.server.close();
+  }
+
+  // 3. Findings #2 & #3: Reconcile Modal syncs `from`/`to` after non-custom load, clears stale summary/anomalies on error,
+  //    clears stale Markdown draft on CSV failure, and blocks exporting stale draft after unapplied edits
+  const { renderReconcileModalMarkup } = await import('../web/views/workbench/reconcile-modal.js');
+  let failNextReconcile = false;
+  let failCsvExport = false;
+  const fakeApi = {
+    async reconcileTimesheetPeriod({ preset }) {
+      if (failNextReconcile) {
+        failNextReconcile = false;
+        throw new Error('Mock reconcile 400 error');
+      }
+      return {
+        summary: {
+          preset,
+          from: preset === 'last_week' ? '2026-12-14' : '2026-12-21',
+          to: preset === 'last_week' ? '2026-12-20' : '2026-12-27',
+          spanDays: 7,
+          timezone: 'Asia/Shanghai',
+          todayYmd: '2026-12-24',
+          weekStartDay: 1,
+          userId: 7,
+          userName: 'Dev',
+          totalLoggedHours: 8,
+          totalQuotaHours: 40,
+          totalGapHours: 32,
+          totalOvertimeHours: 0,
+          entryCount: 1,
+          projectCount: 1,
+          issueCount: 1,
+          missingDaysCount: 4,
+          underQuotaDaysCount: 0,
+          overQuotaDaysCount: 0,
+          anomalyCount: 4,
+          pagesFetched: 1,
+          readOnly: true,
+        },
+        days: [],
+        byProject: [],
+        byIssue: [],
+        anomalies: [{ kind: 'missing_day', severity: 'warning', spentOn: '2026-12-22', message: '漏填' }],
+      };
+    },
+    async exportTimesheetReport({ format }) {
+      if (format === 'csv' && failCsvExport) {
+        failCsvExport = false;
+        throw new Error('CSV export failed');
+      }
+      return { format, filename: `report.${format === 'markdown' ? 'md' : format}`, mimeType: 'text/plain', content: `DRAFT:${format}` };
+    },
+  };
+
+  const wb = new RedmineWorkbenchView({
+    mountEl: { innerHTML: '', querySelector: () => null },
+    apiClient: fakeApi,
+  });
+  wb.state.bootstrap = { activeDaySummary: { spentOn: '2026-12-24' } };
+
+  wb.openReconcileModal();
+  await new Promise((r) => setTimeout(r, 15));
+  // Finding #3: `from`/`to` synced from this_week (2026-12-21..2026-12-27), NOT stuck on defaultToday (2026-12-24..2026-12-24)
+  assert.equal(wb.state.activeModal.from, '2026-12-21');
+  assert.equal(wb.state.activeModal.to, '2026-12-27');
+
+  // Generate Markdown draft -> switch to CSV with failure -> stale Markdown draft MUST be cleared & buttons disabled!
+  wb.state.activeModal.tab = 'draft';
+  await wb._handleDelegatedClick({
+    target: { closest: () => ({ getAttribute: (k) => (k === 'data-action' ? 'reconcile-format' : k === 'data-format' ? 'markdown' : null) }) },
+  });
+  assert.equal(wb.state.activeModal.reportDraft?.format, 'markdown');
+
+  failCsvExport = true;
+  await wb._handleDelegatedClick({
+    target: { closest: () => ({ getAttribute: (k) => (k === 'data-action' ? 'reconcile-format' : k === 'data-format' ? 'csv' : null) }) },
+  });
+  assert.equal(wb.state.activeModal.reportDraft, null, 'Failed CSV fetch must clear prior Markdown draft');
+  const csvErrHtml = renderReconcileModalMarkup(wb.state.activeModal);
+  assert.ok(!csvErrHtml.includes('DRAFT:markdown'), 'Failed CSV view must never display stale Markdown draft');
+  assert.ok(csvErrHtml.includes('data-action="download-report-draft" disabled'));
+
+  // Subsequent reconcile error MUST clear stale summary & anomalies from markup
+  failNextReconcile = true;
+  await wb._handleDelegatedClick({
+    target: { closest: () => ({ getAttribute: (k) => (k === 'data-action' ? 'reconcile-apply-query' : null) }) },
+  });
+  const errHtml = renderReconcileModalMarkup(wb.state.activeModal);
+  assert.ok(!errHtml.includes('data-role="reconcile-summary"'), 'Error state must not render stale summary');
+  assert.ok(!errHtml.includes('data-role="reconcile-anomalies"'), 'Error state must not render stale anomalies');
+  assert.ok(errHtml.includes('Mock reconcile 400 error'));
+
+  wb.dispose();
+});

@@ -527,6 +527,9 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
       const nextPreset = targetEl.getAttribute('data-preset') || 'this_week';
       m.preset = nextPreset;
       if (nextPreset === 'custom') {
+        m.hasUnappliedEdits = true;
+        m.reportDraft = null;
+        m.draftNotice = '';
         wb._renderModalRegion();
         return;
       }

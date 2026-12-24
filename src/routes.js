@@ -647,11 +647,10 @@ export function createRedmineHttpHandler({
       }
     }
 
-    // 28. GET /api/redmine/timesheet/reconcile (v0.2.7 read-only personal period timesheet reconciliation)
-    if (method === 'GET' && pathname === '/api/redmine/timesheet/reconcile' && periodReconciler) {
-      const rawProject = sp.get('project');
+    const parsePeriodReconcileQuery = (searchParams) => {
+      const rawProject = searchParams.get('project');
       const project = rawProject !== null && rawProject.trim() !== '' ? rawProject.trim() : null;
-      const rawWeekStart = sp.get('weekStartDay');
+      const rawWeekStart = searchParams.get('weekStartDay');
       let weekStartDay;
       if (rawWeekStart !== null && rawWeekStart.trim() !== '') {
         if (!/^[0-6]$/.test(rawWeekStart.trim())) {
@@ -662,44 +661,29 @@ export function createRedmineHttpHandler({
         }
         weekStartDay = Number(rawWeekStart.trim());
       }
-      const rawBaseline = sp.get('dailyBaselineHours');
+      const rawBaseline = searchParams.get('dailyBaselineHours');
       const dailyBaselineHours = rawBaseline !== null && rawBaseline.trim() !== '' ? rawBaseline.trim() : undefined;
-      const result = await periodReconciler.reconcilePeriod({
-        preset: sp.get('preset') || 'this_week',
-        from: sp.get('from') || '',
-        to: sp.get('to') || '',
+      return {
+        preset: searchParams.get('preset') || 'this_week',
+        from: searchParams.get('from') || '',
+        to: searchParams.get('to') || '',
         weekStartDay,
         dailyBaselineHours,
         project,
-      });
+      };
+    };
+
+    // 28. GET /api/redmine/timesheet/reconcile (v0.2.7 read-only personal period timesheet reconciliation)
+    if (method === 'GET' && pathname === '/api/redmine/timesheet/reconcile' && periodReconciler) {
+      const result = await periodReconciler.reconcilePeriod(parsePeriodReconcileQuery(sp));
       sendJson(res, 200, result, secrets);
       return true;
     }
 
     // 29. GET /api/redmine/timesheet/report (v0.2.7 read-only Markdown / CSV / JSON weekly report draft export)
     if (method === 'GET' && pathname === '/api/redmine/timesheet/report' && periodReconciler) {
-      const rawProject = sp.get('project');
-      const project = rawProject !== null && rawProject.trim() !== '' ? rawProject.trim() : null;
-      const rawWeekStart = sp.get('weekStartDay');
-      let weekStartDay;
-      if (rawWeekStart !== null && rawWeekStart.trim() !== '') {
-        if (!/^[0-6]$/.test(rawWeekStart.trim())) {
-          throw new DomainValidationError(`非法的周起始日 weekStartDay: ${rawWeekStart}（必须为 0..6）`, {
-            statusCode: 400,
-            code: 'INVALID_PARAMS',
-          });
-        }
-        weekStartDay = Number(rawWeekStart.trim());
-      }
-      const rawBaseline = sp.get('dailyBaselineHours');
-      const dailyBaselineHours = rawBaseline !== null && rawBaseline.trim() !== '' ? rawBaseline.trim() : undefined;
       const draft = await periodReconciler.exportReportDraft({
-        preset: sp.get('preset') || 'this_week',
-        from: sp.get('from') || '',
-        to: sp.get('to') || '',
-        weekStartDay,
-        dailyBaselineHours,
-        project,
+        ...parsePeriodReconcileQuery(sp),
         format: sp.get('format') || 'markdown',
       });
       if (sp.get('download') === '1') {

@@ -345,9 +345,4 @@ export class RedmineWorkbenchApiClient {
     const qs = this._buildReconcileQuery(params);
     return this._request(`/timesheet/report${qs}`, { signal });
   }
-
-  buildTimesheetReportDownloadUrl(opts = {}) {
-    const qs = this._buildReconcileQuery({ ...(opts || {}), download: true });
-    return `${this.basePrefix}/timesheet/report${qs}`;
-  }
 }

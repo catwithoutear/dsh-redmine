@@ -381,6 +381,20 @@ export function enumerateDateRangeInclusive(fromYmd, toYmd, maxSpanDays = 31) {
   return dates;
 }
 
+function parseStrictIntegerArg(raw) {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) ? raw : NaN;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^-?\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return Number.isSafeInteger(n) ? n : NaN;
+    }
+  }
+  return NaN;
+}
+
 /**
  * Shifts a strict calendar `YYYY-MM-DD` date by `deltaDays` using pure Gregorian UTC calendar arithmetic
  * (NEVER adds `deltaDays * 86400_000` in a DST-sensitive timezone).
@@ -393,8 +407,8 @@ export function shiftCalendarDate(ymd, deltaDays) {
       code: 'INVALID_DATE_RANGE',
     });
   }
-  const delta = Number(deltaDays);
-  if (typeof deltaDays === 'boolean' || !Number.isInteger(delta)) {
+  const delta = parseStrictIntegerArg(deltaDays);
+  if (!Number.isInteger(delta)) {
     throw Object.assign(new Error(`非法日期偏移天数: ${String(deltaDays)}`), {
       statusCode: 400,
       code: 'INVALID_PARAMS',
@@ -419,8 +433,8 @@ export function computeWeekCalendarRange({ anchorYmd, weekStartDay = 1 } = {}) {
       code: 'INVALID_DATE_RANGE',
     });
   }
-  const startDay = Number(weekStartDay);
-  if (typeof weekStartDay === 'boolean' || !Number.isInteger(startDay) || startDay < 0 || startDay > 6) {
+  const startDay = parseStrictIntegerArg(weekStartDay);
+  if (!Number.isInteger(startDay) || startDay < 0 || startDay > 6) {
     throw Object.assign(new Error(`非法周起始日 weekStartDay: ${String(weekStartDay)}（必须为 0..6）`), {
       statusCode: 400,
       code: 'INVALID_PARAMS',

@@ -87,16 +87,18 @@ export class PeriodTimesheetReconciler {
     }
 
     const defaultWeekStart = Number(this.client?.config?.dailyQuota?.weekStartDay ?? 1);
-    const rawStart = weekStartDay === undefined || weekStartDay === null || weekStartDay === ''
-      ? defaultWeekStart
-      : weekStartDay;
-    const resolvedWeekStart = Number(rawStart);
-    if (
-      typeof rawStart === 'boolean' ||
-      !Number.isInteger(resolvedWeekStart) ||
-      resolvedWeekStart < 0 ||
-      resolvedWeekStart > 6
-    ) {
+    const isOmitted =
+      weekStartDay === undefined ||
+      weekStartDay === null ||
+      (typeof weekStartDay === 'string' && weekStartDay.trim() === '');
+    const rawStart = isOmitted ? defaultWeekStart : weekStartDay;
+    let resolvedWeekStart = NaN;
+    if (typeof rawStart === 'number' && Number.isInteger(rawStart)) {
+      resolvedWeekStart = rawStart;
+    } else if (typeof rawStart === 'string' && /^[0-6]$/.test(rawStart.trim())) {
+      resolvedWeekStart = Number(rawStart.trim());
+    }
+    if (!Number.isInteger(resolvedWeekStart) || resolvedWeekStart < 0 || resolvedWeekStart > 6) {
       throw new DomainValidationError(`非法的周起始日 weekStartDay: ${String(rawStart)}（必须为 0..6）`, {
         statusCode: 400,
         code: 'INVALID_PARAMS',
@@ -191,13 +193,14 @@ export class PeriodTimesheetReconciler {
     let parsedBaseline = null;
     if (dailyBaselineHours !== undefined && dailyBaselineHours !== null && String(dailyBaselineHours).trim() !== '') {
       const n = Number(dailyBaselineHours);
-      if (typeof dailyBaselineHours === 'boolean' || !Number.isFinite(n) || n <= 0 || n > 24) {
+      const rounded = roundHours2(n);
+      if (typeof dailyBaselineHours === 'boolean' || !Number.isFinite(n) || rounded < 0.01 || n > 24) {
         throw new DomainValidationError(
-          `非法的每日工时基线 dailyBaselineHours: ${String(dailyBaselineHours)}（必须为 (0, 24] 内的数值）`,
+          `非法的每日工时基线 dailyBaselineHours: ${String(dailyBaselineHours)}（必须为 [0.01, 24] 内的数值）`,
           { statusCode: 400, code: 'INVALID_PARAMS' }
         );
       }
-      parsedBaseline = roundHours2(n);
+      parsedBaseline = rounded;
     }
 
     const window = this.resolvePeriodWindow({ preset, from, to, weekStartDay });
@@ -236,11 +239,18 @@ export class PeriodTimesheetReconciler {
     const enrichedEntries = inRangeEntries
       .map((e) => {
         const meta = e.issueId > 0 ? issueMetaById.get(e.issueId) : null;
+        const resolvedProjectId = e.projectId || meta?.projectId || 0;
+        const explicitProjectName = e.projectName || meta?.projectName || '';
+        const resolvedProjectName = sanitizeUntrustedField(
+          explicitProjectName || (resolvedProjectId > 0 ? `项目 #${resolvedProjectId}` : '未归属项目'),
+          120
+        );
         return {
           id: e.id,
           spentOn: e.spentOn,
-          projectId: e.projectId || meta?.projectId || 0,
-          projectName: sanitizeUntrustedField(e.projectName || meta?.projectName || '未归属项目', 120),
+          projectId: resolvedProjectId,
+          projectName: resolvedProjectName,
+          _hasExplicitProjectName: Boolean(explicitProjectName),
           issueId: e.issueId,
           issueSubject: e.issueId > 0 ? meta?.subject || `单据 #${e.issueId}` : '无关联单据',
           issueStatusName: meta?.statusName || '',
@@ -253,7 +263,17 @@ export class PeriodTimesheetReconciler {
       })
       .sort((a, b) => a.spentOn.localeCompare(b.spentOn) || a.id - b.id);
 
+    // Aggregate by project (prefer real projectName if any entry for the project carried one)
+    const bestProjectNameById = new Map();
     for (const entry of enrichedEntries) {
+      if (entry._hasExplicitProjectName && !bestProjectNameById.has(entry.projectId)) {
+        bestProjectNameById.set(entry.projectId, entry.projectName);
+      }
+    }
+    for (const entry of enrichedEntries) {
+      const better = bestProjectNameById.get(entry.projectId);
+      if (better) entry.projectName = better;
+      delete entry._hasExplicitProjectName;
       entriesByDate.get(entry.spentOn).push(entry);
     }
 

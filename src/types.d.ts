@@ -793,6 +793,8 @@ export interface PeriodReconcileResponseDto {
       projectName: string;
       issueId: number;
       issueSubject: string;
+      issueStatusName: string;
+      issueStatusLabelZh: string;
       activityId: number;
       activityName: string;
       hours: number;
@@ -847,6 +849,29 @@ export declare function renderPeriodReportDraft(
   format?: 'markdown' | 'csv' | 'json',
   options?: { nowIso?: string }
 ): PeriodReportDraftDto;
+
+export declare class PeriodTimesheetReconciler {
+  constructor(deps: { client: unknown; nowFn?: () => number });
+  reconcilePeriod(opts?: {
+    preset?: 'this_week' | 'last_week' | 'custom';
+    from?: string;
+    to?: string;
+    weekStartDay?: number;
+    dailyBaselineHours?: number | string;
+    project?: number | string | null;
+    maxPages?: number;
+  }): Promise<PeriodReconcileResponseDto>;
+  exportReportDraft(opts?: {
+    preset?: 'this_week' | 'last_week' | 'custom';
+    from?: string;
+    to?: string;
+    weekStartDay?: number;
+    dailyBaselineHours?: number | string;
+    project?: number | string | null;
+    format?: 'markdown' | 'csv' | 'json';
+    maxPages?: number;
+  }): Promise<PeriodReportDraftDto>;
+}
 
 export declare const name: 'dsh-redmine';
 export declare const inject: string[];

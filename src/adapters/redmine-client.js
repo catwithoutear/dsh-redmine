@@ -1565,7 +1565,7 @@ export class RedmineClient {
           userId: uid,
           spentOn: String(entry.spent_on || '').trim(),
           projectId: pid,
-          projectName: String(entry?.project?.name || (pid > 0 ? `项目 #${pid}` : '未归属项目')).trim(),
+          projectName: String(entry?.project?.name || '').trim(),
           issueId: Number(entry?.issue?.id || 0),
           activityId: Number(entry?.activity?.id || 0),
           activityName: getActivityNameById(entry?.activity?.id, entry?.activity?.name, projectActivities),
