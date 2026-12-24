@@ -1330,6 +1330,36 @@ async function main() {
     await runAgentBrowser(['click', '[data-action="close-modal"]']);
     await runAgentBrowser(['wait', '100']);
 
+    // v0.2.6 CompanionBar branch auto-recommend pill: dismiss-recommend & bind-recommended
+    await evalJson(`(async () => {
+      const comp = window.__e2eCompanion;
+      if (!comp || !comp.projection) return false;
+      const unbound = await comp.api.updateSessionBinding(comp.sessionId, {
+        expectedRev: comp.projection.rev,
+        boundIssueId: null,
+      });
+      comp.branchRecommendation = {
+        branch: 'feat/160000-e2e-branch',
+        recommendations: [{ id: 160000, subject: 'Mock Issue #160000' }],
+      };
+      comp._dismissedBranch = '';
+      comp._applyProjection(unbound.projection);
+      return true;
+    })()`);
+    await runAgentBrowser(['wait', '[data-action="dismiss-recommend"]']);
+    await runAgentBrowser(['click', '[data-action="dismiss-recommend"]']);
+    markAction('dismiss-recommend');
+    await runAgentBrowser(['wait', '100']);
+    await evalJson(`(() => {
+      window.__e2eCompanion._dismissedBranch = '';
+      window.__e2eCompanion.render();
+      return true;
+    })()`);
+    await runAgentBrowser(['wait', '[data-action="bind-recommended"]']);
+    await runAgentBrowser(['click', '[data-action="bind-recommended"]']);
+    markAction('bind-recommended');
+    await runAgentBrowser(['wait', '[data-action="open-bound"]']);
+
     // Open timesheet modal from toolbar, add preset, edit hours & comment, remove preset, commit (hits duplicate hint -> toggle-force-create -> re-commit!)
     await runAgentBrowser(['click', '[data-action="open-timesheet-modal"]']);
     markAction('open-timesheet-modal');

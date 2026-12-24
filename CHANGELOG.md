@@ -2,6 +2,32 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.2.6] - 2026-12-24
+
+### New features
+- **Per-session Local Git Branch Auto-Recommend Binding (`src/domain/branch-recommender.js`, `web/views/companion-bar.js`)**:
+  - Added `GET /api/redmine/sessions/:sid/branch-recommend` reading the checked-out Git branch strictly from the calling session's `ctx.workingDirectory` (`execFile('git', ['-C', workspaceRoot, 'rev-parse', '--abbrev-ref', 'HEAD'])`, zero shell interpolation).
+  - Combines generic `#<id>` / slug issue-ID matching with optional Profile `branchFieldId` matching: uses server-filtered `cf_<id>` queries when `filterable: true`, and falls back to a strictly bounded single-page scan (`assigned_to_id=me&status_id=open&limit=100`) when `filterable: false | 'unknown'` so sessions never trigger unbounded pagination.
+  - Added a non-intrusive inline branch recommendation pill (`data-action="bind-recommended"` / `data-action="dismiss-recommend"`) to the unbound Companion Bar for one-click session binding.
+- **Persistent 2-Step Safe Closeout Action Pack (`src/domain/closeout-ledger.js`, `src/domain/closeout-service.js`, `src/client/drawer-closeout-panel.js`)**:
+  - Persists Step Execution Ledger records keyed by `(instanceBaseUrl, issueId, operationId)` to an independent local plugin state file (`<DSH_HOME || ~/.dsh>/dsh-redmine/closeout-ledger.json`, never written to declarative plugin `Config` or `cordis.patch.yml`), with `lstat` symlink/hardlink checks, `0o700`/`0o600` permissions, atomic `wx` + `fsync` + `rename` writes, TTL pruning, and manual cleanup (`GET`/`DELETE /api/redmine/closeout/ledger`).
+  - Synthesizes editable closeout proposals (`POST /api/redmine/issues/:id/closeout/draft`) from linked MRs, local `.changes/` triage notes, and instance `textFormatting` rules with an explicit client pre-flight disclaimer.
+  - Enforces mandatory human confirmation (`confirmed: true`) and client pre-flight checks (Profile `transitionRequiredFields` including `trackerIds`/`projectOverrides[]`, upstream `allowed_statuses`, `enabled_modules.time_tracking`, live `updated_on` CAS) while capturing immutable watermarks (`currentUserId`, `preStepUpdatedOn`, `preStepMaxTimeEntryId`, `preStepLastJournalId`).
+  - Converges non-atomic writes to at most 2 steps (`POST /api/redmine/issues/:id/closeout/execute`):
+    1. **Step 1 (optional when `hours > 0` & `time_tracking` enabled)**: `POST /time_entries.json` prior to closing; timeout resume reconciles by original committed tuple `(spentOn, userId, issueId, activityId, hours, normalizedComments)` AND `id > preStepMaxTimeEntryId` (safe across historical `spentOn`, cross-midnight resumes, and earlier same-day valid entries).
+    2. **Step 2**: single atomic `PUT /issues/:id.json` (`status_id` + `custom_fields` + `notes`); timeout resume reconciles via `journal.id > preStepLastJournalId && journal.user.id === currentUserId` against normalized `notes` AND `journal.details` (covering both commented and note-less status/field updates); post-`204` read-back detects silently dropped readonly custom fields on closed statuses and warns explicitly.
+  - No-hours closeouts degrade cleanly to a single atomic `PUT`. On Step-1 success + Step-2 failure (`422`/`409`), the durable ledger preserves `time_entry_id` across refreshes/hot-reloads so fixing parameters resumes Step 2 without duplicating hours; abandoning (`POST /api/redmine/closeout/:operationId/abandon`) explicitly surfaces `time_entry_id` and requires double confirmation (`compensateDeleteTimeEntry: true && confirmCompensationDelete: true`) before calling `DELETE /time_entries/:id.json`.
+
+### Fixed bugs
+- **Safe closeout abandon & orphan time-entry visibility**:
+  - **Symptom**: Partial closeout failures or network timeouts between logging hours and updating an issue could leave untrackable duplicate time entries or silently orphaned hours.
+  - **Fix**: Persisted watermarks before each network write, reconciled uncertain steps on resume or abandon before acting, and surfaced explicit double-confirmed compensation deletion or manual cleanup guidance for any created `time_entry_id`.
+
+### Other changes and upgrade steps
+- Rebuilt zero-dependency DSH client bundle (`client.js`, `"dependencies": {}` preserved); added `test/v026-branch-recommend-closeout.test.js` and extended `test/browser/workbench-e2e.mjs` to exercise branch recommendation actions (`bind-recommended` / `dismiss-recommend`).
+- Concrete upgrade command:
+  已在 DSH 发现页接入 `https://raw.githubusercontent.com/catwithoutear/dsh-plugins/main/index.json` 的用户可直接在插件设置页点击「检查更新 → 立即升级」；本地包用户可执行 `dsh plugin --profile web add ./dsh-redmine-0.2.6.tgz`（或通过 DSH 桌面端插件管理界面安装）。
+
 ## [0.2.5] - 2026-12-24
 
 ### New features

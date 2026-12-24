@@ -22,6 +22,7 @@ import { makeSettingsContextCard } from './client/settings-context-card.js';
 import { makeSettingsUpdateCard } from './client/settings-update-card.js';
 import { makeSettingsPanel } from './client/settings-panel.js';
 import { makeDrawerSections } from './client/drawer-sections.js';
+import { makeDrawerCloseoutPanel } from './client/drawer-closeout-panel.js';
 import { makeRightSidebarDrawer } from './client/right-sidebar-drawer.js';
 
 export function makeClientPlugin(React) {
@@ -39,7 +40,8 @@ export function makeClientPlugin(React) {
     SettingsUpdateCard,
   });
   const DrawerSections = makeDrawerSections(React);
-  const RedmineIssueDrawer = makeRightSidebarDrawer(React, { StyleSheet, DrawerSections });
+  const DrawerCloseoutPanel = makeDrawerCloseoutPanel(React);
+  const RedmineIssueDrawer = makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, DrawerCloseoutPanel });
 
   return {
     inject: ['slots', 'locale', 'layout'],

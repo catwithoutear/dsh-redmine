@@ -49,6 +49,10 @@ export class RedmineCompanionBar {
     this.onProjectionChange = typeof opts.onProjectionChange === 'function' ? opts.onProjectionChange : null;
 
     this.projection = null;
+    this.branchRecommendation = null;
+    this._dismissedBranch = '';
+    this._recommendFetched = false;
+    this._disposed = false;
     this._serverClockOffsetMs = 0;
     this._tickInterval = null;
   }
@@ -61,6 +65,34 @@ export class RedmineCompanionBar {
   async refresh() {
     const { projection } = await this.api.getSessionBinding(this.sessionId);
     this._applyProjection(projection);
+    if (!projection?.boundIssue && !this._recommendFetched) {
+      void this.loadBranchRecommendation();
+    }
+  }
+
+  async loadBranchRecommendation() {
+    if (this._disposed || typeof this.api.getSessionBranchRecommend !== 'function') return;
+    this._recommendFetched = true;
+    try {
+      const rec = await this.api.getSessionBranchRecommend(this.sessionId);
+      if (this._disposed) return;
+      this.branchRecommendation = rec || null;
+      if (!this.projection?.boundIssue) {
+        this.render();
+      }
+    } catch {
+      // Non-intrusive: ignore branch recommendation failures silently
+    }
+  }
+
+  async bindRecommendedIssue(issueId) {
+    if (!this.projection || !issueId) return;
+    const { projection } = await this.api.updateSessionBinding(this.sessionId, {
+      expectedRev: this.projection.rev,
+      boundIssueId: Number(issueId),
+    });
+    this._applyProjection(projection);
+    this.onNotify(`已按本地分支推荐绑定单据 #${Number(issueId)}`);
   }
 
   _applyProjection(proj) {
@@ -182,14 +214,53 @@ export class RedmineCompanionBar {
     const bound = this.projection?.boundIssue;
 
     if (!bound) {
+      const rec = this.branchRecommendation;
+      const topRec =
+        rec &&
+        rec.branch &&
+        rec.branch !== this._dismissedBranch &&
+        Array.isArray(rec.recommendations) &&
+        rec.recommendations.length > 0
+          ? rec.recommendations[0]
+          : null;
+      const recHtml = topRec
+        ? `
+          <div class="rm-companion-right">
+            <span class="rm-badge rm-code" data-tone="doing">${escapeText(rec.branch)}</span>
+            <button type="button" class="rm-btn rm-btn-primary" data-action="bind-recommended" data-issue-id="${Number(topRec.id)}">
+              一键绑定 #${Number(topRec.id)}
+            </button>
+            <button type="button" class="rm-btn" data-action="dismiss-recommend" aria-label="忽略分支推荐">忽略</button>
+          </div>
+        `
+        : '';
+      const hintText = topRec
+        ? `检测到分支匹配单据 #${Number(topRec.id)} ${escapeText(topRec.subject)}`
+        : '当前会话尚未关联 Redmine 任务，可在工作台选择单据关联';
+
       this.mountEl.innerHTML = `
         <header class="rm-companion-bar" role="region" aria-label="会话关联任务条">
           <div class="rm-companion-left">
             <span class="rm-badge" data-tone="todo">未绑定任务</span>
-            <span class="rm-companion-subject">当前会话尚未关联 Redmine 任务，可在工作台选择单据关联</span>
+            <span class="rm-companion-subject">${hintText}</span>
           </div>
+          ${recHtml}
         </header>
       `;
+
+      const bindRecBtn = this.mountEl.querySelector('[data-action="bind-recommended"]');
+      if (bindRecBtn && topRec) {
+        bindRecBtn.addEventListener('click', () => {
+          this.bindRecommendedIssue(topRec.id).catch((e) => this.onNotify(e.message));
+        });
+      }
+      const dismissBtn = this.mountEl.querySelector('[data-action="dismiss-recommend"]');
+      if (dismissBtn && rec?.branch) {
+        dismissBtn.addEventListener('click', () => {
+          this._dismissedBranch = rec.branch;
+          this.render();
+        });
+      }
       return;
     }
 
@@ -241,6 +312,7 @@ export class RedmineCompanionBar {
   }
 
   dispose() {
+    this._disposed = true;
     this._stopTicker();
   }
 }

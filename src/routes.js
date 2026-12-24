@@ -142,6 +142,8 @@ export function createRedmineHttpHandler({
   updaterActions = null,
   profileActions = null,
   forgeBridge = null,
+  branchRecommender = null,
+  closeoutService = null,
   resolveSessionObject = null,
   getSecretsToScrub = null,
   webRootDir = WEB_ROOT_DIR,
@@ -516,6 +518,108 @@ export function createRedmineHttpHandler({
       const resPayload = guardrails.acknowledgeProfileDrift(body?.driftFingerprint || '');
       sendJson(res, 200, resPayload, secrets);
       return true;
+    }
+
+    // 23. GET /api/redmine/sessions/:sid/branch-recommend (v0.2.6 per-session Git branch auto-recommend)
+    const branchRecMatch = /^\/api\/redmine\/sessions\/([^/]+)\/branch-recommend$/.exec(pathname);
+    if (method === 'GET' && branchRecMatch) {
+      const sid = safeDecodePathParam(branchRecMatch[1]);
+      const workspaceRoot = projections.getWorkspaceRootForSession(sid);
+      const project = resolveProjectParam(sp.get('project'), sid);
+      if (!branchRecommender) {
+        sendJson(
+          res,
+          200,
+          {
+            branch: '',
+            workspaceRootPresent: Boolean(workspaceRoot),
+            skippedReason: 'recommender_unavailable',
+            scanBounded: false,
+            scanLimit: 100,
+            scannedCount: 0,
+            scanTruncated: false,
+            recommendations: [],
+          },
+          secrets
+        );
+        return true;
+      }
+      const rec = await branchRecommender.recommendForWorkspace({ workspaceRoot, project });
+      sendJson(res, 200, rec, secrets);
+      return true;
+    }
+
+    // 24. POST /api/redmine/issues/:id/closeout/draft (v0.2.6 closeout proposal draft)
+    const closeoutDraftMatch = /^\/api\/redmine\/issues\/(\d+)\/closeout\/draft$/.exec(pathname);
+    if (method === 'POST' && closeoutDraftMatch && closeoutService) {
+      const issueId = Number(closeoutDraftMatch[1]);
+      const body = await readJsonBody(req);
+      const sid = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+      const workspaceRoot = sid ? projections.getWorkspaceRootForSession(sid) : null;
+      const sessionObj = sid && typeof resolveSessionObject === 'function' ? resolveSessionObject(sid) : null;
+      const draft = await closeoutService.draftProposal({ issueId, workspaceRoot, sessionObj });
+      sendJson(res, 200, draft, secrets);
+      return true;
+    }
+
+    // 25. POST /api/redmine/issues/:id/closeout/execute (v0.2.6 confirmed 2-step execution & idempotent resume)
+    const closeoutExecMatch = /^\/api\/redmine\/issues\/(\d+)\/closeout\/execute$/.exec(pathname);
+    if (method === 'POST' && closeoutExecMatch && closeoutService) {
+      const issueId = Number(closeoutExecMatch[1]);
+      const body = await readJsonBody(req);
+      const sid = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+      const workspaceRoot = sid ? projections.getWorkspaceRootForSession(sid) : null;
+      const result = await closeoutService.executeOrResume({
+        issueId,
+        operationId: body?.operationId,
+        confirmed: body?.confirmed === true,
+        timeEntry: body?.timeEntry ?? null,
+        issueUpdate: body?.issueUpdate ?? null,
+        expectedUpdatedOnUtc: body?.expectedUpdatedOnUtc || '',
+        workspaceRoot,
+      });
+      sendJson(res, 200, result, secrets);
+      return true;
+    }
+
+    // 26. POST /api/redmine/closeout/:operationId/abandon (v0.2.6 abandon + double-confirmed compensation delete)
+    const closeoutAbandonMatch = /^\/api\/redmine\/closeout\/([^/]+)\/abandon$/.exec(pathname);
+    if (method === 'POST' && closeoutAbandonMatch && closeoutService) {
+      const operationId = safeDecodePathParam(closeoutAbandonMatch[1]);
+      const body = await readJsonBody(req);
+      const result = await closeoutService.abandonOperation({
+        operationId,
+        compensateDeleteTimeEntry: body?.compensateDeleteTimeEntry === true,
+        confirmCompensationDelete: body?.confirmCompensationDelete === true,
+      });
+      sendJson(res, 200, result, secrets);
+      return true;
+    }
+
+    // 27. GET / DELETE /api/redmine/closeout/ledger (v0.2.6 durable closeout ledger inspection & manual cleanup)
+    if (pathname === '/api/redmine/closeout/ledger' && closeoutService) {
+      if (method === 'GET') {
+        const issueIdParam = sp.get('issueId');
+        const includeTerminal = sp.get('includeTerminal') !== '0';
+        const records = await closeoutService.ledger.listRecords({
+          instanceBaseUrl: guardrails.client.baseUrl,
+          issueId: issueIdParam ? Number(issueIdParam) : null,
+          includeTerminal,
+        });
+        sendJson(res, 200, { records }, secrets);
+        return true;
+      }
+      if (method === 'DELETE') {
+        const operationId = sp.get('operationId') || '';
+        const mode = sp.get('mode') || 'finished';
+        const result = await closeoutService.ledger.cleanup({
+          instanceBaseUrl: guardrails.client.baseUrl,
+          operationId,
+          mode,
+        });
+        sendJson(res, 200, result, secrets);
+        return true;
+      }
     }
 
     return false;

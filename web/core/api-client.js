@@ -251,4 +251,50 @@ export class RedmineWorkbenchApiClient {
       jsonBody: { driftFingerprint },
     });
   }
+
+  getSessionBranchRecommend(sessionId, { project = null, signal = undefined } = {}) {
+    const sp = new URLSearchParams();
+    if (project !== null && project !== undefined && String(project).trim() !== '') {
+      sp.set('project', String(project).trim());
+    }
+    const qs = sp.toString();
+    return this._request(`/sessions/${encodeURIComponent(sessionId)}/branch-recommend${qs ? `?${qs}` : ''}`, { signal });
+  }
+
+  draftCloseout(issueId, { sessionId = null } = {}) {
+    return this._request(`/issues/${encodeURIComponent(issueId)}/closeout/draft`, {
+      method: 'POST',
+      jsonBody: sessionId ? { sessionId } : {},
+    });
+  }
+
+  executeCloseout(issueId, payload) {
+    return this._request(`/issues/${encodeURIComponent(issueId)}/closeout/execute`, {
+      method: 'POST',
+      jsonBody: payload,
+    });
+  }
+
+  abandonCloseout(operationId, { compensateDeleteTimeEntry = false, confirmCompensationDelete = false } = {}) {
+    return this._request(`/closeout/${encodeURIComponent(operationId)}/abandon`, {
+      method: 'POST',
+      jsonBody: { compensateDeleteTimeEntry, confirmCompensationDelete },
+    });
+  }
+
+  listCloseoutLedger({ issueId = null, includeTerminal = true, signal = undefined } = {}) {
+    const sp = new URLSearchParams();
+    if (issueId) sp.set('issueId', String(issueId));
+    if (!includeTerminal) sp.set('includeTerminal', '0');
+    const qs = sp.toString();
+    return this._request(`/closeout/ledger${qs ? `?${qs}` : ''}`, { signal });
+  }
+
+  cleanupCloseoutLedger({ operationId = '', mode = 'finished' } = {}) {
+    const sp = new URLSearchParams();
+    if (operationId) sp.set('operationId', String(operationId));
+    if (mode) sp.set('mode', String(mode));
+    const qs = sp.toString();
+    return this._request(`/closeout/ledger${qs ? `?${qs}` : ''}`, { method: 'DELETE' });
+  }
 }
