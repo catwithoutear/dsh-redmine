@@ -183,6 +183,8 @@ export class RedmineToolBridge {
             ok: true,
             journalId: result.journalId,
             textile: result.textile,
+            formatUsed: result.formatUsed,
+            ...(result.formatWarning ? { formatWarning: result.formatWarning } : {}),
           };
         } catch (err) {
           return this._mapErrorToToolResult(err);

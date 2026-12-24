@@ -48,6 +48,7 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
     const [pluginVersion, setPluginVersion] = React.useState('');
 
     const mountedRef = React.useRef(true);
+    const connSeqRef = React.useRef(0);
     React.useEffect(() => {
       mountedRef.current = true;
       return () => {
@@ -114,11 +115,13 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
     ]);
 
     const runConnectionCheck = React.useCallback(async () => {
+      const seq = ++connSeqRef.current;
       setTesting(true);
       setConnStatus(t('testingConn'));
       try {
         const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
         const boot = await apiClient.getBootstrap();
+        if (!mountedRef.current || seq !== connSeqRef.current) return;
         if (boot?.pluginVersion) setPluginVersion(String(boot.pluginVersion));
         if (boot?.credentialStorage) {
           setCredStorage(boot.credentialStorage);
@@ -149,9 +152,10 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
           );
         }
       } catch (err) {
+        if (!mountedRef.current || seq !== connSeqRef.current) return;
         setConnStatus(`连接检测失败：${err?.message || String(err)}`);
       } finally {
-        setTesting(false);
+        if (mountedRef.current && seq === connSeqRef.current) setTesting(false);
       }
     }, [t, val.apiKey]);
 

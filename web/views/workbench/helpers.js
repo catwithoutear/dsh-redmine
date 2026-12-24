@@ -76,7 +76,7 @@ export function escapeHtml(val) {
 
 export function statusBadgeTone(statusObj) {
   if (!statusObj) return 'todo';
-  if (statusObj.isOnHold || Number(statusObj.id) === 17) return 'onhold';
+  if (statusObj.isOnHold) return 'onhold';
   if (statusObj.columnKey === 'doing') return 'doing';
   if (statusObj.columnKey === 'review') return 'review';
   if (statusObj.columnKey === 'done') return 'done';
@@ -174,8 +174,20 @@ export function createInitialWorkbenchState({ initThemeMode, initResolvedTheme, 
 
 export function isStatusDone(statusObj) {
   if (!statusObj) return false;
+  if (Boolean(statusObj.isClosed) || statusObj.columnKey === 'done') return true;
+  const lower = String(statusObj.name || '').trim().toLowerCase();
+  if (lower) {
+    return (
+      lower.includes('resolved') ||
+      lower.includes('closed') ||
+      lower.includes('rejected') ||
+      lower.includes('done') ||
+      lower.includes('已解决') ||
+      lower.includes('已关闭')
+    );
+  }
   const id = Number(statusObj.id);
-  return id === 3 || id === 5 || Boolean(statusObj.isClosed);
+  return id === 3 || id === 5;
 }
 
 export function detectWorkbenchHostTheme(mountEl) {

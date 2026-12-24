@@ -17,6 +17,7 @@ export function makeSettingsProfileCard(React) {
     const [msg, setMsg] = React.useState('');
 
     const mountedRef = React.useRef(true);
+    const reqSeqRef = React.useRef(0);
     React.useEffect(() => {
       mountedRef.current = true;
       return () => {
@@ -25,17 +26,20 @@ export function makeSettingsProfileCard(React) {
     }, []);
 
     const refreshProfileStatus = React.useCallback(async () => {
+      const seq = ++reqSeqRef.current;
       setLoading(true);
       try {
         const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
         const data = await apiClient.getProfileStatus();
-        if (mountedRef.current) setStatus(data);
+        if (mountedRef.current && seq === reqSeqRef.current) setStatus(data);
         return data;
       } catch (err) {
-        if (mountedRef.current) setMsg(`读取 Profile 状态失败：${err?.message || String(err)}`);
+        if (mountedRef.current && seq === reqSeqRef.current) {
+          setMsg(`读取 Profile 状态失败：${err?.message || String(err)}`);
+        }
         return null;
       } finally {
-        if (mountedRef.current) setLoading(false);
+        if (mountedRef.current && seq === reqSeqRef.current) setLoading(false);
       }
     }, []);
 
@@ -103,8 +107,14 @@ export function makeSettingsProfileCard(React) {
         configBridge.notifySaved();
         setShowImport(false);
         setImportText('');
-        await refreshProfileStatus();
-        setMsg(`已导入自定义 Profile「${parsed.name || '未命名'}」并即时生效。`);
+        const next = await refreshProfileStatus();
+        if (mountedRef.current) {
+          if (next?.failClosed || next?.writeBlocked) {
+            setMsg(next.blockMessage || 'Profile 已保存，但校验或防漂移护栏阻断了写操作，请查看下方告警。');
+          } else {
+            setMsg(`已导入自定义 Profile「${parsed.name || '未命名'}」并即时生效。`);
+          }
+        }
         onProfileChanged?.();
       } catch (err) {
         setMsg(`导入 Profile 失败：${err?.message || String(err)}`);

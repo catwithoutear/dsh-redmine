@@ -273,6 +273,7 @@ export function createRedmineHttpHandler({
 
     // 8. POST /api/redmine/uploads
     if (method === 'POST' && pathname === '/api/redmine/uploads') {
+      guardrails.assertProfileWriteAllowed();
       const contentType = String(req.headers['content-type'] || '').toLowerCase();
       if (!contentType.startsWith('application/octet-stream')) {
         throw new DomainValidationError('上传附件必须使用 Content-Type: application/octet-stream', {

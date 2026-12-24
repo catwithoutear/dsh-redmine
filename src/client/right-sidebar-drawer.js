@@ -35,6 +35,10 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
       configBridge ? configBridge.subscribe : () => () => {},
       configBridge ? configBridge.getSnapshot : () => null
     );
+    const saveRevision = React.useSyncExternalStore(
+      configBridge ? configBridge.subscribe : () => () => {},
+      configBridge ? configBridge.getSaveRevision : () => 0
+    );
     const storeEntry = React.useSyncExternalStore(
       sessionIssueStore.subscribe,
       () => sessionIssueStore.getEntry(sessionId)
@@ -104,33 +108,32 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
       }
     }, [sessionId, sessionIssueStore]);
 
-    // Fetch lightweight bootstrap metadata on mount even before an issue is bound so
-    // onboarding / profile-guard banners are visible immediately in the right-sidebar drawer.
-    React.useEffect(() => {
-      let active = true;
-      const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
-      api
-        .getBootstrap()
-        .then((bootRes) => {
-          if (!active || !mountedRef.current || !bootRes) return;
-          setBootstrapMeta(bootRes);
-          if (bootRes.capabilities && typeof bootRes.capabilities.timeTracking === 'boolean') {
-            setTimeTrackingEnabled(bootRes.capabilities.timeTracking);
-          }
-          if (bootRes.activeDaySummary?.spentOn) {
-            setActiveDayYmd(bootRes.activeDaySummary.spentOn);
-          }
-          if (Array.isArray(bootRes.activities) && bootRes.activities.length > 0) {
-            activitiesLoadedRef.current = true;
-            setActivities(bootRes.activities);
-            setTsActivityId((prev) => (prev > 0 ? prev : bootRes.activities[0].id));
-          }
-        })
-        .catch(() => {});
-      return () => {
-        active = false;
-      };
+    const refreshBootstrapMeta = React.useCallback(async () => {
+      try {
+        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const bootRes = await api.getBootstrap();
+        if (!mountedRef.current || !bootRes) return;
+        setBootstrapMeta(bootRes);
+        if (bootRes.capabilities && typeof bootRes.capabilities.timeTracking === 'boolean') {
+          setTimeTrackingEnabled(bootRes.capabilities.timeTracking);
+        }
+        if (bootRes.activeDaySummary?.spentOn) {
+          setActiveDayYmd(bootRes.activeDaySummary.spentOn);
+        }
+        if (Array.isArray(bootRes.activities) && bootRes.activities.length > 0) {
+          activitiesLoadedRef.current = true;
+          setActivities(bootRes.activities);
+          setTsActivityId((prev) => (prev > 0 ? prev : bootRes.activities[0].id));
+        }
+      } catch {
+        // ignore transient bootstrap refresh errors
+      }
     }, []);
+
+    // Refresh bootstrap metadata on mount and whenever plugin config saves (keeps banners & capabilities fresh)
+    React.useEffect(() => {
+      void refreshBootstrapMeta();
+    }, [saveRevision, refreshBootstrapMeta]);
 
     const loadIssueAndMrs = React.useCallback(
       async (issueId) => {
@@ -328,7 +331,14 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
           const nextStatusLabel = res.issue.status?.displayLabelZh || res.issue.status?.name || '';
           activityMonitor?.recordOwnMutation(res.issue.id, res.issue.updatedOnUtc);
           sessionIssueStore.syncBoundIssueStatus(sessionId, res.issue.id, nextStatusLabel);
-          setNoticeMsg(`单据 #${res.issue.id} 状态已更新为「${nextStatusLabel}」`);
+          const extra = [];
+          if (Array.isArray(res.issue.silentlyDroppedFieldIds) && res.issue.silentlyDroppedFieldIds.length > 0) {
+            extra.push(`未生效只读字段：${res.issue.silentlyDroppedFieldIds.map((id) => `#${id}`).join('、')}`);
+          }
+          if (res.issue.formatWarning) extra.push(res.issue.formatWarning);
+          setNoticeMsg(
+            `单据 #${res.issue.id} 状态已更新为「${nextStatusLabel}」` + (extra.length > 0 ? `（${extra.join('；')}）` : '')
+          );
         }
       } catch (err) {
         if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
@@ -362,7 +372,7 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
           activityMonitor?.recordOwnMutation(res.issue.id, res.issue.updatedOnUtc);
         }
         setCommentText('');
-        setNoticeMsg('评论已发表。');
+        setNoticeMsg(res?.issue?.formatWarning ? `评论已发表（${res.issue.formatWarning}）` : '评论已发表。');
       } catch (err) {
         if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
         setNoticeMsg(err?.message || '发表评论失败');
@@ -715,6 +725,7 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
             className: 'rm-btn',
             disabled: loading,
             onClick: () => {
+              void refreshBootstrapMeta();
               if (sessionId) void sessionIssueStore.refresh(sessionId);
               if (targetIssueId) void loadIssueAndMrs(targetIssueId);
             },

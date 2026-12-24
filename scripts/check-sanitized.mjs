@@ -165,9 +165,10 @@ export function scanContentForViolations(relPath, content, { tier = 'production'
       if (BLOCKED_TOKEN_HASHES.has(hashToken16(low))) {
         violations.push(`${relPath}:${lineNo}: blocked legacy proprietary token detected`);
       }
-      // Also check sub-parts split on `_`
-      if (low.includes('_')) {
-        for (const sub of low.split('_')) {
+      // Also check sub-parts split on `_` and CamelCase boundaries
+      const expanded = tok.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+      if (expanded.includes('_')) {
+        for (const sub of expanded.split('_')) {
           if (sub && BLOCKED_TOKEN_HASHES.has(hashToken16(sub))) {
             violations.push(`${relPath}:${lineNo}: blocked legacy proprietary token segment detected`);
           }

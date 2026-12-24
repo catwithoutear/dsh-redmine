@@ -408,12 +408,13 @@ export function buildSchemasteryConfig(Schema) {
       defaultHours: Schema.number(),
     });
 
-    // IMPORTANT: `transitionRequiredFields` and `subissueTemplates` MUST NOT set `.default([])`
-    // so omission (`undefined`) inherits top-level Profile rules while explicit `[]` disables them.
+    // IMPORTANT: `transitionRequiredFields` and `subissueTemplates` MUST explicitly clear
+    // Schemastery's built-in `Schema.array()` default `[]` via `.default(undefined)` so omission
+    // (`undefined`) inherits top-level Profile rules while explicit `[]` disables them.
     const projectOverrideSchema = Schema.object({
       projectId: Schema.natural(),
-      transitionRequiredFields: Schema.array(transitionRuleSchema),
-      subissueTemplates: Schema.array(subissueTemplateSchema),
+      transitionRequiredFields: Schema.array(transitionRuleSchema).default(undefined),
+      subissueTemplates: Schema.array(subissueTemplateSchema).default(undefined),
     });
 
     const profileObjectSchema = Schema.object({

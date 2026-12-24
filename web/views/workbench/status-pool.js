@@ -72,7 +72,7 @@ export function needsClosedInPool(wb) {
   if (mode === 'custom') {
     for (const sid of wb.state.selectedStatusIds) {
       const meta = wb._discoveredStatusesById.get(Number(sid));
-      if (meta?.isClosed || Number(sid) === 5) return true;
+      if (meta ? Boolean(meta.isClosed) : Number(sid) === 5) return true;
     }
     return false;
   }
@@ -109,6 +109,9 @@ export async function loadBootstrapAndIssuesFlow(wb) {
   });
   if (reqSeq !== wb._bootstrapRequestSeq) return;
   wb.state.bootstrap = bootstrap;
+  if (typeof wb.onBootstrapLoaded === 'function') {
+    wb.onBootstrapLoaded(bootstrap);
+  }
   registerStatuses(wb, bootstrap?.statuses);
   if (!wb.themeManagedExternally && bootstrap?.theme) {
     wb.setTheme(bootstrap.theme);

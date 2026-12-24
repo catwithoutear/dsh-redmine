@@ -107,8 +107,8 @@ export class DomainGuardrailService {
     if (!guard.driftFingerprint) {
       return { acknowledged: true, driftFingerprint: '', ...this.getProfileStatus() };
     }
-    if (fp && fp !== guard.driftFingerprint) {
-      throw new DomainValidationError('字段漂移指纹已变化，请刷新后重新确认。', {
+    if (!fp || fp !== guard.driftFingerprint) {
+      throw new DomainValidationError('字段漂移指纹缺失或已变化，请刷新后重新确认。', {
         statusCode: 409,
         code: 'STALE_DRIFT_FINGERPRINT',
       });
@@ -808,6 +808,7 @@ export class DomainGuardrailService {
   }
 
   async commitTimesheet(body = {}) {
+    this.assertProfileWriteAllowed();
     await this.assertTimeTrackingEnabled();
     const res = await this.timesheet.commitTimesheetBatch({
       batchIdempotencyKey: body.batchIdempotencyKey,

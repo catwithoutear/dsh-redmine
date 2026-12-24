@@ -312,6 +312,8 @@ export class TransitionValidator {
     this.assertProfileWriteAllowed();
     const targetStatus = this.resolveTargetStatus({ statusId, statusName });
     const rawBefore = await this.client.getRawIssueDetail(issueId);
+    // Re-check after observing live custom field names on a cold runtime before any write
+    this.assertProfileWriteAllowed();
 
     const expectedTrimmed = typeof expectedUpdatedOnUtc === 'string' ? expectedUpdatedOnUtc.trim() : '';
     const actualTrimmed = String(rawBefore.updated_on || '').trim();
@@ -480,6 +482,8 @@ export class TransitionValidator {
     }
 
     const parentRaw = await this.client.getRawIssueDetail(pid);
+    // Re-check after observing live custom field names on a cold runtime before creating sub-issue
+    this.assertProfileWriteAllowed();
     const parentCfs = this.client.normalizeCustomFields(parentRaw.custom_fields);
     const observedFields = typeof this.client?.getObservedCustomFieldsMap === 'function'
       ? this.client.getObservedCustomFieldsMap()

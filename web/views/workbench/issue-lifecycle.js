@@ -252,7 +252,16 @@ export async function submitIssueUpdateFlow(wb, issueId, patch, triggerEl = null
     if (wb._onOwnIssueMutation) {
       wb._onOwnIssueMutation(Number(issueId), issue?.updatedOnUtc || new Date().toISOString());
     }
-    wb.state.bannerMessage = `单据 #${issueId} 已更新为 ${issue.status.displayLabelZh}`;
+    const extraNotices = [];
+    if (Array.isArray(issue.silentlyDroppedFieldIds) && issue.silentlyDroppedFieldIds.length > 0) {
+      extraNotices.push(`以下只读或无权限字段未生效：${issue.silentlyDroppedFieldIds.map((id) => `#${id}`).join('、')}`);
+    }
+    if (issue.formatWarning) {
+      extraNotices.push(issue.formatWarning);
+    }
+    wb.state.bannerMessage =
+      `单据 #${issueId} 已更新为 ${issue.status.displayLabelZh}` +
+      (extraNotices.length > 0 ? `（${extraNotices.join('；')}）` : '');
     await wb.reloadIssues({ forceServerQuery: Boolean(wb.state.serverSearchQuery) });
   } catch (err) {
     if (err?.status === 422 && err?.payload?.code === 'MISSING_REQUIRED_FIELDS') {

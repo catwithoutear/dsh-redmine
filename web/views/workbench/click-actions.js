@@ -375,6 +375,10 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
       if (!md.trim()) return;
       const res = await wb.api.previewMarkdown(md, { appendAiNote: false });
       wb.state.commentPreviewHtml = res.renderedHtml;
+      if (res.formatWarning) {
+        wb.state.bannerMessage = res.formatWarning;
+        renderBannerDom(wb);
+      }
       wb._renderDetailRegion();
       return;
     }

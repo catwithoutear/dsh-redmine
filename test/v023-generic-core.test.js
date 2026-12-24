@@ -95,7 +95,14 @@ function makeFakeSchemastery() {
   };
   return {
     object: (fields) => makeNode('object', { fields }),
-    array: (inner) => makeNode('array', { inner }),
+    // Mirror real `@deepseek-ai/schemastery` behavior: `Schema.array()` implicitly defaults to `[]`
+    // unless `.default(undefined)` is explicitly called.
+    array: (inner) => {
+      const n = makeNode('array', { inner });
+      n.hasDefault = true;
+      n.defaultVal = [];
+      return n;
+    },
     dict: (inner) => makeNode('dict', { inner }),
     union: (items) => makeNode('union', { items }),
     string: () => makeNode('string'),
@@ -159,13 +166,14 @@ test('V23-01: Config v1->v2 Schemastery pre-validation, pure read-time migration
   assert.equal(schemaVerNode.kind, 'union');
   assert.deepEqual(schemaVerNode.meta.items, [1, 2]);
 
-  // projectOverrides[].transitionRequiredFields & subissueTemplates must NOT declare .default([])
+  // projectOverrides[].transitionRequiredFields & subissueTemplates must explicitly clear
+  // Schemastery's built-in Schema.array() default `[]` via `.default(undefined)`.
   const profileUnionItems = built.meta.fields.profile.meta.items;
   const profileObjNode = profileUnionItems.find((item) => item?.kind === 'object');
   assert.ok(profileObjNode, 'Profile union must contain object schema');
   const poItemFields = profileObjNode.meta.fields.projectOverrides.meta.inner.meta.fields;
-  assert.equal(poItemFields.transitionRequiredFields.hasDefault, false, 'projectOverrides[].transitionRequiredFields must NOT set .default([])');
-  assert.equal(poItemFields.subissueTemplates.hasDefault, false, 'projectOverrides[].subissueTemplates must NOT set .default([])');
+  assert.equal(poItemFields.transitionRequiredFields.defaultVal, undefined, 'projectOverrides[].transitionRequiredFields must explicitly clear default to undefined');
+  assert.equal(poItemFields.subissueTemplates.defaultVal, undefined, 'projectOverrides[].subissueTemplates must explicitly clear default to undefined');
 
   // 2. Pure read-time v1 -> v2 migration preserves baseUrl & fields without mutating input
   const rawV1 = Object.freeze({
@@ -520,7 +528,22 @@ test('V23-04: Two-tier Profile anti-drift guard (Tier 1 instanceBaseUrl hard blo
     const codec = new TextileMacroCodec({ krokiBaseUrl: '' });
     const guardrails = new DomainGuardrailService({ client, codec });
 
-    // Trigger observation of drifted field name via project metadata
+    // Cold-runtime check (P1 #3): direct write BEFORE getProjectMetadata/getBootstrap must STILL block after pre-write GET observes drifted field!
+    const coldClient = new RedmineClient(cfg);
+    const coldGuardrails = new DomainGuardrailService({ client: coldClient, codec });
+    await assert.rejects(
+      () => coldGuardrails.updateIssue(201, { statusId: 2 }),
+      (err) => err?.statusCode === 409 && err?.code === 'PROFILE_FIELD_DRIFT_UNACKNOWLEDGED'
+    );
+    assert.equal(putCalled, 0, 'Cold runtime write must block after pre-write GET observes drifted field');
+
+    // Empty driftFingerprint must NOT bypass STALE_DRIFT_FINGERPRINT verification (P2 #4)
+    assert.throws(
+      () => coldGuardrails.acknowledgeProfileDrift(''),
+      (err) => err?.statusCode === 409 && err?.code === 'STALE_DRIFT_FINGERPRINT'
+    );
+
+    // Warmed runtime check: trigger observation via project metadata
     await client.getProjectMetadata();
     const g1 = guardrails.getProfileGuard();
     assert.equal(g1.writeBlocked, true);
@@ -633,6 +656,15 @@ test('V23-05: DSH_REDMINE_PROFILE_PATH read-only lock, fail-closed write blockin
         assert.equal(p1.failClosed, true);
         assert.equal(p1.writeBlocked, true);
         assert.equal(p1.blockCode, 'PROFILE_LOAD_FAILED');
+
+        // P1 #2: POST /api/redmine/uploads must also be fail-closed blocked before hitting upstream
+        const upRes = await fetch(`${host.origin}/api/redmine/uploads?filename=blocked.bin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream', 'X-DSH-Redmine-Client': '1' },
+          body: new Uint8Array([1, 2, 3]),
+        });
+        assert.equal(upRes.status, 409);
+        assert.equal((await upRes.json()).code, 'PROFILE_LOAD_FAILED');
 
         // Fix file on disk & call POST /api/redmine/profile/reload
         fs.writeFileSync(
