@@ -2,6 +2,22 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.2.1] - 2026-12-24
+
+### New features
+- None.
+
+### Fixed bugs
+- **局域网 HTTP、HTTPS 反向代理及 `app://dsh` 桌面端等无 `Origin` / `Sec-Fetch-Site` 载体下，写请求被误判为 `403 CSRF_REJECTED`**
+  - **现象**：通过局域网 HTTP 地址、TLS 终结反向代理或 DSH Electron 桌面端（`app://dsh`）执行会话绑定、工时提交、状态流转或评论等写操作时，前端请求缺失 `Origin` 与 `Sec-Fetch-Site`（或仅带 `Sec-Fetch-Site: none`），服务端返回 `403 CSRF_REJECTED` 导致全部写操作失败。
+  - **原因**：`RouteSecurityGuard`（`src/security.js`）原本强制要求写请求携带同源 `Origin` 或 `Sec-Fetch-Site: same-origin`，未在两者同时缺失（或 `Sec-Fetch-Site: none` 且无 `Origin`）时将浏览器自定义非简单头 `X-DSH-Redmine-Client: 1` 识别为有效 CSRF 证明，也未在反向代理场景下兼容 `X-Forwarded-Proto`。
+  - **影响版本**：`<= v0.2.0`。已在 PR `#12` 中更新 `src/security.js` 与 `web/core/api-client.js`：前端全部写请求统一注入不可覆盖的 `X-DSH-Redmine-Client: 1`（及规范 JSON/二进制 `Content-Type`），服务端在保留严格 `Host`、同源 `Origin`（兼容 `X-Forwarded-Proto`）、`Sec-Fetch-Site`（仅限 `same-origin`/`none`）及 `req.headers`/`req.rawHeaders` 重复头拦截的前提下，于无头载体场景接受 `X-DSH-Redmine-Client: 1` 作为 CSRF 证明。
+
+### Other changes and upgrade steps
+- Rebuilt zero-dependency DSH client bundle (`client.js`) in PR `#12` (`"dependencies": {}` preserved); added `T-35` CSRF matrix + frontend write-header audit and `T-36` end-to-end binding test, updated `T-02`/`T-24`, and synced `README.md`, `AGENTS.md`, `.rules/ui-and-security-invariants.md`, and `docs/design-spec.md`.
+- Concrete upgrade command:
+  已在 DSH 发现页接入 `https://raw.githubusercontent.com/catwithoutear/dsh-plugins/main/index.json` 的用户可直接在插件设置页点击「检查更新 → 立即升级」；本地包用户可执行 `dsh plugin --profile web add ./dsh-redmine-0.2.1.tgz`（或通过 DSH 桌面端插件管理界面安装）。
+
 ## [0.2.0] - 2026-12-22
 
 ### New features
