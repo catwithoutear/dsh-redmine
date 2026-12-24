@@ -1467,21 +1467,29 @@ export class RedmineClient {
   /**
    * Lists the current user's raw time entries (filtered strictly by `entry.user.id === currentUser.id`)
    * for closeout watermark capture and Step-1 timeout reconciliation.
+   * Fails closed (`UPSTREAM_PAGINATION_OVERFLOW`) if upstream pagination truncates results so
+   * watermark capture / reconciliation never misses entries silently.
    */
   async listMyTimeEntriesRaw({ issueId = null, fromYmd = '', toYmd = '', maxPages = 5 } = {}) {
     this._ensureInstanceCacheBucket();
     const currentUser = await this.getCurrentUser();
-    const params = new URLSearchParams({ user_id: 'me' });
+    const params = new URLSearchParams({ user_id: 'me', sort: 'id:desc' });
     if (issueId !== null && issueId !== undefined && issueId !== '') {
       const iid = Number(issueId);
       if (Number.isInteger(iid) && iid > 0) params.set('issue_id', String(iid));
     }
     if (fromYmd) params.set('from', String(fromYmd));
     if (toYmd) params.set('to', String(toYmd));
-    const { items } = await this.paginateAll(`time_entries.json?${params.toString()}`, 'time_entries', {
+    const { items, truncated } = await this.paginateAll(`time_entries.json?${params.toString()}`, 'time_entries', {
       pageSize: 100,
       maxPages: Math.max(1, Math.min(10, Math.floor(Number(maxPages) || 5))),
     });
+    if (truncated) {
+      throw new RedmineHttpError('工时记录超过安全分页上限，无法保证水位采集或超时对账完整性', {
+        statusCode: 502,
+        code: 'UPSTREAM_PAGINATION_OVERFLOW',
+      });
+    }
     return items
       .filter((entry) => Number(entry?.user?.id) === currentUser.id)
       .map((entry) => ({

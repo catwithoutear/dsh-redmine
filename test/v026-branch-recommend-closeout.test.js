@@ -15,9 +15,11 @@ import {
   createRedminePluginRuntime,
   extractCandidateIssueIdsFromBranch,
 } from '../src/index.js';
+import { DSH_ROUTE_DESCRIPTORS } from '../src/routes.js';
 import { normalizePluginConfig } from '../src/config.js';
 import { validateAndNormalizeProfile } from '../src/profile.js';
 import { customFieldKey } from '../src/constants.js';
+import { RedmineCompanionBar } from '../web/views/companion-bar.js';
 
 function startHttpServer(handler) {
   return new Promise((resolve) => {
@@ -43,6 +45,11 @@ function startV26MockRedmine() {
     nextTimeEntryId: 8002,
     nextJournalId: 701,
     failNextPutWith422: false,
+    failNextTimeEntryPostWith422: false,
+    failGetTimeEntriesWith500: false,
+    failGetIssueWith500: false,
+    forceTimeEntriesTotalCount: 0,
+    delayNextPutMs: 0,
     timeoutAfterCommitStep1: false,
     timeoutBeforeCommitStep1: false,
     timeoutAfterCommitStep2: false,
@@ -204,6 +211,9 @@ function startV26MockRedmine() {
     }
     const im = /^\/redmine\/issues\/(\d+)\.json$/.exec(u.pathname);
     if (im && req.method === 'GET') {
+      if (stats.failGetIssueWith500) {
+        return sendJson(res, 500, { errors: ['Mock GET issue 500'] });
+      }
       const iss = issuesById[Number(im[1])];
       if (!iss) return sendJson(res, 404, { errors: ['Not found'] });
       return sendJson(res, 200, { issue: iss });
@@ -211,7 +221,12 @@ function startV26MockRedmine() {
     if (im && req.method === 'PUT') {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
-      req.on('end', () => {
+      req.on('end', async () => {
+        if (stats.delayNextPutMs > 0) {
+          const ms = stats.delayNextPutMs;
+          stats.delayNextPutMs = 0;
+          await new Promise((r) => setTimeout(r, ms));
+        }
         stats.putIssueCount += 1;
         const iss = issuesById[Number(im[1])];
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -238,14 +253,27 @@ function startV26MockRedmine() {
             }
             const existing = iss.custom_fields.find((x) => x.id === Number(cf.id));
             const oldVal = existing ? String(existing.value || '') : '';
-            if (existing) existing.value = cf.value;
-            else iss.custom_fields.push({ id: Number(cf.id), name: `CF${cf.id}`, value: cf.value });
-            details.push({
-              property: 'cf',
-              name: String(cf.id),
-              old_value: oldVal,
-              new_value: String(cf.value),
-            });
+            if (Array.isArray(cf.value)) {
+              const prevArr = Array.isArray(existing?.value) ? existing.value.map(String) : [];
+              const nextArr = cf.value.map(String);
+              if (existing) existing.value = nextArr;
+              else iss.custom_fields.push({ id: Number(cf.id), name: `CF${cf.id}`, value: nextArr });
+              for (const added of nextArr.filter((v) => !prevArr.includes(v))) {
+                details.push({ property: 'cf', name: String(cf.id), old_value: null, new_value: added });
+              }
+            } else {
+              const unchanged = existing && String(existing.value ?? '') === String(cf.value ?? '');
+              if (existing) existing.value = cf.value;
+              else iss.custom_fields.push({ id: Number(cf.id), name: `CF${cf.id}`, value: cf.value });
+              if (!unchanged) {
+                details.push({
+                  property: 'cf',
+                  name: String(cf.id),
+                  old_value: oldVal,
+                  new_value: String(cf.value),
+                });
+              }
+            }
           }
         }
         // Redmine normalizes notes newlines to `\r\n`
@@ -269,6 +297,9 @@ function startV26MockRedmine() {
       return;
     }
     if (u.pathname === '/redmine/time_entries.json' && req.method === 'GET') {
+      if (stats.failGetTimeEntriesWith500) {
+        return sendJson(res, 500, { errors: ['Mock GET time_entries 500'] });
+      }
       const issueIdParam = u.searchParams.get('issue_id');
       const from = u.searchParams.get('from');
       const to = u.searchParams.get('to');
@@ -276,6 +307,21 @@ function startV26MockRedmine() {
       if (issueIdParam) list = list.filter((e) => e.issue.id === Number(issueIdParam));
       if (from) list = list.filter((e) => e.spent_on >= from);
       if (to) list = list.filter((e) => e.spent_on <= to);
+      if (stats.forceTimeEntriesTotalCount > 0) {
+        const pageSize = Math.min(100, Math.max(1, Number(u.searchParams.get('limit') || 100)));
+        const offset = Math.max(0, Number(u.searchParams.get('offset') || 0));
+        const synth = Array.from({ length: pageSize }, (_, idx) => ({
+          id: 90_000 + offset + idx,
+          project: { id: 10, name: 'Alpha Core' },
+          issue: { id: 1001 },
+          user: { id: 7, name: 'Dev User' },
+          activity: { id: 8, name: 'Development' },
+          hours: 0.5,
+          comments: `overflow-${offset + idx}`,
+          spent_on: '2026-12-20',
+        }));
+        return sendJson(res, 200, { time_entries: synth, total_count: stats.forceTimeEntriesTotalCount });
+      }
       return sendJson(res, 200, { time_entries: list, total_count: list.length });
     }
     if (u.pathname === '/redmine/time_entries.json' && req.method === 'POST') {
@@ -283,6 +329,10 @@ function startV26MockRedmine() {
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
         stats.postTimeEntryCount += 1;
+        if (stats.failNextTimeEntryPostWith422) {
+          stats.failNextTimeEntryPostWith422 = false;
+          return sendJson(res, 422, { errors: ['Activity is invalid'] });
+        }
         if (stats.timeoutBeforeCommitStep1) {
           stats.timeoutBeforeCommitStep1 = false;
           return sendJson(res, 504, { errors: ['Gateway Timeout BEFORE commit'] });
@@ -622,7 +672,10 @@ test('V26-04: Step 2 timeout reconciliation covers both commented notes (CRLF no
     });
     assert.equal(dropRes.status, 'completed');
     assert.deepEqual(dropRes.ledger.step2.silentlyDroppedFieldIds, [11]);
-    assert.ok(dropRes.warnings.some((w) => w.includes(customFieldKey(11)) && w.includes('静默丢弃')));
+    assert.ok(
+      dropRes.warnings.some((w) => w.includes('Branch') && w.includes('静默丢弃')),
+      `Expected human-readable dropped field label in warning, got: ${JSON.stringify(dropRes.warnings)}`
+    );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
     mock.server.close();
@@ -761,4 +814,465 @@ test('V26-05: Client pre-flight blocks before Step 1 (CAS/allowed_statuses/Profi
     await fs.rm(tmpDir, { recursive: true, force: true });
     mock.server.close();
   }
+});
+
+test('V26-06 (P0-1 & P0-2): Watermark capture & pagination overflow fail closed; abandonOperation fails closed on reconcile error & blocks abandoning an already-landed Step 2', async () => {
+  const mock = await startV26MockRedmine();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-redmine-v26-p0-'));
+  const ledgerPath = path.join(tmpDir, 'closeout-ledger.json');
+  try {
+    const cfg = normalizePluginConfig(
+      { baseUrl: mock.baseUrl, apiKey: 'v26_p0_key', defaultProjectId: 10, defaultProjectKey: 'alpha', textFormatting: 'markdown' },
+      {}
+    );
+    const client = new RedmineClient(cfg);
+    const guardrails = new DomainGuardrailService({ client, codec: new TextileMacroCodec({ krokiBaseUrl: '' }) });
+    const ledger = new CloseoutLedgerStore({ ledgerPath });
+    const service = new CloseoutActionService({ guardrails, ledger });
+
+    // 1. Watermark capture fails closed when GET /time_entries.json returns 500 (NEVER falls back to preStepMaxTimeEntryId=0)
+    mock.stats.failGetTimeEntriesWith500 = true;
+    await assert.rejects(
+      () =>
+        service.executeOrResume({
+          issueId: 1001,
+          operationId: 'op-wm-fail',
+          confirmed: true,
+          timeEntry: { spentOn: '2026-12-24', hours: 1.0, activityId: 8, comments: 'WM check' },
+          issueUpdate: { statusId: 3 },
+        }),
+      (e) => e?.statusCode >= 500
+    );
+    assert.equal(mock.stats.postTimeEntryCount, 0, 'Must never POST Step 1 when watermark capture fails');
+    assert.equal((await ledger.listRecords()).length, 0, 'Must never persist partial ledger on watermark failure');
+    mock.stats.failGetTimeEntriesWith500 = false;
+
+    // 2. listMyTimeEntriesRaw fails closed with UPSTREAM_PAGINATION_OVERFLOW when truncated
+    mock.stats.forceTimeEntriesTotalCount = 500;
+    await assert.rejects(
+      () => client.listMyTimeEntriesRaw({ issueId: 1001, fromYmd: '2026-12-20', toYmd: '2026-12-20', maxPages: 1 }),
+      (e) => e?.code === 'UPSTREAM_PAGINATION_OVERFLOW' && e?.statusCode === 502
+    );
+    mock.stats.forceTimeEntriesTotalCount = 0;
+
+    // 3. abandonOperation fails closed (503 RECONCILE_FAILED) when step1_uncertain cannot reach Redmine
+    mock.stats.timeoutAfterCommitStep1 = true;
+    const s1 = await service.executeOrResume({
+      issueId: 1001,
+      operationId: 'op-abandon-s1-uncertain',
+      confirmed: true,
+      timeEntry: { spentOn: '2026-12-24', hours: 1.5, activityId: 8, comments: 'Real committed S1' },
+      issueUpdate: { statusId: 3 },
+    });
+    assert.equal(s1.status, 'step1_uncertain');
+
+    mock.stats.failGetTimeEntriesWith500 = true;
+    await assert.rejects(
+      () => service.abandonOperation({ operationId: 'op-abandon-s1-uncertain', issueId: 1001 }),
+      (e) => e?.statusCode === 503 && e?.code === 'RECONCILE_FAILED'
+    );
+    // Record must STILL be step1_uncertain (not silently abandoned!)
+    const stillUncertain = await ledger.getByOperationId(mock.baseUrl, 'op-abandon-s1-uncertain', { issueId: 1001 });
+    assert.equal(stillUncertain.status, 'step1_uncertain');
+    mock.stats.failGetTimeEntriesWith500 = false;
+
+    // Once Redmine is reachable, abandon reconciles the real timeEntryId and preserves it until double-confirmed!
+    const abAfterRecover = await service.abandonOperation({ operationId: 'op-abandon-s1-uncertain', issueId: 1001 });
+    assert.equal(abAfterRecover.status, 'abandoned_pending_compensation');
+    assert.ok(abAfterRecover.orphanTimeEntryId > 8001);
+
+    // 4. abandonOperation on step2_uncertain: fails closed on 500, and rejects with 409 ALREADY_COMPLETED when Step 2 actually landed!
+    mock.stats.timeoutAfterCommitStep2 = true;
+    const s2 = await service.executeOrResume({
+      issueId: 1001,
+      operationId: 'op-abandon-s2-landed',
+      confirmed: true,
+      timeEntry: { spentOn: '2026-12-24', hours: 0.5, activityId: 8, comments: 'Step1 before S2 commit' },
+      issueUpdate: { statusId: 3, commentMd: 'Committed before 504' },
+    });
+    assert.equal(s2.status, 'step2_uncertain');
+    assert.ok(s2.ledger.step1.timeEntryId > 8001);
+
+    mock.stats.failGetIssueWith500 = true;
+    await assert.rejects(
+      () => service.abandonOperation({ operationId: 'op-abandon-s2-landed', issueId: 1001 }),
+      (e) => e?.statusCode === 503 && e?.code === 'RECONCILE_FAILED'
+    );
+    mock.stats.failGetIssueWith500 = false;
+
+    await assert.rejects(
+      () =>
+        service.abandonOperation({
+          operationId: 'op-abandon-s2-landed',
+          issueId: 1001,
+          compensateDeleteTimeEntry: true,
+          confirmCompensationDelete: true,
+        }),
+      (e) => e?.statusCode === 409 && e?.code === 'ALREADY_COMPLETED'
+    );
+    assert.equal(mock.stats.deleteTimeEntryIds.length, 0, 'Must NEVER delete time entry after Step 2 already landed');
+    const finalized = await ledger.getByOperationId(mock.baseUrl, 'op-abandon-s2-landed', { issueId: 1001 });
+    assert.equal(finalized.status, 'completed');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+    mock.server.close();
+  }
+});
+
+test('V26-07 (P1-1, P1-3, P1-4): Strict note-less journal reconciliation, QA post-reconcile status transition, single-flight lock, and Step-1/Step-2 failure patching', async () => {
+  const mock = await startV26MockRedmine();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-redmine-v26-p1-'));
+  const ledgerPath = path.join(tmpDir, 'closeout-ledger.json');
+  try {
+    const profile = validateAndNormalizeProfile({
+      schemaVersion: 2,
+      name: 'v26-p1-profile',
+      instanceBaseUrl: mock.baseUrl,
+      fieldMapping: { branchFieldId: 11 },
+      fieldMeta: [
+        { id: 11, expectedName: 'Branch', format: 'string' },
+        { id: 14, expectedName: 'Tags', format: 'list', multiple: true },
+      ],
+    }).profile;
+    const cfg = normalizePluginConfig(
+      { baseUrl: mock.baseUrl, apiKey: 'v26_p1_key', defaultProjectId: 10, defaultProjectKey: 'alpha', textFormatting: 'markdown', profile },
+      {}
+    );
+    const client = new RedmineClient(cfg);
+    const guardrails = new DomainGuardrailService({ client, codec: new TextileMacroCodec({ krokiBaseUrl: '' }) });
+    const ledger = new CloseoutLedgerStore({ ledgerPath });
+    const service = new CloseoutActionService({ guardrails, ledger });
+
+    // 1. Note-less Step 2 with unchanged Branch CF + multi-value CF + QA moving 3 -> 5 before resume
+    // Also inject a commented journal with same status_id detail BEFORE the note-less commit to prove note-less won't falsely match commented journals!
+    mock.issuesById[1001].custom_fields.push({ id: 14, name: 'Tags', value: [] });
+    mock.issuesById[1001].journals.push({
+      id: 700,
+      user: { id: 7, name: 'Dev User' },
+      created_on: '2026-12-24T08:59:00Z',
+      notes: 'Unrelated commented update',
+      details: [{ property: 'attr', name: 'status_id', old_value: '2', new_value: '3' }],
+    });
+    mock.stats.timeoutAfterCommitStep2 = true;
+    const nl1 = await service.executeOrResume({
+      issueId: 1001,
+      operationId: 'op-noteless-unchanged-cf',
+      confirmed: true,
+      timeEntry: null,
+      issueUpdate: {
+        statusId: 3,
+        branch: 'feat/1001-closeout', // UNCHANGED from rawIssue -> Redmine emits 0 cf_11 details!
+        customFields: { [customFieldKey(14)]: ['tagA', 'tagB'] },
+        commentMd: '',
+      },
+    });
+    assert.equal(nl1.status, 'step2_uncertain');
+
+    // Simulate QA moving #1001 from Resolved (3) -> Closed (5) BEFORE user clicks resume!
+    mock.issuesById[1001].status = { id: 5, name: 'Closed' };
+    mock.issuesById[1001].journals.push({
+      id: mock.stats.nextJournalId++,
+      user: { id: 99, name: 'QA Reviewer' },
+      created_on: '2026-12-24T09:05:00Z',
+      notes: 'QA verified and closed',
+      details: [{ property: 'attr', name: 'status_id', old_value: '3', new_value: '5' }],
+    });
+
+    const nl2 = await service.executeOrResume({
+      issueId: 1001,
+      operationId: 'op-noteless-unchanged-cf',
+      confirmed: true,
+    });
+    assert.equal(nl2.status, 'completed', 'Reconciled Step 2 must stay completed even if QA subsequently moved 3 -> 5');
+    assert.equal(nl2.ledger.step2.reconciled, true);
+    assert.equal(mock.stats.putIssueCount, 1, 'Must NOT re-send PUT after note-less journal reconciled');
+
+    // 2. Concurrent overlapping executeOrResume on same operationId -> 409 CLOSEOUT_IN_PROGRESS
+    mock.issuesById[1002].status = { id: 2, name: 'In Progress' };
+    mock.stats.delayNextPutMs = 150;
+    const p1 = service.executeOrResume({
+      issueId: 1002,
+      operationId: 'op-concurrent-lock',
+      confirmed: true,
+      timeEntry: null,
+      issueUpdate: { statusId: 5, commentMd: 'First flight' },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    await assert.rejects(
+      () =>
+        service.executeOrResume({
+          issueId: 1002,
+          operationId: 'op-concurrent-lock',
+          confirmed: true,
+          timeEntry: null,
+          issueUpdate: { statusId: 5, commentMd: 'Overlapping flight' },
+        }),
+      (e) => e?.statusCode === 409 && e?.code === 'CLOSEOUT_IN_PROGRESS'
+    );
+    const r1 = await p1;
+    assert.equal(r1.status, 'completed');
+
+    // 3. Deterministic Step-1 422 failure -> resume allows patching/clearing timeEntry cleanly
+    mock.issuesById[1001].status = { id: 2, name: 'In Progress' };
+    mock.stats.failNextTimeEntryPostWith422 = true;
+    const s1Fail = await service.executeOrResume({
+      issueId: 1001,
+      operationId: 'op-s1-patch',
+      confirmed: true,
+      timeEntry: { spentOn: '2026-12-24', hours: 1.0, activityId: 999, comments: 'Bad activity' },
+      issueUpdate: { statusId: 3, commentMd: 'Patch S1 test' },
+    });
+    assert.equal(s1Fail.status, 'step1_failed');
+
+    const s1Fixed = await service.executeOrResume({
+      issueId: 1001,
+      operationId: 'op-s1-patch',
+      confirmed: true,
+      timeEntry: { spentOn: '2026-12-24', hours: 1.0, activityId: 8, comments: 'Fixed activity' },
+      issueUpdate: { statusId: 3, commentMd: 'Patch S1 test' },
+    });
+    assert.equal(s1Fixed.status, 'completed');
+    assert.ok(s1Fixed.ledger.step1.timeEntryId > 8001);
+
+    // 4. Step-2 422 retry allows patching via `statusName` (without statusId collision) and refreshes `preStepLastJournalId`
+    mock.issuesById[1001].status = { id: 2, name: 'In Progress' };
+    mock.stats.failNextPutWith422 = true;
+    const s2Fail = await service.executeOrResume({
+      issueId: 1001,
+      operationId: 'op-s2-statusname-patch',
+      confirmed: true,
+      timeEntry: null,
+      issueUpdate: { statusId: 3, commentMd: 'Initial attempt' },
+    });
+    assert.equal(s2Fail.status, 'step2_failed');
+    const oldWatermarkJid = s2Fail.ledger.watermarks.preStepLastJournalId;
+    // Another user comments on the issue before retry
+    mock.issuesById[1001].journals.push({
+      id: mock.stats.nextJournalId++,
+      user: { id: 7, name: 'Dev User' },
+      created_on: '2026-12-24T09:10:00Z',
+      notes: 'Intervening comment',
+      details: [],
+    });
+    const s2Retried = await service.executeOrResume({
+      issueId: 1001,
+      operationId: 'op-s2-statusname-patch',
+      confirmed: true,
+      issueUpdate: { statusName: 'Closed', commentMd: 'Patched by statusName' },
+    });
+    assert.equal(s2Retried.status, 'completed');
+    assert.equal(s2Retried.issue.status.id, 5);
+    assert.ok(s2Retried.ledger.watermarks.preStepLastJournalId > oldWatermarkJid);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+    mock.server.close();
+  }
+});
+
+test('V26-08 (P1-2, P2-1, P2-2): Intermediate parent symlink rejection, corrupt ledger fail-closed, cleanup modes, HTTP issueId validation, 0.004h rejection, idempotent abandon, and DSH_ROUTE_DESCRIPTORS', async () => {
+  const mock = await startV26MockRedmine();
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-redmine-v26-p2-'));
+  try {
+    // 1. Intermediate parent directory symlink must be rejected fail-closed
+    const realParent = path.join(tmpDir, 'real-dir');
+    await fs.mkdir(realParent, { recursive: true });
+    const symlinkParent = path.join(tmpDir, 'link-dir');
+    await fs.symlink(realParent, symlinkParent);
+    const escapedLedger = new CloseoutLedgerStore({ ledgerPath: path.join(symlinkParent, 'nested', 'ledger.json') });
+    await assert.rejects(
+      () =>
+        escapedLedger.upsert({
+          key: `${mock.baseUrl}::1::op-1`,
+          operationId: 'op-1',
+          instanceBaseUrl: mock.baseUrl,
+          issueId: 1,
+          status: 'in_progress',
+        }),
+      (e) => e?.code === 'LEDGER_PATH_UNSAFE'
+    );
+
+    // 2. Corrupt JSON ledger fails closed (500 LEDGER_CORRUPTED) — never silently wiped; explicit mode=all resets it!
+    const corruptPath = path.join(tmpDir, 'corrupt-ledger.json');
+    await fs.writeFile(corruptPath, '{not-valid-json', 'utf8');
+    const corruptStore = new CloseoutLedgerStore({ ledgerPath: corruptPath });
+    await assert.rejects(() => corruptStore.listRecords(), (e) => e?.code === 'LEDGER_CORRUPTED' && e?.statusCode === 500);
+    await assert.rejects(
+      () =>
+        corruptStore.upsert({
+          key: `${mock.baseUrl}::1::op-2`,
+          operationId: 'op-2',
+          instanceBaseUrl: mock.baseUrl,
+          issueId: 1,
+          status: 'in_progress',
+        }),
+      (e) => e?.code === 'LEDGER_CORRUPTED'
+    );
+    const resetRes = await corruptStore.cleanup({ mode: 'all' });
+    assert.equal(resetRes.remaining, 0);
+    assert.deepEqual(await corruptStore.listRecords(), []);
+
+    // 3. cleanup({ mode: 'expired' }) reports accurate removed > 0 and rejects bogus mode with 400
+    let fakeNow = Date.parse('2026-12-01T00:00:00Z');
+    const ttlStore = new CloseoutLedgerStore({
+      ledgerPath: path.join(tmpDir, 'ttl-ledger.json'),
+      nowFn: () => fakeNow,
+      finishedTtlMs: 1000,
+    });
+    await ttlStore.upsert({
+      key: `${mock.baseUrl}::1001::op-old`,
+      operationId: 'op-old',
+      instanceBaseUrl: mock.baseUrl,
+      issueId: 1001,
+      status: 'completed',
+    });
+    fakeNow += 5000;
+    const expClean = await ttlStore.cleanup({ instanceBaseUrl: mock.baseUrl, mode: 'expired' });
+    assert.equal(expClean.before, 1);
+    assert.equal(expClean.removed, 1);
+    assert.equal(expClean.remaining, 0);
+    await assert.rejects(
+      () => ttlStore.cleanup({ mode: 'bogus_mode' }),
+      (e) => e?.statusCode === 400 && e?.code === 'INVALID_PARAMS'
+    );
+
+    // 4. Hours rounding to 0 (`0.004`) rejected with 400 INVALID_PARAMS; duplicate abandon is idempotent
+    const runtime = createRedminePluginRuntime(
+      { baseUrl: mock.baseUrl, apiKey: 'v26_p2_key', defaultProjectId: 10, defaultProjectKey: 'alpha' },
+      { closeoutLedgerPath: path.join(tmpDir, 'rt-ledger.json') }
+    );
+    await assert.rejects(
+      () =>
+        runtime.closeoutService.executeOrResume({
+          issueId: 1001,
+          confirmed: true,
+          timeEntry: { spentOn: '2026-12-24', hours: 0.004, activityId: 8 },
+          issueUpdate: { statusId: 3 },
+        }),
+      (e) => e?.statusCode === 400 && e?.code === 'INVALID_PARAMS'
+    );
+
+    // Trigger abandoned_compensated then call abandon again -> stays abandoned_compensated!
+    mock.stats.failNextPutWith422 = true;
+    await runtime.closeoutService.executeOrResume({
+      issueId: 1001,
+      operationId: 'op-dup-abandon',
+      confirmed: true,
+      timeEntry: { spentOn: '2026-12-24', hours: 1.0, activityId: 8, comments: 'Dup abandon check' },
+      issueUpdate: { statusId: 3 },
+    });
+    const comp1 = await runtime.closeoutService.abandonOperation({
+      operationId: 'op-dup-abandon',
+      issueId: 1001,
+      compensateDeleteTimeEntry: true,
+      confirmCompensationDelete: true,
+    });
+    assert.equal(comp1.status, 'abandoned_compensated');
+    const comp2 = await runtime.closeoutService.abandonOperation({
+      operationId: 'op-dup-abandon',
+      issueId: 1001,
+    });
+    assert.equal(comp2.status, 'abandoned_compensated');
+    assert.equal(comp2.deduped, true);
+
+    // 5. HTTP GET /api/redmine/closeout/ledger?issueId=abc returns 400 INVALID_PARAMS
+    const apiSrv = await startHttpServer((req, res) => runtime.httpHandler(req, res));
+    try {
+      const badRes = await fetch(`${apiSrv.origin}/api/redmine/closeout/ledger?issueId=abc`);
+      assert.equal(badRes.status, 400);
+      const badJson = await badRes.json();
+      assert.equal(badJson.code, 'INVALID_PARAMS');
+    } finally {
+      apiSrv.server.close();
+    }
+
+    // 6. DSH_ROUTE_DESCRIPTORS includes all 6 v0.2.6 routes
+    const routeKeys = new Set(DSH_ROUTE_DESCRIPTORS.map((r) => `${r.method} ${r.path}`));
+    for (const expected of [
+      'GET /api/redmine/sessions/:sid/branch-recommend',
+      'POST /api/redmine/issues/:id/closeout/draft',
+      'POST /api/redmine/issues/:id/closeout/execute',
+      'POST /api/redmine/closeout/:operationId/abandon',
+      'GET /api/redmine/closeout/ledger',
+      'DELETE /api/redmine/closeout/ledger',
+    ]) {
+      assert.ok(routeKeys.has(expected), `DSH_ROUTE_DESCRIPTORS missing ${expected}`);
+    }
+
+    runtime.dispose();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+    mock.server.close();
+  }
+});
+
+test('V26-09 (P1-7): RedmineCompanionBar recovers from 409 STALE_PROJECTION_REV and resets branch recommendation latch on error & unbind', async () => {
+  const notices = [];
+  let rev = 1;
+  let recCalls = 0;
+  let failFirstRec = true;
+  let failFirstBindWith409 = true;
+  let serverBoundIssue = null;
+
+  const fakeApi = {
+    async getSessionBinding() {
+      return { projection: { rev, boundIssue: serverBoundIssue, timer: { running: false, accumulatedSec: 0 } } };
+    },
+    async getSessionBranchRecommend() {
+      recCalls += 1;
+      if (failFirstRec) {
+        failFirstRec = false;
+        throw new Error('Transient network failure');
+      }
+      return { branch: 'feat/1001-retry', recommendations: [{ id: 1001, subject: 'Retry rec' }] };
+    },
+    async updateSessionBinding(_sid, payload) {
+      if (failFirstBindWith409) {
+        failFirstBindWith409 = false;
+        rev = 2; // Simulate concurrent rev bump (still unbound)
+        const err = new Error('Stale rev');
+        err.status = 409;
+        err.payload = {
+          code: 'STALE_PROJECTION_REV',
+          projection: { rev: 2, boundIssue: null, timer: { running: false, accumulatedSec: 0 } },
+        };
+        throw err;
+      }
+      assert.equal(payload.expectedRev, 2, 'Retry after 409 must use refreshed rev=2');
+      rev = 3;
+      serverBoundIssue = { id: payload.boundIssueId, subject: 'Retry rec', trackerName: 'Bug', statusLabelZh: '进行中' };
+      return { projection: { rev, boundIssue: serverBoundIssue, timer: { running: false, accumulatedSec: 0 } } };
+    },
+  };
+
+  const fakeMount = { innerHTML: '', querySelector: () => null };
+  const bar = new RedmineCompanionBar({
+    mountEl: fakeMount,
+    apiClient: fakeApi,
+    sessionId: 'sess-p1-7',
+    onNotify: (m) => notices.push(m),
+  });
+
+  // 1. First load fails -> latch must reset to false so subsequent refresh succeeds!
+  await bar.refresh();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(recCalls, 1);
+  assert.equal(bar._recommendFetched, false, 'Failed recommendation fetch must release _recommendFetched latch');
+
+  await bar.refresh();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(recCalls, 2);
+  assert.equal(bar.branchRecommendation?.recommendations?.[0]?.id, 1001);
+
+  // 2. bindRecommendedIssue hits 409 STALE_PROJECTION_REV -> refreshes rev & succeeds on retry!
+  await bar.bindRecommendedIssue(1001);
+  assert.equal(bar.projection.boundIssue?.id, 1001);
+  assert.equal(bar.projection.rev, 3);
+  assert.ok(notices.some((m) => m.includes('#1001')));
+
+  // 3. Transitioning bound -> unbound resets latch and fetches branch recommendation again!
+  bar._applyProjection({ rev: 4, boundIssue: null, timer: { running: false, accumulatedSec: 0 } });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(recCalls, 3, 'Bound -> unbound transition must trigger fresh branch recommendation');
+
+  bar.dispose();
 });

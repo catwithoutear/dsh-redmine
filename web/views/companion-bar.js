@@ -52,6 +52,8 @@ export class RedmineCompanionBar {
     this.branchRecommendation = null;
     this._dismissedBranch = '';
     this._recommendFetched = false;
+    this._recommendSeq = 0;
+    this._bindingRec = false;
     this._disposed = false;
     this._serverClockOffsetMs = 0;
     this._tickInterval = null;
@@ -72,33 +74,72 @@ export class RedmineCompanionBar {
 
   async loadBranchRecommendation() {
     if (this._disposed || typeof this.api.getSessionBranchRecommend !== 'function') return;
+    const seq = ++this._recommendSeq;
     this._recommendFetched = true;
     try {
       const rec = await this.api.getSessionBranchRecommend(this.sessionId);
-      if (this._disposed) return;
+      if (this._disposed || seq !== this._recommendSeq) return;
       this.branchRecommendation = rec || null;
       if (!this.projection?.boundIssue) {
         this.render();
       }
     } catch {
-      // Non-intrusive: ignore branch recommendation failures silently
+      // Non-intrusive: release latch on failure so a subsequent refresh/unbind can retry
+      if (seq === this._recommendSeq) {
+        this._recommendFetched = false;
+      }
     }
   }
 
   async bindRecommendedIssue(issueId) {
-    if (!this.projection || !issueId) return;
-    const { projection } = await this.api.updateSessionBinding(this.sessionId, {
-      expectedRev: this.projection.rev,
-      boundIssueId: Number(issueId),
-    });
-    this._applyProjection(projection);
-    this.onNotify(`已按本地分支推荐绑定单据 #${Number(issueId)}`);
+    const numId = Number(issueId);
+    if (!this.projection || !numId || this._bindingRec) return;
+    this._bindingRec = true;
+    try {
+      const attemptBind = async (expectedRev) => {
+        const { projection } = await this.api.updateSessionBinding(this.sessionId, {
+          expectedRev,
+          boundIssueId: numId,
+        });
+        this._applyProjection(projection);
+        this.onNotify(`已按本地分支推荐绑定单据 #${numId}`);
+      };
+      try {
+        await attemptBind(this.projection.rev);
+      } catch (err) {
+        if (err?.status === 409 && err?.payload?.projection) {
+          const latest = err.payload.projection;
+          this._applyProjection(latest);
+          if (latest.boundIssue && Number(latest.boundIssue.id) !== numId) {
+            this.onNotify(`当前会话已绑定单据 #${Number(latest.boundIssue.id)}，未覆盖现有绑定`);
+            return;
+          }
+          if (latest.boundIssue && Number(latest.boundIssue.id) === numId) {
+            this.onNotify(`当前会话已绑定单据 #${numId}`);
+            return;
+          }
+          await attemptBind(latest.rev);
+          return;
+        }
+        throw err;
+      }
+    } finally {
+      this._bindingRec = false;
+    }
   }
 
   _applyProjection(proj) {
+    const wasBound = Boolean(this.projection?.boundIssue);
+    const nowBound = Boolean(proj?.boundIssue);
     this.projection = proj;
     if (proj?.timer?.serverNowMs) {
       this._serverClockOffsetMs = proj.timer.serverNowMs - Date.now();
+    }
+    if (wasBound && !nowBound) {
+      // Session transitioned from bound -> unbound: allow fresh branch recommendation fetch
+      this._recommendFetched = false;
+      this._dismissedBranch = '';
+      void this.loadBranchRecommendation();
     }
     if (this.onProjectionChange) {
       try {

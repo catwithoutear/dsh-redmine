@@ -140,15 +140,42 @@ export class CloseoutLedgerStore {
     return pruned;
   }
 
-  async _readAllUnlocked() {
+  /**
+   * Walks every directory component of `targetDir` up from its nearest safe base (rejecting any
+   * symlinked ancestor such as a symlinked `<DSH_HOME>` or intermediate parent) and optionally
+   * creates missing segments one-by-one without `recursive: true` so symlinks can never be traversed.
+   */
+  async _ensureSafeDirectory(targetDir, { create = false } = {}) {
+    const resolvedInput = path.resolve(targetDir);
+    const root = path.parse(resolvedInput).root;
+    const rel = resolvedInput.slice(root.length);
+    const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+
+    // Check existing ancestor chain down to the leaf directory (rejecting symlinks on leaf and its parent)
+    const checkStartIdx = Math.max(0, segments.length - 3);
+    let current = root;
+    for (let i = 0; i < segments.length; i += 1) {
+      current = path.join(current, segments[i]);
+      if (i < checkStartIdx) continue;
+      const check = await this._assertSafeNode(current, 'dir');
+      if (!check.exists) {
+        if (!create) return { exists: false };
+        await fs.mkdir(current, { mode: 0o700 });
+        await this._assertSafeNode(current, 'dir');
+      }
+    }
+    return { exists: true };
+  }
+
+  async _readAllUnlocked({ allowCorruptReset = false } = {}) {
     const dir = path.dirname(this.ledgerPath);
-    const dirCheck = await this._assertSafeNode(dir, 'dir');
+    const dirCheck = await this._ensureSafeDirectory(dir, { create: false });
     if (!dirCheck.exists) {
-      return new Map();
+      return { map: new Map(), prunedCount: 0, beforeCount: 0 };
     }
     const fileCheck = await this._assertSafeNode(this.ledgerPath, 'file');
     if (!fileCheck.exists) {
-      return new Map();
+      return { map: new Map(), prunedCount: 0, beforeCount: 0 };
     }
     if (fileCheck.stats.size > MAX_LEDGER_BYTES) {
       throw new DomainValidationError('结单账本文件超过 2MB 安全读取上限', {
@@ -157,32 +184,43 @@ export class CloseoutLedgerStore {
       });
     }
     const rawText = await fs.readFile(this.ledgerPath, 'utf8');
-    if (!rawText.trim()) return new Map();
+    if (!rawText.trim()) return { map: new Map(), prunedCount: 0, beforeCount: 0 };
     let parsed;
     try {
       parsed = JSON.parse(rawText);
     } catch {
-      return new Map();
+      if (allowCorruptReset) {
+        return { map: new Map(), prunedCount: 0, beforeCount: 0, corruptedReset: true };
+      }
+      throw new DomainValidationError(
+        '本地持久化结单账本 JSON 已损坏，已阻断自动覆盖以防遗失在途工时记录；请检查账本文件或显式执行手工清理重置。',
+        { statusCode: 500, code: 'LEDGER_CORRUPTED' }
+      );
+    }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.records)) {
+      if (allowCorruptReset) {
+        return { map: new Map(), prunedCount: 0, beforeCount: 0, corruptedReset: true };
+      }
+      throw new DomainValidationError('本地持久化结单账本结构非法，已阻断自动覆盖。', {
+        statusCode: 500,
+        code: 'LEDGER_CORRUPTED',
+      });
     }
     const map = new Map();
-    const list = Array.isArray(parsed?.records) ? parsed.records : [];
-    for (const rec of list) {
+    for (const rec of parsed.records) {
       if (rec && typeof rec === 'object' && typeof rec.key === 'string' && rec.key) {
         map.set(rec.key, rec);
       }
     }
-    this._pruneRecords(map);
-    return map;
+    const beforeCount = map.size;
+    const prunedCount = this._pruneRecords(map);
+    return { map, prunedCount, beforeCount };
   }
 
   async _writeAllUnlocked(recordsMap) {
     this._pruneRecords(recordsMap);
     const dir = path.dirname(this.ledgerPath);
-    const dirCheck = await this._assertSafeNode(dir, 'dir');
-    if (!dirCheck.exists) {
-      await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    }
-    await this._assertSafeNode(dir, 'dir');
+    await this._ensureSafeDirectory(dir, { create: true });
     await this._assertSafeNode(this.ledgerPath, 'file');
 
     const payload = JSON.stringify(
@@ -219,24 +257,34 @@ export class CloseoutLedgerStore {
 
   async getByKey(key) {
     return await this._withLock(async () => {
-      const map = await this._readAllUnlocked();
+      const { map } = await this._readAllUnlocked();
       const rec = map.get(String(key));
       return rec ? structuredClone(rec) : null;
     });
   }
 
-  async getByOperationId(instanceBaseUrl, operationId) {
+  async getByOperationId(instanceBaseUrl, operationId, { issueId = null } = {}) {
     const base = String(instanceBaseUrl || '').trim();
     const op = String(operationId || '').trim();
     if (!op) return null;
+    const targetIssueId = issueId !== null && issueId !== undefined && issueId !== '' ? Number(issueId) : 0;
     return await this._withLock(async () => {
-      const map = await this._readAllUnlocked();
+      const { map } = await this._readAllUnlocked();
+      const matches = [];
       for (const rec of map.values()) {
-        if (rec.operationId === op && (!base || rec.instanceBaseUrl === base)) {
-          return structuredClone(rec);
-        }
+        if (rec.operationId !== op) continue;
+        if (base && rec.instanceBaseUrl !== base) continue;
+        if (targetIssueId > 0 && Number(rec.issueId) !== targetIssueId) continue;
+        matches.push(rec);
       }
-      return null;
+      if (matches.length === 0) return null;
+      if (matches.length > 1) {
+        throw new DomainValidationError(`结单操作标识 ${op} 匹配到多条单据记录，请同时传入 issueId 精确定位`, {
+          statusCode: 409,
+          code: 'AMBIGUOUS_OPERATION_ID',
+        });
+      }
+      return structuredClone(matches[0]);
     });
   }
 
@@ -244,7 +292,7 @@ export class CloseoutLedgerStore {
     const base = String(instanceBaseUrl || '').trim();
     const iid = issueId !== null && issueId !== undefined && issueId !== '' ? Number(issueId) : 0;
     return await this._withLock(async () => {
-      const map = await this._readAllUnlocked();
+      const { map } = await this._readAllUnlocked();
       const out = [];
       for (const rec of map.values()) {
         if (base && rec.instanceBaseUrl !== base) continue;
@@ -262,7 +310,7 @@ export class CloseoutLedgerStore {
       throw new DomainValidationError('缺少有效的结单账本主键', { statusCode: 400, code: 'INVALID_PARAMS' });
     }
     return await this._withLock(async () => {
-      const map = await this._readAllUnlocked();
+      const { map } = await this._readAllUnlocked();
       const now = this.nowFn();
       const existing = map.get(record.key);
       const next = structuredClone({
@@ -278,14 +326,23 @@ export class CloseoutLedgerStore {
 
   /**
    * Manual cleanup of expired, finished, or single operation records.
+   * Explicitly validates `mode ∈ {'finished', 'expired', 'all'}` and reports accurate `removed`/`before`.
    */
   async cleanup({ instanceBaseUrl = '', operationId = '', mode = 'finished' } = {}) {
     const base = String(instanceBaseUrl || '').trim();
     const op = String(operationId || '').trim();
+    const validModes = new Set(['finished', 'expired', 'all']);
+    if (!op && !validModes.has(mode)) {
+      throw new DomainValidationError(`非法的账本清理模式: ${String(mode)}（仅允许 finished、expired 或 all）`, {
+        statusCode: 400,
+        code: 'INVALID_PARAMS',
+      });
+    }
     return await this._withLock(async () => {
-      const map = await this._readAllUnlocked();
-      const before = map.size;
-      let removed = 0;
+      const { map, prunedCount, beforeCount, corruptedReset } = await this._readAllUnlocked({
+        allowCorruptReset: mode === 'all' && !op,
+      });
+      let removed = prunedCount;
       if (op) {
         for (const [k, rec] of map.entries()) {
           if (rec.operationId === op && (!base || rec.instanceBaseUrl === base)) {
@@ -308,11 +365,10 @@ export class CloseoutLedgerStore {
           }
         }
       }
-      // `mode === 'expired'` relies on `_readAllUnlocked` TTL pruning and persists pruned state
-      if (removed > 0 || mode === 'expired') {
+      if (removed > 0 || corruptedReset || mode === 'expired') {
         await this._writeAllUnlocked(map);
       }
-      return { removed, remaining: map.size, before };
+      return { removed, remaining: map.size, before: beforeCount };
     });
   }
 }

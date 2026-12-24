@@ -717,11 +717,14 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, Draw
           drawerTab === 'closeout' &&
           DrawerCloseoutPanel &&
           h(DrawerCloseoutPanel, {
+            key: detail.id,
             detail,
             sessionId,
             timeTrackingEnabled,
             onCompleted: (updatedIssue) => {
-              if (updatedIssue) setDetail(updatedIssue);
+              if (updatedIssue && Number(targetIssueRef.current) === Number(updatedIssue.id)) {
+                setDetail(updatedIssue);
+              }
               if (sessionId) void sessionIssueStore.refresh(sessionId);
             },
             onNotify: (msg) => {

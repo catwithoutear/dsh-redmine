@@ -587,8 +587,19 @@ export function createRedmineHttpHandler({
     if (method === 'POST' && closeoutAbandonMatch && closeoutService) {
       const operationId = safeDecodePathParam(closeoutAbandonMatch[1]);
       const body = await readJsonBody(req);
+      let issueId = null;
+      if (body?.issueId !== undefined && body?.issueId !== null && String(body.issueId).trim() !== '') {
+        if (!/^[1-9]\d*$/.test(String(body.issueId).trim())) {
+          throw new DomainValidationError(`非法的单据号参数 issueId: ${String(body.issueId)}`, {
+            statusCode: 400,
+            code: 'INVALID_PARAMS',
+          });
+        }
+        issueId = Number(String(body.issueId).trim());
+      }
       const result = await closeoutService.abandonOperation({
         operationId,
+        issueId,
         compensateDeleteTimeEntry: body?.compensateDeleteTimeEntry === true,
         confirmCompensationDelete: body?.confirmCompensationDelete === true,
       });
@@ -599,11 +610,22 @@ export function createRedmineHttpHandler({
     // 27. GET / DELETE /api/redmine/closeout/ledger (v0.2.6 durable closeout ledger inspection & manual cleanup)
     if (pathname === '/api/redmine/closeout/ledger' && closeoutService) {
       if (method === 'GET') {
-        const issueIdParam = sp.get('issueId');
+        const rawIssueId = sp.get('issueId');
+        let issueId = null;
+        if (rawIssueId !== null && String(rawIssueId).trim() !== '') {
+          const trimmed = String(rawIssueId).trim();
+          if (!/^[1-9]\d*$/.test(trimmed)) {
+            throw new DomainValidationError(`非法的查询参数 issueId: ${trimmed}`, {
+              statusCode: 400,
+              code: 'INVALID_PARAMS',
+            });
+          }
+          issueId = Number(trimmed);
+        }
         const includeTerminal = sp.get('includeTerminal') !== '0';
         const records = await closeoutService.ledger.listRecords({
           instanceBaseUrl: guardrails.client.baseUrl,
-          issueId: issueIdParam ? Number(issueIdParam) : null,
+          issueId,
           includeTerminal,
         });
         sendJson(res, 200, { records }, secrets);
@@ -759,6 +781,12 @@ export const DSH_ROUTE_DESCRIPTORS = Object.freeze([
   { method: 'GET', path: '/api/redmine/profile' },
   { method: 'POST', path: '/api/redmine/profile/reload', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
   { method: 'POST', path: '/api/redmine/profile/acknowledge-drift', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'GET', path: '/api/redmine/sessions/:sid/branch-recommend' },
+  { method: 'POST', path: '/api/redmine/issues/:id/closeout/draft', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'POST', path: '/api/redmine/issues/:id/closeout/execute', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'POST', path: '/api/redmine/closeout/:operationId/abandon', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'GET', path: '/api/redmine/closeout/ledger' },
+  { method: 'DELETE', path: '/api/redmine/closeout/ledger' },
 ]);
 
 export const DSH_WEBSERVER_PREFIXES = Object.freeze(['/api/redmine', '/redmine-workbench']);

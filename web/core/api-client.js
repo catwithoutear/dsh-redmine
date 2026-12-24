@@ -275,10 +275,17 @@ export class RedmineWorkbenchApiClient {
     });
   }
 
-  abandonCloseout(operationId, { compensateDeleteTimeEntry = false, confirmCompensationDelete = false } = {}) {
+  abandonCloseout(
+    operationId,
+    { issueId = null, compensateDeleteTimeEntry = false, confirmCompensationDelete = false } = {}
+  ) {
     return this._request(`/closeout/${encodeURIComponent(operationId)}/abandon`, {
       method: 'POST',
-      jsonBody: { compensateDeleteTimeEntry, confirmCompensationDelete },
+      jsonBody: {
+        ...(issueId ? { issueId: Number(issueId) } : {}),
+        compensateDeleteTimeEntry,
+        confirmCompensationDelete,
+      },
     });
   }
 
