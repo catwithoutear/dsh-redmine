@@ -74,8 +74,12 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
         themeManagedExternally: true,
         onOpenSettings,
         onBootstrapLoaded: (boot) => {
+          // Only sync CompanionBar timeTracking from workbench bootstrap when unbound or matching the bound issue's project
           if (companion && boot?.capabilities && typeof boot.capabilities.timeTracking === 'boolean') {
-            companion.setTimeTrackingEnabled(boot.capabilities.timeTracking);
+            const boundPid = Number(companion.projection?.projectId || companion.projection?.boundIssue?.projectId || 0);
+            if (!boundPid || Number(boot.project?.id) === boundPid) {
+              companion.setTimeTrackingEnabled(boot.capabilities.timeTracking);
+            }
           }
         },
         onSelectProject: async ({ id, identifier }) => {
@@ -105,7 +109,15 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
           sessionId,
           onStageTimesheetEntry: (entry) => workbench.stageTimesheetEntry(entry),
           onOpenIssueInWorkbench: (issueId) => workbench.openIssueDetail(issueId),
-          onProjectionChange: (proj) => sessionIssueStore?.setProjection(sessionId, proj),
+          onProjectionChange: (proj) => {
+            sessionIssueStore?.setProjection(sessionId, proj);
+            if (!companion) return;
+            if (proj?.boundIssue && typeof proj.boundIssue.timeTracking === 'boolean') {
+              companion.setTimeTrackingEnabled(proj.boundIssue.timeTracking);
+            } else if (!proj?.boundIssue && typeof workbench.state.bootstrap?.capabilities?.timeTracking === 'boolean') {
+              companion.setTimeTrackingEnabled(workbench.state.bootstrap.capabilities.timeTracking);
+            }
+          },
           onNotify: (msg) => {
             workbench.state.bannerMessage = msg;
             workbench.render();
@@ -139,19 +151,33 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
       }
     }, [mainActive, workbenchTargetIssue, sessionIssueStore]);
 
-    // Auto-reload mounted workbench immediately after user saves settings (no reload/restart required)
+    // Auto-reload mounted workbench immediately after user saves settings (no reload/restart required).
+    // Reset activeProjectId whenever baseUrl or defaultProjectId changes so old-instance project IDs never leak.
     const lastConfigKeyRef = React.useRef(configVersionKey);
+    const lastProjectAnchorRef = React.useRef(
+      JSON.stringify([configSnap?.value?.baseUrl || '', configSnap?.value?.defaultProjectId || 0, configSnap?.value?.defaultProjectKey || ''])
+    );
     React.useEffect(() => {
       if (lastConfigKeyRef.current === configVersionKey) return;
       lastConfigKeyRef.current = configVersionKey;
+      const nextAnchor = JSON.stringify([
+        configSnap?.value?.baseUrl || '',
+        configSnap?.value?.defaultProjectId || 0,
+        configSnap?.value?.defaultProjectKey || '',
+      ]);
+      const anchorChanged = nextAnchor !== lastProjectAnchorRef.current;
+      lastProjectAnchorRef.current = nextAnchor;
       const wb = wbInstanceRef.current;
       if (wb) {
+        if (anchorChanged && typeof wb.resetActiveProject === 'function') {
+          wb.resetActiveProject();
+        }
         wb.loadBootstrapAndIssues().catch((err) => {
           wb.state.bannerMessage = err?.message || '重新加载 Redmine 数据失败';
           wb.render();
         });
       }
-    }, [configVersionKey]);
+    }, [configVersionKey, configSnap]);
 
     React.useEffect(() => {
       if (wbInstanceRef.current && typeof wbInstanceRef.current.setTheme === 'function') {

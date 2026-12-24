@@ -163,8 +163,23 @@ export function createRedmineHttpHandler({
     const secrets = collectSecrets(reqSecrets);
 
     const resolveProjectParam = (explicitRaw, sessionIdRaw) => {
-      const trimmed = typeof explicitRaw === 'string' ? explicitRaw.trim() : '';
-      if (trimmed) return trimmed;
+      if (explicitRaw !== undefined && explicitRaw !== null && explicitRaw !== '') {
+        if (typeof explicitRaw === 'boolean') {
+          throw new DomainValidationError(`非法的项目标识参数: ${String(explicitRaw)}`, {
+            statusCode: 400,
+            code: 'INVALID_PARAMS',
+          });
+        }
+        if (typeof explicitRaw === 'number') return explicitRaw;
+        const trimmed = typeof explicitRaw === 'string' ? explicitRaw.trim() : '';
+        if (trimmed) return trimmed;
+        if (typeof explicitRaw !== 'string') {
+          throw new DomainValidationError('非法的项目标识参数', {
+            statusCode: 400,
+            code: 'INVALID_PARAMS',
+          });
+        }
+      }
       const sid = typeof sessionIdRaw === 'string' ? sessionIdRaw.trim() : '';
       if (sid && projections) {
         const rec = projections.resolveSessionRecord(sid);
@@ -340,10 +355,7 @@ export function createRedmineHttpHandler({
     // 12. POST /api/redmine/timesheet/commit
     if (method === 'POST' && pathname === '/api/redmine/timesheet/commit') {
       const body = await readJsonBody(req);
-      const project = resolveProjectParam(
-        body?.project !== undefined && body?.project !== null ? String(body.project) : '',
-        body?.sessionId
-      );
+      const project = resolveProjectParam(body?.project, body?.sessionId);
       const result = await guardrails.commitTimesheet({
         ...body,
         ...(project !== undefined ? { project } : {}),

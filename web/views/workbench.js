@@ -153,6 +153,8 @@ export class RedmineWorkbenchView {
 
     this._discoveredStatusesById = new Map();
     this._bootstrapAbortController = null;
+    this._archivedVersionsAbortController = null;
+    this._archivedVersionsSeq = 0;
     this._listAbortController = null;
     this._listRequestSeq = 0;
     this._detailAbortController = null;
@@ -214,6 +216,40 @@ export class RedmineWorkbenchView {
     return applyWorkbenchDetailWidthDom(this, rawPx, { persist });
   }
 
+  resetActiveProject() {
+    this.state.selectionEpoch += 1;
+    this.state.activeProjectId = null;
+    this.state.activeProjectKey = '';
+    this.state.versionId = 'all';
+    this.state.showArchivedVersions = false;
+    this.state.trackerFilter = 0;
+    this.state.loadedHierarchyKey = null;
+    if (this._bootstrapAbortController) {
+      try {
+        this._bootstrapAbortController.abort();
+      } catch {
+        // ignore
+      }
+      this._bootstrapAbortController = null;
+    }
+    if (this._archivedVersionsAbortController) {
+      try {
+        this._archivedVersionsAbortController.abort();
+      } catch {
+        // ignore
+      }
+      this._archivedVersionsAbortController = null;
+    }
+    if (this._listAbortController) {
+      try {
+        this._listAbortController.abort();
+      } catch {
+        // ignore
+      }
+      this._listAbortController = null;
+    }
+  }
+
   async init() {
     this._ensureDocumentListeners();
     this._ensureDelegatedListeners();
@@ -224,6 +260,7 @@ export class RedmineWorkbenchView {
     this._listRequestSeq += 1;
     this._detailRequestSeq += 1;
     this._bootstrapRequestSeq += 1;
+    this._archivedVersionsSeq += 1;
     if (this._bootstrapAbortController) {
       try {
         this._bootstrapAbortController.abort();
@@ -231,6 +268,14 @@ export class RedmineWorkbenchView {
         // ignore abort failure
       }
       this._bootstrapAbortController = null;
+    }
+    if (this._archivedVersionsAbortController) {
+      try {
+        this._archivedVersionsAbortController.abort();
+      } catch {
+        // ignore abort failure
+      }
+      this._archivedVersionsAbortController = null;
     }
     if (this._listAbortController) {
       try {

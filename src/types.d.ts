@@ -1,4 +1,4 @@
-// TypeScript contract definitions for dsh-redmine (v0.2.3 generic Redmine core + Profile v2)
+// TypeScript contract definitions for dsh-redmine (v0.2.4 multi-project context + redmineSession v1-provisional)
 
 export type WorkbenchThemeMode = 'auto' | 'light' | 'dark';
 export type AutoRefreshMinutes = 0 | 1 | 5 | 10 | 15;
@@ -136,6 +136,7 @@ export interface RedmineIssueSummaryDto {
   id: number;
   isAccessible: boolean;
   projectId: number;
+  projectName?: string;
   tracker: { id: number; name: string };
   subject: string;
   status: {
@@ -201,6 +202,7 @@ export interface RedmineIssueDetailDto extends RedmineIssueSummaryDto {
     timeTracking: boolean;
     hasTestSubissueTemplate: boolean;
   };
+  projectActivities?: TimeActivityOptionDto[];
   linkedWiki?: {
     pageTitle: string;
     version: number;
@@ -316,6 +318,7 @@ export interface BootstrapResponseDto {
   pluginVersion?: string;
   credentialStorage?: CredentialStorageStatusDto;
   currentUser: { id: number; login: string; name: string } | null;
+  project?: { id: number; identifier: string; name: string } | null;
   availableProjects?: Array<{ id: number; identifier: string; name: string; description?: string }>;
   openVersions: Array<{ id: number; name: string; status: 'open'; dueDate?: string }>;
   archivedVersionsCount: number;
@@ -385,6 +388,7 @@ export interface RedmineSessionProjection {
     id: number;
     projectId: number | null;
     projectName?: string;
+    timeTracking?: boolean;
     trackerName: string;
     subject: string;
     statusId: RedmineStatusId;
@@ -414,6 +418,8 @@ export interface RedmineSessionProjection {
 
 export interface CommitTimesheetRequest {
   batchIdempotencyKey: string;
+  project?: number | string;
+  sessionId?: string;
   allowOverQuota?: boolean;
   entries: Array<{
     clientEntryId: string;
@@ -512,6 +518,7 @@ export interface DshRedmineAgentTools {
 
   redmine_log_time(input: {
     issueId?: number;
+    project?: number | string;
     spentOn?: string;
     hours: number;
     activityId: number;
@@ -525,6 +532,14 @@ export interface DshRedmineAgentTools {
     | ToolCommonError
   >;
 }
+
+export declare const REDMINE_SESSION_PROJECTION_KEY: 'redmineSession';
+export declare const REDMINE_SESSION_SCHEMA_VERSION: 1;
+export declare const REDMINE_SESSION_CONTRACT_STABILITY: 'v1-provisional';
+export declare function readRedmineSessionProjection(
+  hostOrRegistry: unknown,
+  sessionOrId: string | { id?: string; sessionId?: string }
+): Promise<RedmineSessionProjection | null>;
 
 export declare const name: 'dsh-redmine';
 export declare const inject: string[];

@@ -99,7 +99,8 @@ export function getServerStatusParams(wb, wantHierarchy) {
 export function currentHierarchyKey(wb, queryStr = wb.state.searchQuery.trim()) {
   const needClosed = needsClosedInPool(wb);
   const sp = getServerStatusParams(wb, true);
-  return `${wb.state.versionId}:${wb.state.scope}:${needClosed ? '1' : '0'}:${sp.filterKey}:${queryStr}`;
+  const projKey = wb.state.activeProjectId || wb.state.bootstrap?.project?.id || 'default';
+  return `${projKey}:${wb.state.versionId}:${wb.state.scope}:${needClosed ? '1' : '0'}:${sp.filterKey}:${queryStr}`;
 }
 
 export async function loadBootstrapAndIssuesFlow(wb) {
@@ -299,8 +300,19 @@ export async function applyStatusFilterChangeFlow(wb, { refocusStatusId = null }
 }
 
 export async function toggleArchivedVersionsFlow(wb) {
-  const reqSeq = ++wb._bootstrapRequestSeq;
+  const reqSeq = ++wb._archivedVersionsSeq;
   const epoch = wb.state.selectionEpoch;
+  if (wb._archivedVersionsAbortController) {
+    try {
+      wb._archivedVersionsAbortController.abort();
+    } catch {
+      // ignore
+    }
+    wb._archivedVersionsAbortController = null;
+  }
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  wb._archivedVersionsAbortController = controller;
+
   wb.state.showArchivedVersions = !wb.state.showArchivedVersions;
   if (wb.state.openMenuId === 'version') {
     renderVersionDropdownDom(wb);
@@ -309,8 +321,12 @@ export async function toggleArchivedVersionsFlow(wb) {
     const bootstrap = await wb.api.getBootstrap({
       project: wb.state.activeProjectId || undefined,
       includeClosedVersions: wb.state.showArchivedVersions,
+      signal: controller ? controller.signal : undefined,
     });
-    if (reqSeq !== wb._bootstrapRequestSeq || epoch !== wb.state.selectionEpoch) return;
+    if (wb._archivedVersionsAbortController === controller) {
+      wb._archivedVersionsAbortController = null;
+    }
+    if (reqSeq !== wb._archivedVersionsSeq || epoch !== wb.state.selectionEpoch) return;
     wb.state.bootstrap = bootstrap;
     registerStatuses(wb, bootstrap?.statuses);
     wb._renderToolbarStats();
@@ -318,7 +334,10 @@ export async function toggleArchivedVersionsFlow(wb) {
       renderVersionDropdownDom(wb);
     }
   } catch (err) {
-    if (reqSeq !== wb._bootstrapRequestSeq || epoch !== wb.state.selectionEpoch) return;
+    if (wb._archivedVersionsAbortController === controller) {
+      wb._archivedVersionsAbortController = null;
+    }
+    if (err?.name === 'AbortError' || reqSeq !== wb._archivedVersionsSeq || epoch !== wb.state.selectionEpoch) return;
     wb.state.loadErrorMessage = err?.message || '加载历史版本列表失败';
     renderBannerDom(wb);
   }

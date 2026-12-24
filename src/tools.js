@@ -248,7 +248,18 @@ export class RedmineToolBridge {
         const clientEntryId = 'entry-1';
 
         try {
-          const effectiveProject = await this._resolveSessionProject(input.project, sessCtx);
+          // Only attach explicit `project` if provided, or when logging against the session's bound issue;
+          // when `input.issueId` is explicitly given without `input.project`, commitTimesheet enforces
+          // the target issue's own `issue.project.id` instead of an unrelated session-bound project.
+          const hasExplicitProject =
+            input.project !== undefined && input.project !== null && String(input.project).trim() !== '';
+          const hasExplicitIssueId =
+            input.issueId !== undefined && input.issueId !== null && String(input.issueId).trim() !== '';
+          const effectiveProject = hasExplicitProject
+            ? await this._resolveSessionProject(input.project, sessCtx)
+            : hasExplicitIssueId
+              ? null
+              : await this._resolveSessionProject(null, sessCtx);
           const res = await this.guardrails.commitTimesheet({
             batchIdempotencyKey,
             allowOverQuota: Boolean(input.allowOverQuota ?? false),

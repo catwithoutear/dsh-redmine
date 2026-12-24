@@ -43,14 +43,18 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
       const nextProjectId = Number(targetEl.getAttribute('data-project-id') || 0);
       const nextProjectKey = targetEl.getAttribute('data-project-key') || '';
       if (!Number.isInteger(nextProjectId) || nextProjectId <= 0) return;
-      wb.overlayStack.remove('menu-project', { restoreFocus: true });
-      wb.state.openMenuId = null;
+      closeOpenMenu(wb, { restoreFocus: true });
 
       const curId = Number(wb.state.activeProjectId || wb.state.bootstrap?.project?.id || 0);
       if (curId === nextProjectId) return;
 
       // Monotonic selectionEpoch + immediate AbortController cancellation prevent cross-project race conditions
       wb.state.selectionEpoch += 1;
+      wb._archivedVersionsSeq += 1;
+      if (wb._searchDebounceTimer) {
+        clearTimeout(wb._searchDebounceTimer);
+        wb._searchDebounceTimer = null;
+      }
       if (wb._bootstrapAbortController) {
         try {
           wb._bootstrapAbortController.abort();
@@ -58,6 +62,14 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
           // ignore
         }
         wb._bootstrapAbortController = null;
+      }
+      if (wb._archivedVersionsAbortController) {
+        try {
+          wb._archivedVersionsAbortController.abort();
+        } catch {
+          // ignore
+        }
+        wb._archivedVersionsAbortController = null;
       }
       if (wb._listAbortController) {
         try {
@@ -72,6 +84,7 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
       wb.state.versionId = 'all';
       wb.state.showArchivedVersions = false;
       wb.state.trackerFilter = 0;
+      wb.state.serverSearchQuery = '';
       wb.state.loadedHierarchyKey = null;
       wb.state.hierarchyRoots = [];
       wb.state.issues = [];
@@ -80,7 +93,17 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
       wb.state.bannerMessage = '';
       wb.state.loadErrorMessage = '';
 
-      await wb.loadBootstrapAndIssues();
+      try {
+        await wb.loadBootstrapAndIssues();
+        if (wb.state.activeDetail) {
+          wb._renderDetailRegion();
+        }
+      } catch (err) {
+        wb.state.isLoadingIssues = false;
+        wb.state.loadErrorMessage = err?.message || '切换项目失败';
+        syncWorkbenchToolbarAndBannerDom(wb);
+        renderMainStageDom(wb);
+      }
       return;
     }
 
@@ -491,9 +514,11 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
     case 'stage-issue-hour': {
       const d = wb.state.activeDetail;
       if (!d) return;
-      const defaultActId = wb.state.bootstrap?.activities?.[0]?.id || 1;
+      const defaultActId =
+        d.projectActivities?.[0]?.id || wb.state.bootstrap?.activities?.[0]?.id || 1;
       wb.stageTimesheetEntry({
         issueId: d.id,
+        projectId: d.projectId || undefined,
         subject: d.subject,
         hours: 2.0,
         activityId: defaultActId,

@@ -60,10 +60,11 @@ export class DomainGuardrailService {
     }
     this.triageNotes = deps.triageNoteStore || new TriageNoteStore();
 
-    this._recentHoursCache = null;
-    this._inFlightHoursPromise = null;
+    this._recentHoursCache = null; // { baseUrl, expiresAt, map }
+    this._inFlightHoursPromise = null; // { baseUrl, promise }
     this._hoursCacheEpoch = 0;
     this._activityDigestCache = new Map();
+    this._activityDigestBaseUrl = this.client.baseUrl;
     this._inFlightDigest = new Map();
   }
 
@@ -152,18 +153,24 @@ export class DomainGuardrailService {
 
   async _getRecentMyHoursMap() {
     const now = this.nowFn();
-    if (this._recentHoursCache && this._recentHoursCache.expiresAt > now) {
+    const curBaseUrl = this.client.baseUrl;
+    if (this._recentHoursCache && this._recentHoursCache.baseUrl !== curBaseUrl) {
+      this._hoursCacheEpoch += 1;
+      this._recentHoursCache = null;
+      this._inFlightHoursPromise = null;
+    }
+    if (this._recentHoursCache && this._recentHoursCache.baseUrl === curBaseUrl && this._recentHoursCache.expiresAt > now) {
       return this._recentHoursCache.map;
     }
-    if (this._inFlightHoursPromise) {
-      return await this._inFlightHoursPromise;
+    if (this._inFlightHoursPromise && this._inFlightHoursPromise.baseUrl === curBaseUrl) {
+      return await this._inFlightHoursPromise.promise;
     }
 
     const startEpoch = this._hoursCacheEpoch;
     const tz = this.client.config.timezone;
     const toYmd = formatDateInTimezone(now, tz);
     const fromYmd = formatDateInTimezone(now - 28 * 86_400_000, tz);
-    const inflight = (async () => {
+    const promise = (async () => {
       const map = new Map();
       let fetchFailed = false;
       try {
@@ -176,8 +183,9 @@ export class DomainGuardrailService {
       } catch {
         fetchFailed = true;
       }
-      if (!fetchFailed && this._hoursCacheEpoch === startEpoch) {
+      if (!fetchFailed && this._hoursCacheEpoch === startEpoch && this.client.baseUrl === curBaseUrl) {
         this._recentHoursCache = {
+          baseUrl: curBaseUrl,
           expiresAt: this.nowFn() + this.client.config.cacheTtlMs,
           map,
         };
@@ -185,9 +193,10 @@ export class DomainGuardrailService {
       return map;
     })();
 
+    const inflight = { baseUrl: curBaseUrl, promise };
     this._inFlightHoursPromise = inflight;
     try {
-      return await inflight;
+      return await promise;
     } finally {
       if (this._inFlightHoursPromise === inflight) {
         this._inFlightHoursPromise = null;
@@ -280,7 +289,9 @@ export class DomainGuardrailService {
     ]);
 
     const dayRange = projectMeta.hasTimeTracking
-      ? await this.timesheet.getTimesheetRange(dayYmd, dayYmd, { activities: projectMeta.activities }).catch(() => null)
+      ? await this.timesheet
+          .getTimesheetRange(dayYmd, dayYmd, { activities: projectMeta.activities, project: targetProject })
+          .catch(() => null)
       : null;
 
     const profileGuard = this.getProfileGuard();
@@ -461,6 +472,11 @@ export class DomainGuardrailService {
     const resolvedProj = await this.client.resolveProjectRef(targetProject);
     const projectKey = resolvedProj.id > 0 ? String(resolvedProj.id) : resolvedProj.ref;
 
+    if (this._activityDigestBaseUrl !== this.client.baseUrl) {
+      this._activityDigestBaseUrl = this.client.baseUrl;
+      this._activityDigestCache.clear();
+      this._inFlightDigest.clear();
+    }
     const now = this.nowFn();
     const serverTimeIso = new Date(now).toISOString();
     const trimmedSince = String(since || '').trim();
@@ -712,6 +728,7 @@ export class DomainGuardrailService {
           findSubissueTemplate(this.client.profile, 'test', { projectId: issueProjectId || null })
         ),
       },
+      projectActivities: issueProjectMeta?.activities || [],
       ...(linkedWiki ? { linkedWiki } : {}),
       triageNote,
     };
@@ -841,12 +858,43 @@ export class DomainGuardrailService {
     } catch {
       // Optional enrichment
     }
-    return await this.timesheet.getTimesheetRange(fromYmd, toYmd, { candidateIssues, activities });
+    return await this.timesheet.getTimesheetRange(fromYmd, toYmd, {
+      candidateIssues,
+      activities,
+      project: targetProject,
+    });
   }
 
   async commitTimesheet(body = {}) {
     this.assertProfileWriteAllowed();
-    await this.assertTimeTrackingEnabled({ project: body.project ?? null });
+    const hasExplicitProject =
+      body.project !== undefined && body.project !== null && String(body.project).trim() !== '';
+    if (hasExplicitProject) {
+      await this.assertTimeTrackingEnabled({ project: body.project });
+    }
+
+    // Enforce each target entry's own `issue.project.id` time_tracking module so cross-project
+    // batches can neither bypass disabled projects nor be falsely rejected by an unrelated view project.
+    const entryIssueIds = Array.isArray(body.entries)
+      ? [...new Set(body.entries.map((e) => Number(e?.issueId)).filter((id) => Number.isInteger(id) && id > 0))]
+      : [];
+    const entryIssueIdSet = new Set(entryIssueIds);
+    const checkedProjectIds = new Set();
+    if (entryIssueIds.length > 0 && typeof this.client?.fetchIssuesByIds === 'function') {
+      const rawIssues = await this.client.fetchIssuesByIds(entryIssueIds);
+      for (const raw of rawIssues) {
+        if (!entryIssueIdSet.has(Number(raw?.id))) continue;
+        const pid = Number(raw?.project?.id || 0);
+        if (Number.isInteger(pid) && pid > 0 && !checkedProjectIds.has(pid)) {
+          checkedProjectIds.add(pid);
+          await this.assertTimeTrackingEnabled({ project: pid });
+        }
+      }
+    }
+    if (!hasExplicitProject && checkedProjectIds.size === 0) {
+      await this.assertTimeTrackingEnabled();
+    }
+
     const res = await this.timesheet.commitTimesheetBatch({
       batchIdempotencyKey: body.batchIdempotencyKey,
       allowOverQuota: Boolean(body.allowOverQuota ?? false),

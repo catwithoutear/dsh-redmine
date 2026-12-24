@@ -70,6 +70,7 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
     const [timerBusy, setTimerBusy] = React.useState(false);
     const mountedRef = React.useRef(true);
     const bootSeqRef = React.useRef(0);
+    const bootAbortRef = React.useRef(null);
     const loadSeqRef = React.useRef(0);
     const loadAbortRef = React.useRef(null);
     const activitiesProjectIdRef = React.useRef(null);
@@ -79,6 +80,14 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
       mountedRef.current = true;
       return () => {
         mountedRef.current = false;
+        if (bootAbortRef.current) {
+          try {
+            bootAbortRef.current.abort();
+          } catch {
+            // ignore
+          }
+          bootAbortRef.current = null;
+        }
         if (loadAbortRef.current) {
           try {
             loadAbortRef.current.abort();
@@ -111,11 +120,22 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
 
     const refreshBootstrapMeta = React.useCallback(async (explicitProjectId = null) => {
       const seq = ++bootSeqRef.current;
+      if (bootAbortRef.current) {
+        try {
+          bootAbortRef.current.abort();
+        } catch {
+          // ignore
+        }
+        bootAbortRef.current = null;
+      }
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      bootAbortRef.current = controller;
       try {
         const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
         const bootRes = await api.getBootstrap({
           project: explicitProjectId || undefined,
           sessionId: !explicitProjectId && sessionId ? sessionId : undefined,
+          signal: controller?.signal,
         });
         if (!mountedRef.current || seq !== bootSeqRef.current || !bootRes) return;
         setBootstrapMeta(bootRes);
@@ -125,22 +145,29 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
         if (bootRes.activeDaySummary?.spentOn) {
           setActiveDayYmd(bootRes.activeDaySummary.spentOn);
         }
-        if (Array.isArray(bootRes.activities) && bootRes.activities.length > 0) {
+        if (Array.isArray(bootRes.activities)) {
           activitiesProjectIdRef.current = Number(bootRes.project?.id || explicitProjectId || 0) || null;
           setActivities(bootRes.activities);
           setTsActivityId((prev) =>
-            bootRes.activities.some((a) => Number(a.id) === Number(prev)) ? prev : bootRes.activities[0].id
+            bootRes.activities.some((a) => Number(a.id) === Number(prev))
+              ? prev
+              : bootRes.activities[0]?.id || 0
           );
         }
       } catch {
-        // ignore transient bootstrap refresh errors
+        // ignore transient or aborted bootstrap refresh errors
+      } finally {
+        if (bootAbortRef.current === controller) {
+          bootAbortRef.current = null;
+        }
       }
     }, [sessionId]);
 
-    // Refresh bootstrap metadata on mount and whenever plugin config saves (keeps banners & capabilities fresh)
+    // Refresh bootstrap metadata and invalidate picker cache whenever session or plugin config changes
     React.useEffect(() => {
+      setPickerIssues([]);
       void refreshBootstrapMeta(detail?.projectId || null);
-    }, [saveRevision, refreshBootstrapMeta]);
+    }, [saveRevision, sessionId, refreshBootstrapMeta]);
 
     const loadIssueAndMrs = React.useCallback(
       async (issueId) => {
@@ -175,10 +202,28 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
           const loadedIssue = detailRes?.issue || null;
           setDetail(loadedIssue);
           const issueProjectId = Number(loadedIssue?.projectId || 0) || null;
+          // Cancel any stale mount/previous-project bootstrap fetch before applying issue-scoped capabilities
+          bootSeqRef.current += 1;
+          if (bootAbortRef.current) {
+            try {
+              bootAbortRef.current.abort();
+            } catch {
+              // ignore
+            }
+            bootAbortRef.current = null;
+          }
           if (loadedIssue?.projectCapabilities && typeof loadedIssue.projectCapabilities.timeTracking === 'boolean') {
             setTimeTrackingEnabled(loadedIssue.projectCapabilities.timeTracking);
           }
-          if (issueProjectId && activitiesProjectIdRef.current !== issueProjectId) {
+          if (Array.isArray(loadedIssue?.projectActivities)) {
+            activitiesProjectIdRef.current = issueProjectId;
+            setActivities(loadedIssue.projectActivities);
+            setTsActivityId((prev) =>
+              loadedIssue.projectActivities.some((a) => Number(a.id) === Number(prev))
+                ? prev
+                : loadedIssue.projectActivities[0]?.id || 0
+            );
+          } else if (issueProjectId && activitiesProjectIdRef.current !== issueProjectId) {
             void refreshBootstrapMeta(issueProjectId);
           }
           const mrsRes = await api
@@ -215,7 +260,11 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
         setPickerLoading(true);
         try {
           const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
-          const res = await api.listIssues({ scope: 'collab', includeClosed: false });
+          const res = await api.listIssues({
+            sessionId: sessionId || undefined,
+            scope: 'collab',
+            includeClosed: false,
+          });
           if (mountedRef.current) {
             setPickerIssues(Array.isArray(res?.issues) ? res.issues.slice(0, 60) : []);
           }
@@ -409,8 +458,13 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
           ],
         });
         if (!mountedRef.current || targetIssueRef.current !== reqIssueId) return;
-        if (Array.isArray(res?.failedEntries) && res.failedEntries.length > 0) {
-          setNoticeMsg(res.failedEntries[0].message || '登记工时未成功');
+        if (Array.isArray(res?.failed) && res.failed.length > 0) {
+          setNoticeMsg(res.failed[0].message || '登记工时未成功');
+        } else if (Array.isArray(res?.potentialDuplicates) && res.potentialDuplicates.length > 0) {
+          const dup = res.potentialDuplicates[0];
+          setNoticeMsg(
+            `当日在 #${reqIssueId} 已存在 ${dup.hours}h 同活动工时 (#${dup.existingTimeEntryId})，如需新增分段工时请前往完整工作台确认。`
+          );
         } else {
           setTsComments('');
           setNoticeMsg(`已登记 ${hrs}h 工时至 #${reqIssueId}（${spentOn}）。`);

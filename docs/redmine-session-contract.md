@@ -98,15 +98,15 @@ When a DSH session has no bound Redmine issue:
 
 ## 3. Cross-Host Read Compatibility (`0.2.3+` / `0.3.0-rc.1` and Legacy)
 
-External consumers should read the projection through `readRedmineSessionProjection(hostOrRegistry, sessionId)` exported by `src/projections.js`, which transparently supports:
+External consumers should import `readRedmineSessionProjection` and the `REDMINE_SESSION_*` constants from the package entry (`import { readRedmineSessionProjection, REDMINE_SESSION_PROJECTION_KEY } from 'dsh-redmine'`), which accepts either a DSH `session` object or a string `sessionId` and transparently supports:
 
-1. **DSH `0.2.3+` / `0.3.0-rc.1` async handle & `getProjections(sessionId)`**:
-   - Reads `sessionProjections.getProjections(sessionId)` (supporting both `Map` and plain object return shapes) for key `'redmineSession'`, or calls `handle.get(sessionId)` on the handle returned by `await ctx.sessionProjections.register(...)`.
-2. **Legacy `stateOf(sessionId, key)` / `getState(sessionId, key)` hosts**:
-   - Falls back to `registry.stateOf(sessionId, 'redmineSession')` or `registry.getState(sessionId, 'redmineSession')`.
-3. **Graceful Normalization**:
-   - Returns `null` if the session has no projection registered or payload is invalid.
-   - Backfills `schemaVersion`, `contractStability`, `instanceBaseUrl`, `projectId`, `issueId`, and `updatedOn` from `boundIssue` if reading a pre-`v0.2.4` snapshot.
+1. **DSH `0.2.3+` / `0.3.0-rc.1` `ctx` or `ctx.sessionProjections.getProjections(session, ['redmineSession'])`**:
+   - Passes the 2-argument call `(sessionOrId, ['redmineSession'])` and unwraps `{ values: { redmineSession: state } }` (as well as `Map` or plain `{ redmineSession: state }` shapes).
+2. **Async `sessionProjections.register()` handle & legacy `stateOf` / `getState` hosts**:
+   - Reads `handle.stateOf(session)` / `registry.stateOf(sessionOrId, 'redmineSession')` / `registry.getState(...)` / `handle.get(sessionId)`.
+3. **Fail-Safe Normalization**:
+   - Wraps every host read in `try/catch` (never throws) and returns `null` when absent or invalid.
+   - Rejects boolean coercion on `issueId` / `projectId` and backfills `schemaVersion`, `contractStability`, `instanceBaseUrl`, `projectId`, `issueId`, and `updatedOn` from `boundIssue` if reading a pre-`v0.2.4` snapshot.
 
 ---
 

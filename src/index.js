@@ -31,7 +31,14 @@ import { HierarchyAggregator } from './domain/hierarchy-aggregator.js';
 import { TimesheetLedger } from './domain/timesheet-ledger.js';
 import { DomainValidationError, TransitionValidator } from './domain/transition-validator.js';
 import { TriageNoteStore } from './domain/triage-note-store.js';
-import { RedmineProjectionService, convertAccumulatedSecToStagedHours } from './projections.js';
+import {
+  REDMINE_SESSION_CONTRACT_STABILITY,
+  REDMINE_SESSION_PROJECTION_KEY,
+  REDMINE_SESSION_SCHEMA_VERSION,
+  RedmineProjectionService,
+  convertAccumulatedSecToStagedHours,
+  readRedmineSessionProjection,
+} from './projections.js';
 import { createRedmineHttpHandler, readJsonBody, registerRoutesWithHost, sendJson } from './routes.js';
 import { RouteSecurityGuard, SecurityRejectionError } from './security.js';
 import { RedmineToolBridge } from './tools.js';
@@ -977,6 +984,10 @@ export {
   RedmineProjectionService,
   RedmineToolBridge,
   convertAccumulatedSecToStagedHours,
+  readRedmineSessionProjection,
+  REDMINE_SESSION_PROJECTION_KEY,
+  REDMINE_SESSION_SCHEMA_VERSION,
+  REDMINE_SESSION_CONTRACT_STABILITY,
 };
 
 export default {

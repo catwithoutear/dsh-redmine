@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import { normalizeRedmineBaseUrl } from '../config.js';
 import {
   DEFAULT_STANDARD_STATUS_CATALOG,
   customFieldKey,
@@ -90,12 +91,18 @@ export class RedmineClient {
   }
 
   updateBaseUrl(nextBaseUrl) {
-    const parsed = new URL(String(nextBaseUrl || '').trim());
-    if (!parsed.pathname.endsWith('/')) parsed.pathname += '/';
-    const normalized = parsed.toString();
+    let normalized;
+    try {
+      normalized = normalizeRedmineBaseUrl(nextBaseUrl, { allowEmpty: false });
+    } catch (err) {
+      throw new RedmineHttpError(err?.message || '非法的 Redmine 服务地址', {
+        statusCode: 400,
+        code: 'INVALID_PARAMS',
+      });
+    }
     if (normalized !== this.baseUrl) {
       this.baseUrl = normalized;
-      this.baseParsed = parsed;
+      this.baseParsed = new URL(normalized);
       this._ensureInstanceCacheBucket();
     }
   }
@@ -166,17 +173,29 @@ export class RedmineClient {
    */
   async resolveProjectRef(explicitProject = null, { fallbackProjectId = 0, fallbackProjectKey = '' } = {}) {
     this._ensureInstanceCacheBucket();
+    const now = this.nowFn();
     const hasExplicit =
-      explicitProject !== undefined && explicitProject !== null && String(explicitProject).trim() !== '';
+      explicitProject !== undefined &&
+      explicitProject !== null &&
+      (typeof explicitProject !== 'string' || explicitProject.trim() !== '');
 
     if (hasExplicit) {
-      if (typeof explicitProject === 'boolean') {
+      if (typeof explicitProject === 'boolean' || (typeof explicitProject !== 'number' && typeof explicitProject !== 'string')) {
         throw new RedmineHttpError(`非法的项目标识参数: ${String(explicitProject)}`, {
           statusCode: 400,
           code: 'INVALID_PARAMS',
         });
       }
+      if (typeof explicitProject === 'number' && (!Number.isInteger(explicitProject) || explicitProject <= 0)) {
+        throw new RedmineHttpError(`非法的项目 ID: ${String(explicitProject)}`, {
+          statusCode: 400,
+          code: 'INVALID_PARAMS',
+        });
+      }
       const rawStr = String(explicitProject).trim();
+      const freshCatalog =
+        this._cachedProjectsList && this._cachedProjectsList.expiresAt > now ? this._cachedProjectsList.value : null;
+
       if (/^\d+$/.test(rawStr)) {
         const num = Number(rawStr);
         if (!Number.isInteger(num) || num <= 0) {
@@ -190,11 +209,17 @@ export class RedmineClient {
         if (defaultId === num && defaultKey) {
           return { id: num, ref: defaultKey, identifier: defaultKey, isDefault: true };
         }
-        const cachedMatch = (this._cachedProjectsList?.value || []).find((p) => Number(p.id) === num);
+        const cachedMatch = (freshCatalog || []).find((p) => Number(p.id) === num);
         const ident = cachedMatch?.identifier || '';
         return { id: num, ref: ident || String(num), identifier: ident, isDefault: defaultId === num };
       }
-      if (!/^[A-Za-z0-9._-]+$/.test(rawStr)) {
+      if (
+        rawStr === '.' ||
+        rawStr === '..' ||
+        rawStr.includes('..') ||
+        rawStr.startsWith('-') ||
+        !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(rawStr)
+      ) {
         throw new RedmineHttpError(`非法的项目标识格式: ${rawStr}`, {
           statusCode: 400,
           code: 'INVALID_PARAMS',
@@ -205,7 +230,7 @@ export class RedmineClient {
       if (defaultKey && defaultKey.toLowerCase() === rawStr.toLowerCase()) {
         return { id: defaultId, ref: defaultKey, identifier: defaultKey, isDefault: true };
       }
-      let catalog = this._cachedProjectsList?.value || null;
+      let catalog = freshCatalog;
       if (!catalog) {
         catalog = await this.listProjects().catch(() => []);
       }
@@ -240,8 +265,8 @@ export class RedmineClient {
   buildUrl(relativePathAndQuery) {
     const rawRel = String(relativePathAndQuery || '');
     const pathPartOnly = rawRel.split('?')[0];
-    if (/%2f|%5c|%2e%2e/i.test(pathPartOnly)) {
-      throw new RedmineHttpError('Upstream Redmine path contains encoded traversal sequence', {
+    if (/%2f|%5c|%2e%2e/i.test(pathPartOnly) || /(?:^|\/)\.\.?(?:\/|$)/.test(pathPartOnly)) {
+      throw new RedmineHttpError('Upstream Redmine path contains traversal sequence', {
         statusCode: 400,
         code: 'SUB_URI_VIOLATION',
       });
@@ -475,9 +500,11 @@ export class RedmineClient {
    * Fetches and caches current authenticated Redmine user, immediately stripping `user.api_key`.
    */
   async getCurrentUser({ forceRefresh = false } = {}) {
+    this._ensureInstanceCacheBucket();
     if (this._cachedCurrentUser && !forceRefresh) {
       return this._cachedCurrentUser;
     }
+    const startEpoch = this._cacheEpoch;
     const { data } = await this.requestJson('users/current.json');
     const u = data?.user;
     if (!u || typeof u.id !== 'number') {
@@ -492,8 +519,10 @@ export class RedmineClient {
       login: String(u.login || ''),
       name: fullName,
     });
-    this._cachedCurrentUser = sanitized;
-    this._knownUserNames.set(sanitized.id, sanitized.name);
+    if (this._cacheEpoch === startEpoch) {
+      this._cachedCurrentUser = sanitized;
+      this._knownUserNames.set(sanitized.id, sanitized.name);
+    }
     return sanitized;
   }
 
@@ -811,10 +840,17 @@ export class RedmineClient {
       allVersions: normalized,
     };
     if (this._cacheEpoch === startEpoch) {
-      this._versionsCache.set(cacheKey, {
+      const entry = {
         expiresAt: this.nowFn() + this.config.cacheTtlMs,
         value: result,
-      });
+      };
+      this._versionsCache.set(cacheKey, entry);
+      if (resolved.id > 0) {
+        this._versionsCache.set(this._projectCacheKey(resolved.id), entry);
+      }
+      if (resolved.identifier) {
+        this._versionsCache.set(this._projectCacheKey(resolved.identifier), entry);
+      }
     }
     return result;
   }
@@ -830,10 +866,12 @@ export class RedmineClient {
    * statuses only if upstream returns 403/404 or fails.
    */
   async getIssueStatuses({ forceRefresh = false } = {}) {
+    this._ensureInstanceCacheBucket();
     const now = this.nowFn();
     if (this._cachedStatuses && this._cachedStatuses.expiresAt > now && !forceRefresh) {
       return this._cachedStatuses.value;
     }
+    const startEpoch = this._cacheEpoch;
     try {
       const { data } = await this.requestJson('issue_statuses.json');
       const rawStatuses = Array.isArray(data?.issue_statuses) ? data.issue_statuses : null;
@@ -854,11 +892,13 @@ export class RedmineClient {
           byId.set(sid, dto);
         }
         if (normalized.length > 0) {
-          this._cachedStatuses = {
-            expiresAt: this.nowFn() + this.config.cacheTtlMs,
-            value: normalized,
-            byId,
-          };
+          if (this._cacheEpoch === startEpoch) {
+            this._cachedStatuses = {
+              expiresAt: this.nowFn() + this.config.cacheTtlMs,
+              value: normalized,
+              byId,
+            };
+          }
           return normalized;
         }
       }
@@ -866,11 +906,13 @@ export class RedmineClient {
       // Graceful fallback to standard Redmine default status catalog
     }
     const fallback = DEFAULT_STANDARD_STATUS_CATALOG.map(toPublicStatusDto);
-    this._cachedStatuses = {
-      expiresAt: this.nowFn() + this.config.cacheTtlMs,
-      value: fallback,
-      byId: new Map(fallback.map((dto) => [dto.id, dto])),
-    };
+    if (this._cacheEpoch === startEpoch) {
+      this._cachedStatuses = {
+        expiresAt: this.nowFn() + this.config.cacheTtlMs,
+        value: fallback,
+        byId: new Map(fallback.map((dto) => [dto.id, dto])),
+      };
+    }
     return fallback;
   }
 
