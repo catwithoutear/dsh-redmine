@@ -1,5 +1,17 @@
-import crypto from 'node:crypto';
-import { sanitizeAttachmentFilename } from './scutech-redmine-client.js';
+import { sanitizeAttachmentFilename } from './redmine-client.js';
+import {
+  escapeHtml,
+  unescapeHtmlEntities,
+  escapeRedmineCodeBlock,
+  OpaqueRegions,
+} from './rich-text-utils.js';
+import {
+  detectRichTextFormat,
+  markdownToDualFormatPlainText,
+  renderMarkdownToSafeHtml,
+} from './markdown-renderer.js';
+
+export { escapeHtml, unescapeHtmlEntities, escapeRedmineCodeBlock, OpaqueRegions };
 
 const ALLOWED_KROKI_TYPES = new Set(['mermaid', 'plantuml', 'graphviz', 'dot', 'ditaa']);
 // Null-prototype dictionary prevents prototype-chain lookups (`toString`, `constructor`, `__proto__`)
@@ -68,74 +80,6 @@ const INLINE_DEL_RE =
   /(?<=^|[\s([{"'（【「《，。；：、>;])(?<!-)-([^\s-](?:[^-\n]*?[^\s-])?)-(?!-)(?=$|[\s.,;:!?)\]}"'）】」》，。；：、<&])/g;
 const INLINE_INS_RE =
   /(?<=^|[\s([{"'（【「《，。；：、>;])(?<!\+)\+([^\s+](?:[^+\n]*?[^\s+])?)\+(?!\+)(?=$|[\s.,;:!?)\]}"'）】」》，。；：、<&])/g;
-
-export function escapeHtml(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-export function unescapeHtmlEntities(str) {
-  return String(str ?? '')
-    .replace(/&#123;/g, '{')
-    .replace(/&#125;/g, '}')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&amp;/g, '&');
-}
-
-/**
- * Escapes `<pre><code>` block content following Scutech dbackup2 `obsidian-to-redmine-textile.lua` rules.
- */
-export function escapeRedmineCodeBlock(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/\{/g, '&#123;')
-    .replace(/\}/g, '&#125;');
-}
-
-/**
- * 128-bit cryptographic nonce opaque region store.
- * Strips null bytes up front and restores tokens in reverse order using function replacers
- * `() => original` so `$&`, `$$`, `$'`, and `` $` `` inside C++/Shell/Regex code are never corrupted.
- */
-export class OpaqueRegions {
-  constructor() {
-    this.nonce = crypto.randomBytes(16).toString('hex');
-    /** @type {Array<{ token: string, text: string }>} */
-    this.entries = [];
-  }
-
-  static sanitizeInput(raw) {
-    return String(raw ?? '').replace(/\u0000/g, '');
-  }
-
-  hide(text) {
-    const idx = this.entries.length;
-    const token = `\u0000OPAQUE${this.nonce}X${idx}\u0000`;
-    this.entries.push({ token, text: String(text) });
-    return token;
-  }
-
-  restore(transformed) {
-    let out = String(transformed);
-    for (let i = this.entries.length - 1; i >= 0; i -= 1) {
-      const { token, text } = this.entries[i];
-      const pos = out.indexOf(token);
-      if (pos !== -1) {
-        out = out.replace(token, () => text);
-      }
-    }
-    return out;
-  }
-}
 
 function isMarkdownTableSeparator(line) {
   const trimmed = line.trim();
@@ -497,7 +441,7 @@ export class TextileMacroCodec {
   }
 
   /**
-   * Converts Markdown (or mixed Markdown + Scutech Textile macros) into clean Scutech Redmine Textile.
+   * Converts Markdown (or mixed Markdown + Redmine Textile macros) into clean Redmine Textile.
    */
   markdownToTextile(rawMarkdown, { appendAiNote = false } = {}) {
     const cleanInput = OpaqueRegions.sanitizeInput(rawMarkdown).replace(/\r\n/g, '\n');
@@ -727,7 +671,7 @@ export class TextileMacroCodec {
   }
 
   /**
-   * Renders Scutech Redmine Textile into sanitized, XSS-safe HTML:
+   * Renders Redmine Textile into sanitized, XSS-safe HTML:
    * - Phase 1: Freeze `<pre><code>`, `<pre>`, `{{kroki(...)}}`, then single-line `<code>` blocks FIRST
    *   (tracking Phase-1 block tokens separately from inline tokens).
    * - Phase 2: Escape ALL remaining raw HTML characters (`<`, `>`, `&`, `"`, `'`) to guarantee zero XSS.
@@ -1101,11 +1045,86 @@ export class TextileMacroCodec {
     };
   }
 
-  async previewMarkdown(markdown, { appendAiNote = false, attachments = [] } = {}) {
+  /**
+   * Read-path dispatcher supporting `format: 'auto' | 'textile' | 'markdown'`.
+   */
+  async renderRichText(rawText, { format = 'auto', attachments = [] } = {}) {
+    const mode = String(format || 'auto').trim().toLowerCase();
+    if (mode === 'markdown') {
+      return await renderMarkdownToSafeHtml(rawText, { attachments });
+    }
+    if (mode === 'textile') {
+      return await this.renderTextileToSafeHtml(rawText, { attachments });
+    }
+    const detected = detectRichTextFormat(rawText);
+    if (detected === 'markdown') {
+      return await renderMarkdownToSafeHtml(rawText, { attachments });
+    }
+    return await this.renderTextileToSafeHtml(rawText, { attachments });
+  }
+
+  /**
+   * Write-path formatter: NEVER sniffs single issue content.
+   * Strictly follows explicit `textFormatting` (`'textile'` | `'markdown'`), and emits dual-format-compatible
+   * plain text with a configuration hint when `textFormatting` is still `'auto'`.
+   */
+  formatOutgoingText(rawMarkdown, { textFormatting = 'auto', appendAiNote = false } = {}) {
+    const mode = String(textFormatting || 'auto').trim().toLowerCase();
+    if (mode === 'textile') {
+      return {
+        text: this.markdownToTextile(rawMarkdown, { appendAiNote }),
+        formatUsed: 'textile',
+        formatWarning: '',
+      };
+    }
+    if (mode === 'markdown') {
+      const clean = OpaqueRegions.sanitizeInput(rawMarkdown).replace(/\r\n?/g, '\n').trim();
+      const text = appendAiNote && clean ? `${clean}\n\n---\n_由 AI 辅助整理_` : clean;
+      return {
+        text,
+        formatUsed: 'markdown',
+        formatWarning: '',
+      };
+    }
+    return {
+      text: markdownToDualFormatPlainText(rawMarkdown, { appendAiNote }),
+      formatUsed: 'plain',
+      formatWarning:
+        '当前正文格式为自动识别（auto），写路径已回退为双格式兼容纯文本以防语法错乱；建议在设置页或 Profile 中显式配置 textile 或 markdown。',
+    };
+  }
+
+  async previewMarkdown(markdown, { appendAiNote = false, attachments = [], textFormatting = 'textile' } = {}) {
+    const mode = String(textFormatting || 'textile').trim().toLowerCase();
+    if (mode === 'markdown') {
+      const formatted = this.formatOutgoingText(markdown, { textFormatting: 'markdown', appendAiNote });
+      const { renderedHtml, krokiFallbackBlocks } = await renderMarkdownToSafeHtml(formatted.text, { attachments });
+      return {
+        textile: formatted.text,
+        formattedText: formatted.text,
+        formatUsed: 'markdown',
+        renderedHtml,
+        krokiFallbackBlocks,
+      };
+    }
+    if (mode === 'auto') {
+      const formatted = this.formatOutgoingText(markdown, { textFormatting: 'auto', appendAiNote });
+      const renderedHtml = `<p class="redmine-p">${escapeHtml(formatted.text).replace(/\n/g, '<br />')}</p>`;
+      return {
+        textile: formatted.text,
+        formattedText: formatted.text,
+        formatUsed: 'plain',
+        formatWarning: formatted.formatWarning,
+        renderedHtml,
+        krokiFallbackBlocks: [],
+      };
+    }
     const textile = this.markdownToTextile(markdown, { appendAiNote });
     const { renderedHtml, krokiFallbackBlocks } = await this.renderTextileToSafeHtml(textile, { attachments });
     return {
       textile,
+      formattedText: textile,
+      formatUsed: 'textile',
       renderedHtml,
       krokiFallbackBlocks,
     };

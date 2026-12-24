@@ -12,6 +12,7 @@ import {
 } from './filter-menus.js';
 import {
   renderUnconfiguredStageMarkup,
+  renderProjectPickerStageMarkup,
   renderEmptyScopeStageMarkup,
 } from './board-views.js';
 import {
@@ -32,7 +33,7 @@ export function ensureWorkbenchShell(wb) {
         <div class="rm-toolbar" role="navigation" aria-label="Redmine 工作台顶栏">
           <div class="rm-toolbar-row">
             <div class="rm-group">
-              <strong>DBackup 任务工作台</strong>
+              <strong>Redmine 任务工作台</strong>
               <div class="rm-group" role="tablist" aria-label="视图模式" data-region="view-tabs"></div>
             </div>
             <div class="rm-group">
@@ -213,15 +214,20 @@ export function renderToolbarStatsDom(wb, metrics = null) {
   if (!statsEl) return;
   const derived = metrics || wb._deriveDisplayMetrics();
   const daySummary = wb.state.bootstrap?.activeDaySummary;
+  const timeTrackingEnabled = wb.state.bootstrap?.capabilities?.timeTracking !== false;
   const progressLabel =
     wb.state.scope === 'sole' || wb.state.scope === 'collab' ? '完成进度' : '当前范围已结单';
   statsEl.innerHTML = `
       ${wb.state.isLoadingIssues ? `<span class="rm-loading-badge" role="status" aria-live="polite">加载中...</span>` : ''}
       <span class="rm-code">${progressLabel} ${derived.sprintProgress.doneCount}/${derived.sprintProgress.totalCount}</span>
-      ${daySummary ? `<span class="rm-code">今日工时 ${daySummary.loggedHours}h / ${daySummary.quotaHours}h</span>` : ''}
-      <button type="button" class="rm-btn" data-action="open-timesheet-modal">
+      ${timeTrackingEnabled && daySummary ? `<span class="rm-code">今日工时 ${daySummary.loggedHours}h / ${daySummary.quotaHours}h</span>` : ''}
+      ${
+        timeTrackingEnabled
+          ? `<button type="button" class="rm-btn" data-action="open-timesheet-modal">
         待提交工时 (${wb.state.stagedTimesheet.length})
-      </button>
+      </button>`
+          : ''
+      }
     `;
 }
 
@@ -248,6 +254,39 @@ export function renderBannerDom(wb) {
   const bannerEl = wb.mountEl.querySelector('[data-region="banner"]');
   if (!bannerEl) return;
   const parts = [];
+  const pg = wb.state.bootstrap?.profileGuard;
+  if (pg?.writeBlocked) {
+    const canAckDrift = Boolean(pg.driftFingerprint && !pg.failClosed && !pg.instanceUrlMismatch);
+    parts.push(
+      `<div class="rm-banner-bar" data-tone="danger" role="alert">
+        <span>${escapeHtml(pg.blockMessage || '自定义 Profile 防漂移护栏已阻断写入操作，请前往设置页检查 Profile。')}</span>
+        ${
+          canAckDrift
+            ? `<button type="button" class="rm-btn" style="margin-left: 10px" data-action="ack-profile-drift" data-drift-fp="${escapeHtml(pg.driftFingerprint)}">确认本会话继续使用</button>`
+            : ''
+        }
+        ${
+          wb.onOpenSettings
+            ? '<button type="button" class="rm-btn" style="margin-left: 8px" data-action="open-redmine-settings">检查 Profile 设置</button>'
+            : ''
+        }
+      </div>`
+    );
+  }
+  const onboarding = wb.state.bootstrap?.onboarding;
+  if (onboarding?.showProfileUpgradeBanner && !wb.state.onboardingDismissed) {
+    parts.push(
+      `<div class="rm-banner-bar" role="status" data-role="profile-onboarding-banner">
+        <span>当前正以标准 Redmine 模式运行；如需启用团队自定义字段、分支检查或公共工时预设，可运行探针生成并导入自定义 Profile。</span>
+        ${
+          wb.onOpenSettings
+            ? '<button type="button" class="rm-btn" style="margin-left: 8px" data-action="open-redmine-settings">前往导入 Profile</button>'
+            : ''
+        }
+        <button type="button" class="rm-btn" style="margin-left: 8px" data-action="dismiss-onboarding-banner">知道了</button>
+      </div>`
+    );
+  }
   if (wb.state.loadErrorMessage) {
     parts.push(`<div class="rm-banner-bar" data-tone="danger" role="alert">${escapeHtml(wb.state.loadErrorMessage)}</div>`);
   }
@@ -297,6 +336,11 @@ export function renderMainStageDom(wb, metrics = null) {
 
   if (wb.state.bootstrap?.configured === false) {
     mainEl.innerHTML = renderUnconfiguredStageMarkup(wb.state.bootstrap, Boolean(wb.onOpenSettings));
+    return;
+  }
+
+  if (wb.state.bootstrap?.projectConfigured === false) {
+    mainEl.innerHTML = renderProjectPickerStageMarkup(wb.state.bootstrap, Boolean(wb.onOpenSettings));
     return;
   }
 

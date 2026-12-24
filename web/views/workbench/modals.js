@@ -19,6 +19,21 @@ export function renderWorkbenchModalMarkup(state) {
                 <label for="rm-missing-${escapeHtml(f.key)}" style="font-size: 13px; font-weight: 600">${escapeHtml(f.label)}</label>
                 <input id="rm-missing-${escapeHtml(f.key)}" type="text" class="rm-input" data-missing-key="${escapeHtml(f.key)}" value="${escapeHtml(m.values[f.key] ?? '')}" />
                 ${
+                  Array.isArray(f.options) && f.options.length > 0
+                    ? `<div class="rm-group" style="flex-wrap: wrap">
+                        ${f.options
+                          .slice(0, 12)
+                          .map(
+                            (opt) => `
+                          <button type="button" class="rm-btn" data-action="apply-field-suggestion" data-missing-key="${escapeHtml(f.key)}" data-suggestion="${escapeHtml(opt)}">
+                            ${escapeHtml(opt)}
+                          </button>`
+                          )
+                          .join('')}
+                      </div>`
+                    : ''
+                }
+                ${
                   f.suggestion
                     ? `<div>
                         <button type="button" class="rm-btn" data-action="apply-field-suggestion" data-missing-key="${escapeHtml(f.key)}" data-suggestion="${escapeHtml(f.suggestion)}">
@@ -46,7 +61,9 @@ export function renderWorkbenchModalMarkup(state) {
         <div class="rm-modal-backdrop" role="presentation">
           <div class="rm-modal" role="dialog" aria-modal="true" aria-labelledby="rm-ts-title" data-role="active-modal">
             <h2 id="rm-ts-title" style="margin: 0; font-size: 16px">待提交工时确认（创建后不可修改或删除）</h2>
-            <div>
+            ${
+              presets.length > 0
+                ? `<div>
               <div style="font-size: 12px; color: var(--rm-text-secondary); margin-bottom: 6px">常用公共事项快捷添加：</div>
               <div class="rm-group" style="flex-wrap: wrap">
                 ${presets
@@ -58,7 +75,9 @@ export function renderWorkbenchModalMarkup(state) {
                   )
                   .join('')}
               </div>
-            </div>
+            </div>`
+                : ''
+            }
 
             <div style="display: flex; flex-direction: column; gap: 8px">
               ${

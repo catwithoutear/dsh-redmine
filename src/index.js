@@ -5,7 +5,7 @@ import {
   checkForUpdate,
   readLocalPluginVersion,
 } from './adapters/plugin-updater.js';
-import { ScutechRedmineClient } from './adapters/scutech-redmine-client.js';
+import { RedmineClient } from './adapters/redmine-client.js';
 import { TextileMacroCodec } from './adapters/textile-macro-codec.js';
 import {
   buildSchemasteryConfig,
@@ -16,14 +16,16 @@ import {
   unwrapVolatile,
 } from './config.js';
 import {
-  CONTAINER_ISSUE_PRESETS,
-  DBACKUP2_TRACKERS,
-  SCUTECH_STATUS_CATALOG,
-  VERIFIED_ACTIVITIES,
-  formatShanghaiDate,
+  DEFAULT_STANDARD_STATUS_CATALOG,
+  formatDateInTimezone,
   parseIsoDateStrict,
   toPublicStatusDto,
 } from './constants.js';
+import {
+  DEFAULT_STANDARD_PROFILE,
+  evaluateProfileGuard,
+  loadEnvProfileSync,
+} from './profile.js';
 import { DomainGuardrailService } from './domain/guardrail-service.js';
 import { HierarchyAggregator } from './domain/hierarchy-aggregator.js';
 import { TimesheetLedger } from './domain/timesheet-ledger.js';
@@ -48,11 +50,16 @@ export const Config = buildSchemasteryConfig(resolveHostSchemastery());
  * Used both by Cordis `apply(ctx, config)` inside DSH 0.3.x and by `node:test` integration suites.
  */
 export function createRedminePluginRuntime(rawConfig, options = {}) {
-  const config = normalizePluginConfig(rawConfig);
+  const config =
+    options.preNormalizedConfig ||
+    normalizePluginConfig(rawConfig, {
+      envProfileState: options.envProfileState ?? null,
+      envProfilePath: options.envProfilePath,
+    });
   const nowFn = options.nowFn || (() => Date.now());
   const fetchImpl = options.fetchImpl || globalThis.fetch;
 
-  const client = new ScutechRedmineClient(config, { fetchImpl, nowFn });
+  const client = new RedmineClient(config, { fetchImpl, nowFn });
   const codec = new TextileMacroCodec({
     krokiBaseUrl: config.krokiBaseUrl,
     fetchImpl: options.krokiFetchImpl || fetchImpl,
@@ -97,6 +104,7 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
     securityGuard,
     credentialActions: options.credentialActions || null,
     updaterActions: options.updaterActions || null,
+    profileActions: options.profileActions || null,
     forgeBridge,
     resolveSessionObject: options.resolveSessionObject || null,
     getSecretsToScrub: options.getSecretsToScrub || null,
@@ -135,32 +143,85 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
 }
 
 function buildUnconfiguredBootstrap(config, errorMsg, nowMs, liveMeta = {}) {
-  const spentOn = formatShanghaiDate(nowMs);
+  const tz = config?.timezone || '';
+  const spentOn = formatDateInTimezone(nowMs, tz);
   const parsed = parseIsoDateStrict(spentOn);
-  const weekday = parsed.valid ? new Date(Date.UTC(parsed.year, parsed.month - 1, parsed.day)).getUTCDay() : 1;
+  const weekday = parsed.valid ? parsed.weekdayIndex : 1;
   const weekdayLabels = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-  const quotaHours = weekday === 5 ? 6.0 : weekday === 0 || weekday === 6 ? 0.0 : 8.0;
+  const quotaHours =
+    weekday === 5
+      ? (config?.dailyQuota?.fridayHours ?? 8.0)
+      : weekday === 0 || weekday === 6
+        ? (config?.dailyQuota?.weekendHours ?? 0.0)
+        : (config?.dailyQuota?.monToThuHours ?? 8.0);
+  const hasBaseUrl = Boolean(config?.baseUrl);
+  const hasApiKey = Boolean(config?.apiKey || liveMeta?.credentialStorage?.hasStoredRecord);
+  const profileSource = config?.profileState?.source || 'builtin-default';
+  const profileGuard = evaluateProfileGuard({
+    profileState: {
+      ...(config?.profileState || {
+        source: 'builtin-default',
+        locked: false,
+        envPath: '',
+        valid: true,
+        failClosed: false,
+        error: '',
+      }),
+      profile: config?.profile || DEFAULT_STANDARD_PROFILE,
+    },
+    configBaseUrl: config?.baseUrl || '',
+  });
+
+  let defaultMsg =
+    '尚未配置 Redmine 服务地址与 API 密钥，请在 DSH「设置 → Redmine 工作台」中填写 baseUrl 与 API 密钥（或配置 REDMINE_BASE_URL / REDMINE_API_KEY 环境变量）。';
+  if (hasApiKey && !hasBaseUrl) {
+    defaultMsg =
+      '已检测到本机保存的 Redmine API 密钥，但尚未配置 Redmine 服务地址（baseUrl）。请在 DSH「设置 → Redmine 工作台」填写 baseUrl（升级自旧版的用户请同步导入或生成自定义 Profile）。';
+  } else if (hasBaseUrl && !hasApiKey) {
+    defaultMsg =
+      '尚未配置 Redmine API 密钥，请在 DSH「设置 → Redmine 工作台」中填写 API 密钥（将保存在本机 DSH 凭据存储，或配置 REDMINE_API_KEY 环境变量）。';
+  }
+
   return {
     configured: false,
-    configSource: 'none',
-    configMessage:
-      errorMsg ||
-      '尚未配置 Redmine API 密钥，请在 DSH「设置 → Redmine 工作台」中填写 API 密钥（将保存在本机 DSH 凭据存储，或配置 REDMINE_API_KEY 环境变量）。',
+    projectConfigured: Boolean(config?.projectConfigured),
+    configSource: config?.configSource || 'none',
+    configMessage: errorMsg || defaultMsg,
     baseUrl: config?.baseUrl || '',
     theme: config?.theme || 'auto',
+    timezone: tz,
+    textFormatting: config?.textFormatting || 'auto',
     autoRefreshMinutes: liveMeta.autoRefreshMinutes ?? config?.autoRefreshMinutes ?? 5,
     desktopNotifications: liveMeta.desktopNotifications ?? Boolean(config?.desktopNotifications),
     ...(liveMeta.pluginVersion ? { pluginVersion: liveMeta.pluginVersion } : {}),
     ...(liveMeta.credentialStorage ? { credentialStorage: liveMeta.credentialStorage } : {}),
-    defaultProjectId: config?.defaultProjectId || 13,
-    defaultProjectKey: config?.defaultProjectKey || 'dbackup2',
+    defaultProjectId: config?.defaultProjectId || 0,
+    defaultProjectKey: config?.defaultProjectKey || '',
     currentUser: null,
     openVersions: [],
     archivedVersionsCount: 0,
-    trackers: [...DBACKUP2_TRACKERS],
-    statuses: SCUTECH_STATUS_CATALOG.map(toPublicStatusDto),
-    activities: [...VERIFIED_ACTIVITIES],
-    containerIssues: [...CONTAINER_ISSUE_PRESETS],
+    trackers: [],
+    statuses: DEFAULT_STANDARD_STATUS_CATALOG.map(toPublicStatusDto),
+    activities: [],
+    enabledModules: null,
+    capabilities: {
+      timeTracking: false,
+      hasBranchField: false,
+      hasMultiAssigneeField: false,
+      hasTestSubissueTemplate: false,
+    },
+    containerIssues: [],
+    profileGuard,
+    onboarding: {
+      showProfileUpgradeBanner: Boolean(
+        (hasBaseUrl && profileSource === 'builtin-default') ||
+          (hasApiKey && (!hasBaseUrl || profileSource === 'builtin-default'))
+      ),
+      missingBaseUrl: !hasBaseUrl,
+      projectConfigured: Boolean(config?.projectConfigured),
+      profileSource,
+      probeHintCommand: 'node scripts/probe-redmine-instance.mjs --base-url <REDMINE_URL> --project <PROJECT_ID> --emit-profile',
+    },
     activeDaySummary: {
       spentOn,
       weekdayLabel: weekdayLabels[weekday] || '周一',
@@ -180,6 +241,7 @@ function createUnconfiguredHttpHandler({
   getSecretsToScrub,
   credentialActions,
   updaterActions,
+  profileActions,
   webRootDir,
 }) {
   // Reuse the static workbench handler from routes.js via a minimal placeholder runtime config
@@ -288,6 +350,37 @@ function createUnconfiguredHttpHandler({
           );
           return true;
         }
+      }
+
+      if (parsedUrl.pathname === '/api/redmine/profile' && method === 'GET') {
+        const live = getLiveState();
+        const guard = evaluateProfileGuard({
+          profileState: {
+            ...(live.config?.profileState || {
+              source: 'builtin-default',
+              locked: false,
+              envPath: '',
+              valid: true,
+              failClosed: false,
+              error: '',
+            }),
+            profile: live.config?.profile || DEFAULT_STANDARD_PROFILE,
+          },
+          configBaseUrl: live.config?.baseUrl || '',
+        });
+        sendJson(
+          res,
+          200,
+          { profile: live.config?.profile || DEFAULT_STANDARD_PROFILE, ...guard },
+          collectSecrets(reqSecrets)
+        );
+        return true;
+      }
+
+      if (parsedUrl.pathname === '/api/redmine/profile/reload' && method === 'POST' && profileActions) {
+        const reloaded = await profileActions.reloadEnvProfile();
+        sendJson(res, 200, reloaded, collectSecrets(reqSecrets));
+        return true;
       }
 
       const bindingMatch = /^\/api\/redmine\/sessions\/([^/]+)\/binding$/.exec(parsedUrl.pathname);
@@ -472,6 +565,7 @@ export async function apply(ctx, rawConfig = {}) {
 
   let activeRuntime = null;
   let activeFingerprint = null;
+  let cachedEnvProfileState = loadEnvProfileSync();
   let liveTheme = 'auto';
   let liveAutoRefreshMinutes = 5;
   let liveDesktopNotifications = false;
@@ -575,6 +669,35 @@ export async function apply(ctx, rawConfig = {}) {
     },
   };
 
+  const profileActions = {
+    reloadEnvProfile: async () => {
+      cachedEnvProfileState = loadEnvProfileSync();
+      ensureLiveRuntime();
+      if (activeRuntime) {
+        return { reloaded: true, ...activeRuntime.guardrails.getProfileStatus() };
+      }
+      const live = tryReadLiveConfig(rawConfig, {
+        resolvedCredential: credentialState,
+        envProfileState: cachedEnvProfileState,
+      });
+      const guard = evaluateProfileGuard({
+        profileState: {
+          ...(live.config?.profileState || {
+            source: 'builtin-default',
+            locked: false,
+            envPath: '',
+            valid: true,
+            failClosed: false,
+            error: '',
+          }),
+          profile: live.config?.profile || DEFAULT_STANDARD_PROFILE,
+        },
+        configBaseUrl: live.config?.baseUrl || '',
+      });
+      return { reloaded: true, profile: live.config?.profile || DEFAULT_STANDARD_PROFILE, ...guard };
+    },
+  };
+
   const ensureLiveRuntime = () => {
     if (isDisposed) {
       if (activeRuntime) {
@@ -584,7 +707,10 @@ export async function apply(ctx, rawConfig = {}) {
       }
       return { runtime: null, live: { ok: false, configured: false, error: '插件已卸载' } };
     }
-    const live = tryReadLiveConfig(rawConfig, { resolvedCredential: credentialState });
+    const live = tryReadLiveConfig(rawConfig, {
+      resolvedCredential: credentialState,
+      envProfileState: cachedEnvProfileState,
+    });
     if (live.ok && live.config) {
       liveTheme = live.config.theme || 'auto';
       liveAutoRefreshMinutes = live.config.autoRefreshMinutes ?? 5;
@@ -603,6 +729,8 @@ export async function apply(ctx, rawConfig = {}) {
     if (!activeRuntime || activeFingerprint !== live.fingerprint) {
       if (activeRuntime) activeRuntime.dispose();
       activeRuntime = createRedminePluginRuntime(live.config, {
+        preNormalizedConfig: live.config,
+        envProfileState: cachedEnvProfileState,
         resolveSession,
         resolveSessionObject: resolveRawSession,
         resolveWorkspaceRoot: resolveWorkspaceForAgent,
@@ -614,9 +742,9 @@ export async function apply(ctx, rawConfig = {}) {
         getSecretsToScrub: getActiveSecrets,
         credentialActions,
         updaterActions,
+        profileActions,
       });
       activeFingerprint = live.fingerprint;
-      // Prime currentUser cache asynchronously (non-blocking if intranet VPN is temporarily offline)
       activeRuntime.client.getCurrentUser().catch(() => {});
     }
     return { runtime: activeRuntime, live };
@@ -625,11 +753,16 @@ export async function apply(ctx, rawConfig = {}) {
   const unconfiguredHttpHandler = createUnconfiguredHttpHandler({
     securityGuard,
     projections: sharedProjections,
-    getLiveState: () => tryReadLiveConfig(rawConfig, { resolvedCredential: credentialState }),
+    getLiveState: () =>
+      tryReadLiveConfig(rawConfig, {
+        resolvedCredential: credentialState,
+        envProfileState: cachedEnvProfileState,
+      }),
     getLiveMeta,
     getSecretsToScrub: getActiveSecrets,
     credentialActions,
     updaterActions,
+    profileActions,
   });
 
   const liveHttpHandler = async (req, res) => {
@@ -832,7 +965,7 @@ export async function apply(ctx, rawConfig = {}) {
 }
 
 export {
-  ScutechRedmineClient,
+  RedmineClient,
   RedmineForgeBridge,
   TextileMacroCodec,
   HierarchyAggregator,

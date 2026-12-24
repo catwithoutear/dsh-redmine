@@ -1,15 +1,20 @@
 import http from 'node:http';
 import https from 'node:https';
 import {
-  CUSTOM_FIELD_CATALOG,
-  DBACKUP2_TRACKERS,
-  SCUTECH_STATUS_CATALOG,
+  DEFAULT_STANDARD_STATUS_CATALOG,
+  customFieldKey,
   getActivityNameById,
   getStatusMetadataById,
   isIssueStatusResolvedOrClosed,
   scrubSecretFromText,
   toPublicStatusDto,
 } from '../constants.js';
+import {
+  DEFAULT_STANDARD_PROFILE,
+  getBranchFieldId,
+  getFieldMetaById,
+  getMultiAssigneeFieldId,
+} from '../profile.js';
 
 export class RedmineHttpError extends Error {
   constructor(message, { statusCode = 502, code = 'UPSTREAM_ERROR', upstreamErrors = [] } = {}) {
@@ -25,30 +30,33 @@ export class RedmineHttpError extends Error {
  * Sanitizes an attachment filename for query parameters and RFC 5987 Content-Disposition headers.
  */
 export function sanitizeAttachmentFilename(rawFilename) {
-  const base = String(rawFilename || 'attachment.bin')
-    .replace(/\\/g, '/')
-    .split('/')
-    .pop() || 'attachment.bin';
-  const cleaned = base
-    .replace(/[\u0000-\u001f\u007f"\\]/g, '_')
-    .trim();
+  const base =
+    String(rawFilename || 'attachment.bin')
+      .replace(/\\/g, '/')
+      .split('/')
+      .pop() || 'attachment.bin';
+  const cleaned = base.replace(/[\u0000-\u001f\u007f"\\]/g, '_').trim();
   return cleaned || 'attachment.bin';
 }
 
 export function buildSafeContentDisposition(rawFilename) {
   const safeName = sanitizeAttachmentFilename(rawFilename);
   const asciiFallback = safeName.replace(/[^\x20-\x7e]/g, '_').replace(/[";\\]/g, '_');
-  const encodedUtf8 = encodeURIComponent(safeName).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  const encodedUtf8 = encodeURIComponent(safeName).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
 }
 
-export class ScutechRedmineClient {
+export class RedmineClient {
   /**
    * @param {import('../types.js').RedminePluginConfig} config
    * @param {{ fetchImpl?: typeof fetch, nowFn?: () => number }} [deps]
    */
   constructor(config, deps = {}) {
     this.config = config;
+    this.profile = config?.profile || DEFAULT_STANDARD_PROFILE;
     this.baseUrl = config.baseUrl;
     this.baseParsed = new URL(config.baseUrl);
     this.fetchImpl = deps.fetchImpl || globalThis.fetch;
@@ -57,11 +65,16 @@ export class ScutechRedmineClient {
     this._cachedCurrentUser = null;
     this._cachedVersions = null;
     this._cachedStatuses = null; // { expiresAt, value: StatusDto[], byId: Map<number, StatusDto> }
+    this._cachedProjectMeta = null; // { expiresAt, value }
+    this._cachedProjectsList = null; // { expiresAt, value }
+    this._cachedGlobalActivities = null; // { expiresAt, value }
     this._sprintPoolCache = new Map(); // cacheKey -> { expiresAt, value }
     this._inFlightPools = new Map(); // cacheKey -> Promise
     this._issueByIdCache = new Map(); // numericIssueId -> { expiresAt, raw }
     this._cacheEpoch = 0;
     this._knownUserNames = new Map(); // numericUserId -> displayName
+    this._observedCustomFields = new Map(); // numericFieldId -> trimmed raw name
+    this._resolvedProjectNumericId = Number(config.defaultProjectId) > 0 ? Number(config.defaultProjectId) : 0;
   }
 
   invalidateCaches({ includeMetadata = false } = {}) {
@@ -72,6 +85,9 @@ export class ScutechRedmineClient {
     this._cachedVersions = null;
     if (includeMetadata) {
       this._cachedStatuses = null;
+      this._cachedProjectMeta = null;
+      this._cachedProjectsList = null;
+      this._cachedGlobalActivities = null;
     }
   }
 
@@ -79,6 +95,21 @@ export class ScutechRedmineClient {
     if (userObj && typeof userObj.id === 'number' && typeof userObj.name === 'string' && userObj.name.trim()) {
       this._knownUserNames.set(userObj.id, userObj.name.trim());
     }
+  }
+
+  rememberCustomFieldMeta(fields) {
+    if (!Array.isArray(fields)) return;
+    for (const f of fields) {
+      const id = Number(f?.id);
+      const name = typeof f?.name === 'string' ? f.name.trim() : '';
+      if (Number.isInteger(id) && id > 0 && name) {
+        this._observedCustomFields.set(id, name);
+      }
+    }
+  }
+
+  getObservedCustomFieldsMap() {
+    return this._observedCustomFields;
   }
 
   resolveUserName(userId) {
@@ -89,8 +120,19 @@ export class ScutechRedmineClient {
     return this._knownUserNames.get(id) || `协作成员 #${id}`;
   }
 
+  _requireProjectRef() {
+    const id = Number(this._resolvedProjectNumericId || this.config.defaultProjectId || 0);
+    const key = String(this.config.defaultProjectKey || '').trim();
+    if (id > 0) return { id, ref: key || String(id) };
+    if (key) return { id: 0, ref: key };
+    throw new RedmineHttpError('尚未选定默认 Redmine 项目，请先在工作台首屏或设置页选择项目。', {
+      statusCode: 400,
+      code: 'PROJECT_NOT_CONFIGURED',
+    });
+  }
+
   /**
-   * Strictly constructs a sub-URI-preserving URL under `/redmine/` and blocks path traversal.
+   * Strictly constructs a sub-URI-preserving URL under configured `baseUrl` and blocks path traversal.
    */
   buildUrl(relativePathAndQuery) {
     const rawRel = String(relativePathAndQuery || '');
@@ -115,7 +157,10 @@ export class ScutechRedmineClient {
   /**
    * Low-level request executor supporting both standard `fetch` and `allowInsecureTls` fallback.
    */
-  async _rawRequest(urlObj, { method = 'GET', headers = {}, body = undefined, timeoutMs = 15_000, maxResponseBytes = 25 * 1024 * 1024 } = {}) {
+  async _rawRequest(
+    urlObj,
+    { method = 'GET', headers = {}, body = undefined, timeoutMs = 15_000, maxResponseBytes = 25 * 1024 * 1024 } = {}
+  ) {
     const reqHeaders = {
       'X-Redmine-API-Key': this.config.apiKey,
       Accept: 'application/json',
@@ -349,12 +394,6 @@ export class ScutechRedmineClient {
     return sanitized;
   }
 
-  /**
-   * Paginates with `limit=100` up to `total_count`.
-   * Fetches page 0 first; when `total_count` is returned and page 0 is full, fetches pages `1..targetPages-1`
-   * with bounded concurrency (`concurrency = 4`), fail-fast error stop, numeric-id deduplication, and exact truncation detection.
-   * Falls back cleanly to sequential pagination when `total_count` is absent or upstream caps page size below `pageSize`.
-   */
   async paginateAll(relativePathAndQuery, arrayKey, { pageSize = 100, maxPages = 10, concurrency = 4 } = {}) {
     const baseRel = String(relativePathAndQuery).replace(/^\/+/, '');
     const sep = baseRel.includes('?') ? '&' : '?';
@@ -393,7 +432,6 @@ export class ScutechRedmineClient {
       return { items, totalCount: Math.max(latestTotalCount, items.length), truncated: false, pagesFetched: 1 };
     }
 
-    // Concurrent path: total_count is known and upstream honored the full requested pageSize on page 0
     if (hasTotalCount && batch0.length === pageSize && latestTotalCount > rawFetchedCount) {
       const targetPages = Math.min(maxPages, Math.ceil(latestTotalCount / pageSize));
       const remainingOffsets = [];
@@ -451,7 +489,6 @@ export class ScutechRedmineClient {
       };
     }
 
-    // Sequential fallback when total_count is absent or upstream capped pageSize below requested limit
     let offset = batch0.length;
     let page = 1;
     let truncated = false;
@@ -485,14 +522,139 @@ export class ScutechRedmineClient {
   }
 
   /**
-   * Fetches project versions (`75` on live `dbackup2`) and separates `open` (`8`) from `closed`/`locked` (`67`).
+   * Lists accessible projects via `GET projects.json` for first-run project selection.
+   */
+  async listProjects({ forceRefresh = false } = {}) {
+    const now = this.nowFn();
+    if (this._cachedProjectsList && this._cachedProjectsList.expiresAt > now && !forceRefresh) {
+      return this._cachedProjectsList.value;
+    }
+    const { items } = await this.paginateAll('projects.json', 'projects', { pageSize: 100, maxPages: 5 });
+    const normalized = items
+      .filter((p) => p && typeof p.id === 'number' && (p.status === undefined || Number(p.status) === 1))
+      .map((p) => ({
+        id: Number(p.id),
+        identifier: String(p.identifier || ''),
+        name: String(p.name || p.identifier || `#${p.id}`),
+        description: typeof p.description === 'string' ? p.description : '',
+      }));
+    this._cachedProjectsList = {
+      expiresAt: this.nowFn() + this.config.cacheTtlMs,
+      value: normalized,
+    };
+    return normalized;
+  }
+
+  /**
+   * Dynamically discovers project-scoped metadata (`trackers`, `time_entry_activities`, `enabled_modules`,
+   * `issue_custom_fields`) via `GET /projects/:id.json?include=...`.
+   * Falls back to `enumerations/time_entry_activities.json` if `time_entry_activities` is omitted.
+   */
+  async getProjectMetadata({ forceRefresh = false } = {}) {
+    const now = this.nowFn();
+    if (this._cachedProjectMeta && this._cachedProjectMeta.expiresAt > now && !forceRefresh) {
+      return this._cachedProjectMeta.value;
+    }
+    const { id: configuredId, ref } = this._requireProjectRef();
+    let project = null;
+    try {
+      const encodedRef = encodeURIComponent(ref);
+      const { data } = await this.requestJson(
+        `projects/${encodedRef}.json?include=trackers,time_entry_activities,enabled_modules,issue_custom_fields`
+      );
+      project = data?.project || null;
+    } catch {
+      project = null;
+    }
+
+    const numericId = Number(project?.id || configuredId || 0);
+    if (numericId > 0) {
+      this._resolvedProjectNumericId = numericId;
+    }
+
+    const trackers = Array.isArray(project?.trackers)
+      ? project.trackers
+          .map((t) => ({ id: Number(t?.id), name: String(t?.name || '') }))
+          .filter((t) => Number.isInteger(t.id) && t.id > 0)
+      : [];
+
+    let activities = Array.isArray(project?.time_entry_activities)
+      ? project.time_entry_activities
+          .filter((a) => a && a.active !== false)
+          .map((a) => ({ id: Number(a.id), name: String(a.name || '') }))
+          .filter((a) => Number.isInteger(a.id) && a.id > 0)
+      : null;
+
+    if (!activities) {
+      activities = await this.getGlobalTimeEntryActivities({ forceRefresh });
+    }
+
+    const hasEnabledModulesField = Array.isArray(project?.enabled_modules);
+    const enabledModules = hasEnabledModulesField
+      ? project.enabled_modules
+          .map((m) => (typeof m === 'string' ? m : String(m?.name || '')))
+          .filter(Boolean)
+      : null;
+    const hasTimeTracking = enabledModules ? enabledModules.includes('time_tracking') : true;
+
+    const issueCustomFields = Array.isArray(project?.issue_custom_fields)
+      ? project.issue_custom_fields
+          .map((cf) => ({ id: Number(cf?.id), name: String(cf?.name || '').trim() }))
+          .filter((cf) => Number.isInteger(cf.id) && cf.id > 0)
+      : [];
+    this.rememberCustomFieldMeta(issueCustomFields);
+
+    const meta = {
+      id: numericId,
+      identifier: String(project?.identifier || this.config.defaultProjectKey || ''),
+      name: String(project?.name || project?.identifier || this.config.defaultProjectKey || (numericId ? `#${numericId}` : '')),
+      trackers,
+      activities,
+      enabledModules,
+      hasTimeTracking,
+      issueCustomFields,
+    };
+
+    this._cachedProjectMeta = {
+      expiresAt: this.nowFn() + this.config.cacheTtlMs,
+      value: meta,
+    };
+    return meta;
+  }
+
+  async getGlobalTimeEntryActivities({ forceRefresh = false } = {}) {
+    const now = this.nowFn();
+    if (this._cachedGlobalActivities && this._cachedGlobalActivities.expiresAt > now && !forceRefresh) {
+      return this._cachedGlobalActivities.value;
+    }
+    try {
+      const { data } = await this.requestJson('enumerations/time_entry_activities.json');
+      const raw = Array.isArray(data?.time_entry_activities) ? data.time_entry_activities : [];
+      const normalized = raw
+        .filter((a) => a && a.active !== false)
+        .map((a) => ({ id: Number(a.id), name: String(a.name || '') }))
+        .filter((a) => Number.isInteger(a.id) && a.id > 0);
+      this._cachedGlobalActivities = {
+        expiresAt: this.nowFn() + this.config.cacheTtlMs,
+        value: normalized,
+      };
+      return normalized;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Fetches project versions and separates `open` from `closed`/`locked`.
    */
   async getProjectVersions({ forceRefresh = false } = {}) {
     const now = this.nowFn();
     if (this._cachedVersions && this._cachedVersions.expiresAt > now && !forceRefresh) {
       return this._cachedVersions.value;
     }
-    const { data } = await this.requestJson(`projects/${this.config.defaultProjectId}/versions.json`);
+    const { id, ref } = this._requireProjectRef();
+    const projectSegment = encodeURIComponent(id > 0 ? String(id) : ref);
+    const { data } = await this.requestJson(`projects/${projectSegment}/versions.json`);
     const rawList = Array.isArray(data?.versions) ? data.versions : [];
     const normalized = rawList.map((v) => ({
       id: Number(v.id),
@@ -517,22 +679,14 @@ export class ScutechRedmineClient {
   }
 
   async getProjectTrackers() {
-    try {
-      const { data } = await this.requestJson(`projects/${this.config.defaultProjectKey}.json?include=trackers`);
-      const trackers = Array.isArray(data?.project?.trackers) ? data.project.trackers : null;
-      if (trackers && trackers.length > 0) {
-        return trackers.map((t) => ({ id: Number(t.id), name: String(t.name) }));
-      }
-    } catch {
-      // Fallback to verified dbackup2 static catalog
-    }
-    return [...DBACKUP2_TRACKERS];
+    const meta = await this.getProjectMetadata();
+    return [...meta.trackers];
   }
 
   /**
    * Dynamically fetches live Redmine issue statuses (`GET issue_statuses.json`), normalizing each
-   * with semantic `columnKey` and upstream `is_closed`. Gracefully falls back to `SCUTECH_STATUS_CATALOG`
-   * if upstream returns 403/404 or fails.
+   * with semantic `columnKey` and upstream `is_closed`. Gracefully falls back to standard Redmine
+   * statuses only if upstream returns 403/404 or fails.
    */
   async getIssueStatuses({ forceRefresh = false } = {}) {
     const now = this.nowFn();
@@ -568,9 +722,9 @@ export class ScutechRedmineClient {
         }
       }
     } catch {
-      // Graceful fallback to verified static catalog
+      // Graceful fallback to standard Redmine default status catalog
     }
-    const fallback = SCUTECH_STATUS_CATALOG.map(toPublicStatusDto);
+    const fallback = DEFAULT_STANDARD_STATUS_CATALOG.map(toPublicStatusDto);
     this._cachedStatuses = {
       expiresAt: this.nowFn() + this.config.cacheTtlMs,
       value: fallback,
@@ -579,9 +733,13 @@ export class ScutechRedmineClient {
     return fallback;
   }
 
+  getCachedStatuses() {
+    return this._cachedStatuses?.value || [];
+  }
+
   /**
    * Resolves raw issue status metadata using explicit `rawStatus.is_closed` when present,
-   * falling back to cached upstream `issue_statuses.json` metadata before static semantics.
+   * falling back to cached upstream `issue_statuses.json` metadata before semantic name matching.
    */
   resolveStatusMetadata(rawStatus) {
     const sid = Number(rawStatus?.id);
@@ -592,41 +750,80 @@ export class ScutechRedmineClient {
         : cached
           ? cached.isClosed
           : undefined;
-    return getStatusMetadataById(rawStatus?.id, rawStatus?.name, { isClosed });
+    return getStatusMetadataById(rawStatus?.id, rawStatus?.name, {
+      isClosed,
+      catalogById: this._cachedStatuses?.byId,
+    });
   }
 
   /**
-   * Normalizes raw Redmine `custom_fields` array by numeric `cf.id` (immune to trailing spaces like `cf_146` `"Reopened 原因 "`).
+   * Dynamically normalizes raw Redmine `custom_fields` using numeric IDs and Profile semantic mappings
+   * (zero hardcoded instance custom field IDs).
    */
   normalizeCustomFields(rawCustomFields) {
+    const branchFieldId = getBranchFieldId(this.profile);
+    const multiAssigneeFieldId = getMultiAssigneeFieldId(this.profile);
+
     const dto = {
-      cf_56: '',
-      cf_90: '',
-      cf_106: [],
-      cf_127: '',
-      cf_137: '',
-      cf_142: '',
-      cf_143: '',
-      cf_144: '',
-      cf_146: '',
+      branch: '',
+      multiAssigneeIds: [],
+      byId: {},
       extraFields: {},
     };
+
+    // Pre-seed mapped profile keys with clean empty defaults so downstream callers read consistent shapes
+    for (const fm of this.profile?.fieldMeta || []) {
+      const k = customFieldKey(fm.id);
+      dto[k] = fm.multiple || fm.id === multiAssigneeFieldId ? [] : '';
+    }
+    if (branchFieldId && !(customFieldKey(branchFieldId) in dto)) {
+      dto[customFieldKey(branchFieldId)] = '';
+    }
+    if (multiAssigneeFieldId && !(customFieldKey(multiAssigneeFieldId) in dto)) {
+      dto[customFieldKey(multiAssigneeFieldId)] = [];
+    }
+
     if (!Array.isArray(rawCustomFields)) return dto;
+    this.rememberCustomFieldMeta(rawCustomFields);
 
     for (const cf of rawCustomFields) {
       const id = Number(cf?.id);
-      if (!Number.isInteger(id)) continue;
+      if (!Number.isInteger(id) || id <= 0) continue;
       const val = cf.value;
-      if (id === 106) {
-        dto.cf_106 = Array.isArray(val)
+      const fm = getFieldMetaById(this.profile, id);
+      const isMultiple = Boolean(cf.multiple || fm?.multiple || id === multiAssigneeFieldId || Array.isArray(val));
+      const key = customFieldKey(id);
+      const normalizedVal = isMultiple
+        ? Array.isArray(val)
           ? val.map((v) => String(v ?? '').trim()).filter(Boolean)
           : val
             ? [String(val).trim()]
+            : []
+        : Array.isArray(val)
+          ? val.join(', ')
+          : String(val ?? '');
+
+      dto[key] = normalizedVal;
+      dto.byId[id] = {
+        id,
+        key,
+        name: String(cf.name || fm?.expectedName || key).trim(),
+        value: normalizedVal,
+        multiple: isMultiple,
+      };
+
+      if (id === branchFieldId) {
+        dto.branch = Array.isArray(normalizedVal) ? normalizedVal.join(', ') : String(normalizedVal).trim();
+      }
+      if (id === multiAssigneeFieldId) {
+        dto.multiAssigneeIds = Array.isArray(normalizedVal)
+          ? normalizedVal
+          : normalizedVal
+            ? [String(normalizedVal).trim()]
             : [];
-      } else if (CUSTOM_FIELD_CATALOG[id]) {
-        const key = CUSTOM_FIELD_CATALOG[id].key;
-        dto[key] = Array.isArray(val) ? val.join(', ') : String(val ?? '');
-      } else if (val !== null && val !== undefined && val !== '') {
+      }
+
+      if (val !== null && val !== undefined && val !== '') {
         dto.extraFields[id] = Array.isArray(val) ? val.map((x) => String(x)) : String(val);
       }
     }
@@ -634,7 +831,7 @@ export class ScutechRedmineClient {
   }
 
   /**
-   * Merges top-level `assigned_to: {id, name}` with multi-assignee `cf_106: string[]`.
+   * Merges top-level `assigned_to: {id, name}` with optional Profile multi-assignee field IDs.
    */
   buildAssigneesList(rawIssue, customFieldsDto, currentUserId) {
     const assignees = [];
@@ -655,7 +852,7 @@ export class ScutechRedmineClient {
       });
     }
 
-    for (const idStr of customFieldsDto.cf_106) {
+    for (const idStr of customFieldsDto.multiAssigneeIds || []) {
       const uid = Number(idStr);
       if (!Number.isInteger(uid) || uid <= 0 || seenIds.has(uid)) continue;
       seenIds.add(uid);
@@ -669,9 +866,6 @@ export class ScutechRedmineClient {
     return assignees;
   }
 
-  /**
-   * Normalizes a raw Redmine issue object into `RedmineIssueSummaryDto` (relations are populated/normalized by HierarchyAggregator).
-   */
   mapRawIssueToSummary(rawIssue, currentUserId, myHoursByIssue = new Map()) {
     const customFields = this.normalizeCustomFields(rawIssue.custom_fields);
     const assignees = this.buildAssigneesList(rawIssue, customFields, currentUserId);
@@ -680,9 +874,9 @@ export class ScutechRedmineClient {
     return {
       id: Number(rawIssue.id),
       isAccessible: true,
-      projectId: Number(rawIssue.project?.id ?? this.config.defaultProjectId),
+      projectId: Number(rawIssue.project?.id ?? this._resolvedProjectNumericId ?? this.config.defaultProjectId ?? 0),
       tracker: {
-        id: Number(rawIssue.tracker?.id ?? 6),
+        id: Number(rawIssue.tracker?.id ?? 0),
         name: String(rawIssue.tracker?.name ?? 'Task'),
       },
       subject: String(rawIssue.subject ?? ''),
@@ -717,11 +911,6 @@ export class ScutechRedmineClient {
     };
   }
 
-  /**
-   * Fetches and caches the sprint issue pool (`limit=100` up to `10` pages / `1000` issues).
-   * Supports optional `includeClosed` (`false` -> `status_id=open`), `includeRelations` (`false` skips `include=relations`),
-   * `:rel -> :lite` cache reuse, in-flight coalescing, and `_cacheEpoch` write-invalidation safety.
-   */
   async fetchSprintIssuePool({
     versionId = 'all',
     scope = 'sole',
@@ -729,8 +918,10 @@ export class ScutechRedmineClient {
     includeRelations = false,
     forceRefresh = false,
   } = {}) {
+    const { id: projectId, ref: projectRef } = this._requireProjectRef();
+    const projectParam = projectId > 0 ? String(projectId) : projectRef;
     const statusMode = includeClosed ? 'all' : 'open';
-    const baseKey = `${this.config.defaultProjectId}:${versionId}:${scope}:${statusMode}`;
+    const baseKey = `${projectParam}:${versionId}:${scope}:${statusMode}`;
     const cacheKey = `${baseKey}:${includeRelations ? 'rel' : 'lite'}`;
     const relCacheKey = `${baseKey}:rel`;
     const now = this.nowFn();
@@ -746,7 +937,8 @@ export class ScutechRedmineClient {
           return relCached.value;
         }
       }
-      const inFlight = this._inFlightPools.get(cacheKey) || (!includeRelations ? this._inFlightPools.get(relCacheKey) : null);
+      const inFlight =
+        this._inFlightPools.get(cacheKey) || (!includeRelations ? this._inFlightPools.get(relCacheKey) : null);
       if (inFlight) {
         return await inFlight;
       }
@@ -754,7 +946,7 @@ export class ScutechRedmineClient {
 
     const startEpoch = this._cacheEpoch;
     const params = new URLSearchParams();
-    params.set('project_id', String(this.config.defaultProjectId));
+    params.set('project_id', projectParam);
     params.set('status_id', includeClosed ? '*' : 'open');
     params.set('sort', 'updated_on:desc');
     if (includeRelations) {
@@ -764,8 +956,11 @@ export class ScutechRedmineClient {
     if (versionId && versionId !== 'all') {
       params.set('fixed_version_id', String(versionId));
     }
+    const multiAssigneeFieldId = getMultiAssigneeFieldId(this.profile);
     if (scope === 'sole') {
-      params.set('just_assigned_to_id', 'me');
+      // Only send custom `just_assigned_to_id` when a multi-assignee field is configured in Profile;
+      // standard Redmine only supports `assigned_to_id=me`.
+      params.set(multiAssigneeFieldId ? 'just_assigned_to_id' : 'assigned_to_id', 'me');
     } else if (scope === 'collab') {
       params.set('assigned_to_id', 'me');
     } else if (scope === 'watched') {
@@ -775,15 +970,15 @@ export class ScutechRedmineClient {
     }
 
     const inflightPromise = (async () => {
-      const { items, totalCount, truncated } = await this.paginateAll(
-        `issues.json?${params.toString()}`,
-        'issues',
-        { pageSize: 100, maxPages: 10 }
-      );
+      const { items, totalCount, truncated } = await this.paginateAll(`issues.json?${params.toString()}`, 'issues', {
+        pageSize: 100,
+        maxPages: 10,
+      });
 
       for (const raw of items) {
         if (raw.author) this.rememberUser(raw.author);
         if (raw.assigned_to) this.rememberUser(raw.assigned_to);
+        if (Array.isArray(raw.custom_fields)) this.rememberCustomFieldMeta(raw.custom_fields);
       }
 
       const result = {
@@ -810,12 +1005,10 @@ export class ScutechRedmineClient {
     }
   }
 
-  /**
-   * Lightweight recent-activity query for `GET /api/redmine/activity-digest`.
-   */
   async fetchRecentUpdatedIssues({ sinceYmd = '', roleParam = 'assigned_to_id', limit = 30 } = {}) {
+    const { id: projectId, ref: projectRef } = this._requireProjectRef();
     const params = new URLSearchParams();
-    params.set('project_id', String(this.config.defaultProjectId));
+    params.set('project_id', projectId > 0 ? String(projectId) : projectRef);
     params.set('status_id', '*');
     params.set('sort', 'updated_on:desc');
     params.set('limit', String(Math.min(50, Math.max(1, Number(limit) || 30))));
@@ -829,11 +1022,6 @@ export class ScutechRedmineClient {
     return Array.isArray(data?.issues) ? data.issues : [];
   }
 
-  /**
-   * Batch-hydrates specific issue IDs in chunks of `80` with `status_id=*&include=relations`
-   * (does NOT pass `include=children`, which Scutech Redmine silently ignores on `GET /issues.json`).
-   * Uses a bounded TTL per-ID cache (2000 entries, cleared on `invalidateCaches()`) and bounded concurrency (`<= 4`).
-   */
   async fetchIssuesByIds(issueIds) {
     const uniqueIds = [...new Set(issueIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))];
     if (uniqueIds.length === 0) return [];
@@ -873,7 +1061,8 @@ export class ScutechRedmineClient {
         if (idx >= chunks.length) return;
         cursor += 1;
         const chunk = chunks[idx];
-        const query = `issues.json?issue_id=${chunk.join(',')}&status_id=*&include=relations`;
+        const includeParam = this.profile?.quirks?.batchQueryHonorsIncludeChildren ? 'relations,children' : 'relations';
+        const query = `issues.json?issue_id=${chunk.join(',')}&status_id=*&include=${includeParam}`;
         try {
           const { items } = await this.paginateAll(query, 'issues', { pageSize: 100, maxPages: 3 });
           chunkResults[idx] = items;
@@ -894,6 +1083,7 @@ export class ScutechRedmineClient {
       for (const raw of items) {
         if (raw.author) this.rememberUser(raw.author);
         if (raw.assigned_to) this.rememberUser(raw.assigned_to);
+        if (Array.isArray(raw.custom_fields)) this.rememberCustomFieldMeta(raw.custom_fields);
         const rid = Number(raw.id);
         if (this._cacheEpoch === startEpoch && Number.isInteger(rid) && rid > 0) {
           this._issueByIdCache.set(rid, { expiresAt, raw });
@@ -909,9 +1099,6 @@ export class ScutechRedmineClient {
     return results;
   }
 
-  /**
-   * Discovers out-of-pool direct children of a parent issue via `GET /issues.json?parent_id=<id>&status_id=*&include=relations`.
-   */
   async fetchChildrenByParentId(parentId) {
     const pid = Number(parentId);
     if (!Number.isInteger(pid) || pid <= 0) return [];
@@ -920,6 +1107,7 @@ export class ScutechRedmineClient {
     for (const raw of items) {
       if (raw.author) this.rememberUser(raw.author);
       if (raw.assigned_to) this.rememberUser(raw.assigned_to);
+      if (Array.isArray(raw.custom_fields)) this.rememberCustomFieldMeta(raw.custom_fields);
     }
     return items;
   }
@@ -938,6 +1126,7 @@ export class ScutechRedmineClient {
     }
     if (issue.author) this.rememberUser(issue.author);
     if (issue.assigned_to) this.rememberUser(issue.assigned_to);
+    if (Array.isArray(issue.custom_fields)) this.rememberCustomFieldMeta(issue.custom_fields);
     if (Array.isArray(issue.journals)) {
       for (const j of issue.journals) {
         if (j?.user) this.rememberUser(j.user);
@@ -946,11 +1135,16 @@ export class ScutechRedmineClient {
     return issue;
   }
 
-  async getWikiPage(pageTitle, projectKey = this.config.defaultProjectKey) {
+  async getWikiPage(pageTitle, projectKey = '') {
     const cleanTitle = String(pageTitle || '').trim();
     if (!cleanTitle) return null;
+    const effectiveProject =
+      String(projectKey || '').trim() ||
+      String(this.config.defaultProjectKey || '').trim() ||
+      (this._resolvedProjectNumericId > 0 ? String(this._resolvedProjectNumericId) : '');
+    if (!effectiveProject) return null;
     const encodedTitle = encodeURIComponent(cleanTitle);
-    const encodedProj = encodeURIComponent(projectKey);
+    const encodedProj = encodeURIComponent(effectiveProject);
     const { data } = await this.requestJson(`projects/${encodedProj}/wiki/${encodedTitle}.json?include=attachments`);
     const wp = data?.wiki_page;
     if (!wp) return null;
@@ -1001,10 +1195,6 @@ export class ScutechRedmineClient {
     }
   }
 
-  /**
-   * Queries user's time entries in `[fromYmd, toYmd]` using native `user_id=me` pagination (`maxPages=20`)
-   * AND strictly enforces `entry.user?.id === currentUser.id` on the server side (`INV-4`).
-   */
   async listMyTimeEntries(fromYmd, toYmd) {
     const currentUser = await this.getCurrentUser();
     const params = new URLSearchParams({
@@ -1012,11 +1202,10 @@ export class ScutechRedmineClient {
       to: toYmd,
       user_id: 'me',
     });
-    const { items, truncated } = await this.paginateAll(
-      `time_entries.json?${params.toString()}`,
-      'time_entries',
-      { pageSize: 100, maxPages: 20 }
-    );
+    const { items, truncated } = await this.paginateAll(`time_entries.json?${params.toString()}`, 'time_entries', {
+      pageSize: 100,
+      maxPages: 20,
+    });
     if (truncated) {
       throw new RedmineHttpError('工时分页记录超过 2000 条安全上限', {
         statusCode: 502,
@@ -1024,6 +1213,7 @@ export class ScutechRedmineClient {
       });
     }
 
+    const activityCatalog = this._cachedProjectMeta?.value?.activities || this._cachedGlobalActivities?.value || [];
     return items
       .filter((entry) => entry?.user?.id === currentUser.id)
       .map((entry) => ({
@@ -1032,7 +1222,7 @@ export class ScutechRedmineClient {
         issueId: Number(entry.issue?.id || 0),
         hours: Number(entry.hours || 0),
         activityId: Number(entry.activity?.id || 0),
-        activityName: getActivityNameById(entry.activity?.id, entry.activity?.name),
+        activityName: getActivityNameById(entry.activity?.id, entry.activity?.name, activityCatalog),
         comments: String(entry.comments || ''),
       }));
   }
@@ -1071,9 +1261,6 @@ export class ScutechRedmineClient {
     }
   }
 
-  /**
-   * Binary upload proxy (`POST /uploads.json?filename=...` with `Content-Type: application/octet-stream`).
-   */
   async uploadBinary(rawFilename, binaryBuffer, { maxBytes = 20 * 1024 * 1024 } = {}) {
     const safeFilename = sanitizeAttachmentFilename(rawFilename);
     const buf = Buffer.isBuffer(binaryBuffer) ? binaryBuffer : Buffer.from(binaryBuffer);
@@ -1121,7 +1308,9 @@ export class ScutechRedmineClient {
 
   /**
    * Controlled private attachment download proxy enforcing `Content-Disposition: attachment`,
-   * `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox` (`INV-1`).
+   * `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox`.
+   * Upgrades same-host reverse-proxy `http:` attachment URLs to `https:` (aligning `baseUrl.port`)
+   * when `baseUrl` is `https:` and `quirks.upgradeSameHostAttachmentHttp` is enabled.
    */
   async downloadAttachment(attachmentId, { maxBytes = 25 * 1024 * 1024 } = {}) {
     const id = Number(attachmentId);
@@ -1154,12 +1343,13 @@ export class ScutechRedmineClient {
       });
     }
 
+    const allowHttpUpgrade = this.profile?.quirks?.upgradeSameHostAttachmentHttp !== false;
     if (
+      allowHttpUpgrade &&
       this.baseParsed.protocol === 'https:' &&
       contentUrl.protocol === 'http:' &&
       contentUrl.hostname.toLowerCase() === this.baseParsed.hostname.toLowerCase() &&
-      (contentUrl.port === '' || contentUrl.port === '80') &&
-      (this.baseParsed.port === '' || this.baseParsed.port === '443')
+      (contentUrl.port === '' || contentUrl.port === '80' || (this.baseParsed.port && contentUrl.port === this.baseParsed.port))
     ) {
       contentUrl.protocol = 'https:';
       contentUrl.port = this.baseParsed.port;
@@ -1198,9 +1388,10 @@ export class ScutechRedmineClient {
     }
 
     const safeFilename = sanitizeAttachmentFilename(att.filename || `attachment-${id}`);
-    const upstreamMime = typeof att.content_type === 'string' && /^[\w.+-]+\/[\w.+-]+$/.test(att.content_type)
-      ? att.content_type
-      : 'application/octet-stream';
+    const upstreamMime =
+      typeof att.content_type === 'string' && /^[\w.+-]+\/[\w.+-]+$/.test(att.content_type)
+        ? att.content_type
+        : 'application/octet-stream';
 
     return {
       filename: safeFilename,

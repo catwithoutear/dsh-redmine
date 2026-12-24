@@ -68,7 +68,7 @@ export function makeDrawerSections(React) {
         'div',
         { className: 'rm-mr-section-head' },
         h('span', null, `关联 GitLab MR (${mrItems.length})`),
-        linkedMrs?.cf_56 && h('span', { className: 'rm-code' }, linkedMrs.cf_56)
+        linkedMrs?.branch && h('span', { className: 'rm-code' }, linkedMrs.branch)
       ),
       showForgeHint && h('div', { className: 'rm-mr-hint' }, linkedMrs.forgeHint),
       mrItems.map((mr) =>
@@ -169,7 +169,7 @@ export function makeDrawerSections(React) {
         { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
         h('textarea', {
           className: 'rm-textarea',
-          placeholder: '追加 Markdown 评论（自动转 Redmine Textile）...',
+          placeholder: '追加 Markdown 评论（按实例格式写入 Redmine）...',
           value: commentText,
           disabled: submitting,
           onChange: (e) => onCommentTextChange(e.target.value),
@@ -208,6 +208,7 @@ export function makeDrawerSections(React) {
   function DrawerActionsTab({
     detail,
     submitting,
+    timeTrackingEnabled = true,
     tsHours,
     tsActivityId,
     tsComments,
@@ -245,10 +246,11 @@ export function makeDrawerSections(React) {
             )
         )
       ),
-      h(
-        'div',
-        { className: 'rm-card', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-        h('div', { style: { fontWeight: 600 } }, '快捷登记工时（创建后不可删改）'),
+      timeTrackingEnabled &&
+        h(
+          'div',
+          { className: 'rm-card', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+          h('div', { style: { fontWeight: 600 } }, '快捷登记工时（创建后不可删改）'),
         h(
           'div',
           { className: 'rm-group', style: { flexWrap: 'wrap' } },

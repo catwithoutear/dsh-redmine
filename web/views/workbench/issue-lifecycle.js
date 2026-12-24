@@ -252,7 +252,16 @@ export async function submitIssueUpdateFlow(wb, issueId, patch, triggerEl = null
     if (wb._onOwnIssueMutation) {
       wb._onOwnIssueMutation(Number(issueId), issue?.updatedOnUtc || new Date().toISOString());
     }
-    wb.state.bannerMessage = `单据 #${issueId} 已更新为 ${issue.status.displayLabelZh}`;
+    const extraNotices = [];
+    if (Array.isArray(issue.silentlyDroppedFieldIds) && issue.silentlyDroppedFieldIds.length > 0) {
+      extraNotices.push(`以下只读或无权限字段未生效：${issue.silentlyDroppedFieldIds.map((id) => `#${id}`).join('、')}`);
+    }
+    if (issue.formatWarning) {
+      extraNotices.push(issue.formatWarning);
+    }
+    wb.state.bannerMessage =
+      `单据 #${issueId} 已更新为 ${issue.status.displayLabelZh}` +
+      (extraNotices.length > 0 ? `（${extraNotices.join('；')}）` : '');
     await wb.reloadIssues({ forceServerQuery: Boolean(wb.state.serverSearchQuery) });
   } catch (err) {
     if (err?.status === 422 && err?.payload?.code === 'MISSING_REQUIRED_FIELDS') {
@@ -299,10 +308,11 @@ export async function submitIssueUpdateFlow(wb, issueId, patch, triggerEl = null
   }
 }
 
-export function stageTimesheetEntryFlow(wb, { spentOn, issueId, subject, hours, activityId = 27, comments = '' }) {
-  const today =
-    wb.state.bootstrap?.activeDaySummary?.spentOn ||
-    new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+export function stageTimesheetEntryFlow(wb, { spentOn, issueId, subject, hours, activityId = 0, comments = '' }) {
+  const localNow = new Date();
+  const localFallbackYmd = `${localNow.getFullYear()}-${String(localNow.getMonth() + 1).padStart(2, '0')}-${String(localNow.getDate()).padStart(2, '0')}`;
+  const today = wb.state.bootstrap?.activeDaySummary?.spentOn || localFallbackYmd;
+  const resolvedActivityId = Number(activityId) || Number(wb.state.bootstrap?.activities?.[0]?.id) || 1;
   const clientEntryId = `ce-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   wb.state.stagedTimesheet.push({
     clientEntryId,
@@ -310,7 +320,7 @@ export function stageTimesheetEntryFlow(wb, { spentOn, issueId, subject, hours, 
     issueId: Number(issueId),
     subject: String(subject || `#${issueId}`),
     hours: Number(hours || 1.0),
-    activityId: Number(activityId),
+    activityId: resolvedActivityId,
     comments: String(comments || ''),
     forceCreate: false,
   });

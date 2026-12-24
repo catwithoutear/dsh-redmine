@@ -210,4 +210,27 @@ export class RedmineWorkbenchApiClient {
       jsonBody: { url },
     });
   }
+
+  listProjects({ refresh = false, signal = undefined } = {}) {
+    const qs = refresh ? '?refresh=1' : '';
+    return this._request(`/projects${qs}`, { signal });
+  }
+
+  getProfileStatus({ signal = undefined } = {}) {
+    return this._request('/profile', { signal });
+  }
+
+  reloadEnvProfile() {
+    return this._request('/profile/reload', {
+      method: 'POST',
+      jsonBody: {},
+    });
+  }
+
+  acknowledgeProfileDrift(driftFingerprint) {
+    return this._request('/profile/acknowledge-drift', {
+      method: 'POST',
+      jsonBody: { driftFingerprint },
+    });
+  }
 }

@@ -91,7 +91,7 @@ import {
 } from './workbench/interactions.js';
 
 /**
- * Dual-mode DBackup Redmine Workbench (`web/views/workbench.js`).
+ * Dual-mode Redmine Workbench (`web/views/workbench.js`).
  * Zero native HTML select controls, zero emojis, zero `U+00B7` glyphs, zero hardcoded hex/rgb colors.
  * Uses a persistent partitioned DOM shell, single delegated listeners, AbortController request cancellation,
  * local debounced search, multi-select status filter, viewport-locked detail drawer, and progressive rendering.
@@ -115,6 +115,8 @@ export class RedmineWorkbenchView {
     this.sessionId = opts.sessionId || null;
     this.themeManagedExternally = Boolean(opts.themeManagedExternally);
     this.onOpenSettings = typeof opts.onOpenSettings === 'function' ? opts.onOpenSettings : null;
+    this.onSelectProject = typeof opts.onSelectProject === 'function' ? opts.onSelectProject : null;
+    this.onBootstrapLoaded = typeof opts.onBootstrapLoaded === 'function' ? opts.onBootstrapLoaded : null;
     this.onOpenForgeMr = typeof opts.onOpenForgeMr === 'function' ? opts.onOpenForgeMr : null;
     this.overlayStack = new OverlayStackController(
       this.mountEl?.ownerDocument || globalThis.document,

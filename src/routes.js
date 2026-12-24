@@ -2,8 +2,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PluginUpdateError } from './adapters/plugin-updater.js';
-import { RedmineHttpError } from './adapters/scutech-redmine-client.js';
-import { formatShanghaiDate, scrubSecretFromText } from './constants.js';
+import { RedmineHttpError } from './adapters/redmine-client.js';
+import { formatDateInTimezone, scrubSecretFromText } from './constants.js';
 import { DomainValidationError } from './domain/transition-validator.js';
 import { SecurityRejectionError } from './security.js';
 
@@ -140,6 +140,7 @@ export function createRedmineHttpHandler({
   securityGuard,
   credentialActions = null,
   updaterActions = null,
+  profileActions = null,
   forgeBridge = null,
   resolveSessionObject = null,
   getSecretsToScrub = null,
@@ -272,6 +273,7 @@ export function createRedmineHttpHandler({
 
     // 8. POST /api/redmine/uploads
     if (method === 'POST' && pathname === '/api/redmine/uploads') {
+      guardrails.assertProfileWriteAllowed();
       const contentType = String(req.headers['content-type'] || '').toLowerCase();
       if (!contentType.startsWith('application/octet-stream')) {
         throw new DomainValidationError('上传附件必须使用 Content-Type: application/octet-stream', {
@@ -308,7 +310,7 @@ export function createRedmineHttpHandler({
 
     // 11. GET /api/redmine/timesheet
     if (method === 'GET' && pathname === '/api/redmine/timesheet') {
-      const todayYmd = formatShanghaiDate(guardrails.nowFn());
+      const todayYmd = formatDateInTimezone(guardrails.nowFn(), config.timezone);
       const rawFrom = (sp.get('from') || '').trim();
       const rawTo = (sp.get('to') || '').trim();
       const from = rawFrom || rawTo || todayYmd;
@@ -408,7 +410,7 @@ export function createRedmineHttpHandler({
           200,
           {
             issueId,
-            cf_56: String(issue?.customFields?.cf_56 || ''),
+            branch: String(issue?.customFields?.branch || ''),
             forgeState: 'disabled',
             forgeHint: '官方「变更请求与工作树」桥接未启用。',
             items: [],
@@ -443,6 +445,39 @@ export function createRedmineHttpHandler({
         url: body?.url,
       });
       sendJson(res, 200, tracked, secrets);
+      return true;
+    }
+
+    // 19. GET /api/redmine/projects (for zero-config first-run project picker)
+    if (method === 'GET' && pathname === '/api/redmine/projects') {
+      const projects = await guardrails.listProjects({ forceRefresh: sp.get('refresh') === '1' });
+      sendJson(res, 200, { projects }, secrets);
+      return true;
+    }
+
+    // 20. GET /api/redmine/profile
+    if (method === 'GET' && pathname === '/api/redmine/profile') {
+      const status = guardrails.getProfileStatus();
+      sendJson(res, 200, status, secrets);
+      return true;
+    }
+
+    // 21. POST /api/redmine/profile/reload (reloads DSH_REDMINE_PROFILE_PATH from disk)
+    if (method === 'POST' && pathname === '/api/redmine/profile/reload') {
+      if (profileActions && typeof profileActions.reloadEnvProfile === 'function') {
+        const reloaded = await profileActions.reloadEnvProfile();
+        sendJson(res, 200, reloaded, secrets);
+        return true;
+      }
+      sendJson(res, 200, { reloaded: false, ...guardrails.getProfileStatus() }, secrets);
+      return true;
+    }
+
+    // 22. POST /api/redmine/profile/acknowledge-drift (in-memory session acknowledgement only)
+    if (method === 'POST' && pathname === '/api/redmine/profile/acknowledge-drift') {
+      const body = await readJsonBody(req);
+      const resPayload = guardrails.acknowledgeProfileDrift(body?.driftFingerprint || '');
+      sendJson(res, 200, resPayload, secrets);
       return true;
     }
 
@@ -579,6 +614,10 @@ export const DSH_ROUTE_DESCRIPTORS = Object.freeze([
   { method: 'POST', path: '/api/redmine/update', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
   { method: 'GET', path: '/api/redmine/issues/:id/linked-mrs' },
   { method: 'POST', path: '/api/redmine/sessions/:sid/track-mr', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'GET', path: '/api/redmine/projects' },
+  { method: 'GET', path: '/api/redmine/profile' },
+  { method: 'POST', path: '/api/redmine/profile/reload', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
+  { method: 'POST', path: '/api/redmine/profile/acknowledge-drift', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
 ]);
 
 export const DSH_WEBSERVER_PREFIXES = Object.freeze(['/api/redmine', '/redmine-workbench']);

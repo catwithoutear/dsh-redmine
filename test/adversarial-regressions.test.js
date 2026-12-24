@@ -317,12 +317,12 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
   });
 
   await t.test('T-22: prevents colon-delimiter collision in TimesheetLedger idemKey and blocks %2F encoded path traversal in buildUrl', async () => {
-    const { ScutechRedmineClient } = await import('../src/adapters/scutech-redmine-client.js');
+    const { RedmineClient } = await import('../src/adapters/redmine-client.js');
     const { TimesheetLedger } = await import('../src/domain/timesheet-ledger.js');
     const { normalizePluginConfig } = await import('../src/config.js');
 
-    const cfg = normalizePluginConfig({ baseUrl: 'https://redmine.scutech.com/redmine/', apiKey: 'secret1234' });
-    const client = new ScutechRedmineClient(cfg);
+    const cfg = normalizePluginConfig({ baseUrl: 'https://redmine.example.com/redmine/', apiKey: 'secret1234' });
+    const client = new RedmineClient(cfg);
     assert.throws(() => client.buildUrl('..%2Fadmin.json'), (err) => err.code === 'SUB_URI_VIOLATION');
     assert.throws(() => client.buildUrl('issues/..%2e%2e/users.json'), (err) => err.code === 'SUB_URI_VIOLATION');
 
@@ -508,7 +508,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
       apiKey: { get: () => volatileKey },
       baseUrl: { get: () => 'http://127.0.0.1:19999/redmine/' },
       defaultProjectId: { get: () => 13 },
-      defaultProjectKey: { get: () => 'dbackup2' },
+      defaultProjectKey: { get: () => 'demo-proj' },
       defaultQaAssigneeId: { get: () => 0 },
       allowInsecureTls: { get: () => false },
       krokiBaseUrl: { get: () => '' },
@@ -666,7 +666,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
   });
 
   await t.test('T-26: P0 concurrent paginateAll (dedupe, exact truncation, fail-fast), zero-hydration kanban, rel->lite deterministic relations, and epoch-safe in-flight caching', async () => {
-    const { ScutechRedmineClient } = await import('../src/adapters/scutech-redmine-client.js');
+    const { RedmineClient } = await import('../src/adapters/redmine-client.js');
     const { DomainGuardrailService } = await import('../src/domain/guardrail-service.js');
     const { TextileMacroCodec } = await import('../src/adapters/textile-macro-codec.js');
     const { normalizePluginConfig } = await import('../src/config.js');
@@ -674,12 +674,14 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     const cfg = normalizePluginConfig({
       baseUrl: 'http://127.0.0.1:19998/redmine/',
       apiKey: 'secret_p0_key',
+      defaultProjectId: 13,
+      defaultProjectKey: 'demo-proj',
       cacheTtlMs: 60_000,
     });
 
     // 1. Concurrent paginateAll: offset-shift dedupe + exact truncation when last page shrinks by 1 (total_count=200, maxPages=2, page 1 has 99 items -> truncated MUST be false!)
     const seenOffsets = [];
-    const pagingClient = new ScutechRedmineClient(cfg, {
+    const pagingClient = new RedmineClient(cfg, {
       fetchImpl: async (url) => {
         const u = new URL(String(url));
         const offset = Number(u.searchParams.get('offset') || 0);
@@ -707,7 +709,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
 
     // 2. Concurrent paginateAll fail-fast: error on page 1 stops remaining queued pages from launching
     let launchedOffsets = [];
-    const failFastClient = new ScutechRedmineClient(cfg, {
+    const failFastClient = new RedmineClient(cfg, {
       fetchImpl: async (url) => {
         const u = new URL(String(url));
         const offset = Number(u.searchParams.get('offset') || 0);
@@ -736,7 +738,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     const upstreamUrls = [];
     let timeEntriesFailOnce = true;
     let timeEntriesCalls = 0;
-    const guardClient = new ScutechRedmineClient(cfg, {
+    const guardClient = new RedmineClient(cfg, {
       fetchImpl: async (url) => {
         const u = new URL(String(url));
         upstreamUrls.push(u.pathname + u.search);
@@ -822,7 +824,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     // 4. In-flight coalescing + post-write _cacheEpoch protection + fetchIssuesByIds TTL cache
     let poolCalls = 0;
     let releaseFirstFetch;
-    const epochClient = new ScutechRedmineClient(cfg, {
+    const epochClient = new RedmineClient(cfg, {
       fetchImpl: async (url, init) => {
         const u = new URL(String(url));
         if (init?.method === 'PUT') {
@@ -1059,7 +1061,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     ];
     let wokeSessionWorkspace = null;
     const rt = createRedminePluginRuntime(
-      { baseUrl: 'http://127.0.0.1:19997/redmine/', apiKey: 'secret_t28_key' },
+      { baseUrl: 'http://127.0.0.1:19997/redmine/', apiKey: 'secret_t28_key', defaultProjectId: 13, defaultProjectKey: 'demo-proj' },
       {
         resolveSession: (sid) => (sid === 'wake-dsh-uuid' && wokeSessionWorkspace ? { workspaceRoot: wokeSessionWorkspace } : null),
         fetchImpl: async (url, init = {}) => {
@@ -1074,7 +1076,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
           if (u.pathname.endsWith('/projects/13/versions.json')) {
             return json({ versions: [{ id: 101, name: 'Sprint 1', status: 'open' }], total_count: 1 });
           }
-          if (u.pathname.endsWith('/projects/dbackup2.json')) {
+          if (u.pathname.endsWith('/projects/demo-proj.json')) {
             return json({ project: { id: 13, trackers: [{ id: 6, name: 'Task' }] } });
           }
           if (u.pathname.endsWith('/issue_statuses.json')) {
@@ -1593,7 +1595,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
 
   await t.test('T-31: Redmine Textile two-phase rendering (CJK lists, inline raster attachments, nested lists, pipe-safe tables, collapse, opaque-sentinel safety)', async () => {
     const { DomainGuardrailService } = await import('../src/domain/guardrail-service.js');
-    const { ScutechRedmineClient } = await import('../src/adapters/scutech-redmine-client.js');
+    const { RedmineClient } = await import('../src/adapters/redmine-client.js');
     const { normalizePluginConfig } = await import('../src/config.js');
     const codec = new TextileMacroCodec({});
 
@@ -1608,7 +1610,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
       { id: 108, filename: 'crash.log', contentType: 'text/plain', createdOnUtc: '2026-08-04T09:06:00Z' },
     ];
 
-    // 1. Exact reproduction of real Scutech Redmine bug ticket screenshot + no-blank-line screenshot continuation
+    // 1. Exact reproduction of real Redmine bug ticket screenshot + no-blank-line screenshot continuation
     const bugTicket = [
       '* *Bug 现象概述* ：重删池即时恢复后副本管理页卸载异常',
       '* *预期结果* ：显示为卸载状态',
@@ -1714,20 +1716,20 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     // 5. Pipe-aware table splitting: wiki pipes, inline code pipes, dual emails/SSH, and @mention rows (F-01, R2-03, R3-02)
     const tableSrc = [
       '|_. 模块 |_. 文档 |_. 命令或地址 |',
-      '| CDP | [[CDP_Design_Spec|设计文档]] | @ps aux | grep dbackup@ |',
-      '| git@gitlab.scutech.com:a/b.git | dev@scutech.com | >. 100 |',
+      '| CDP | [[CDP_Design_Spec|设计文档]] | @ps aux | grep demo-app@ |',
+      '| git@gitlab.example.com:a/b.git | dev@example.com | >. 100 |',
       '| @alice | user@a.com | @bob@ |',
     ].join('\n');
     const tableRes = await codec.renderTextileToSafeHtml(tableSrc);
     assert.ok(tableRes.renderedHtml.includes('<thead><tr><th>模块</th><th>文档</th><th>命令或地址</th></tr></thead>'));
     assert.ok(
       tableRes.renderedHtml.includes(
-        '<td>CDP</td><td><a href="#wiki:CDP_Design_Spec" class="redmine-wiki-link" data-wiki-page="CDP_Design_Spec">设计文档</a></td><td><code class="redmine-term">ps aux | grep dbackup</code></td>'
+        '<td>CDP</td><td><a href="#wiki:CDP_Design_Spec" class="redmine-wiki-link" data-wiki-page="CDP_Design_Spec">设计文档</a></td><td><code class="redmine-term">ps aux | grep demo-app</code></td>'
       )
     );
     assert.ok(
       tableRes.renderedHtml.includes(
-        '<td>git@gitlab.scutech.com:a/b.git</td><td>dev@scutech.com</td><td class="redmine-align-right">100</td>'
+        '<td>git@gitlab.example.com:a/b.git</td><td>dev@example.com</td><td class="redmine-align-right">100</td>'
       )
     );
     assert.ok(
@@ -1803,8 +1805,8 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
 
     // 9. End-to-end DomainGuardrailService.getIssueDetail propagates attachments to description, journal comments, and linkedWiki
     const seenWikiUrls = [];
-    const wireCfg = normalizePluginConfig({ baseUrl: 'http://127.0.0.1:19997/redmine/', apiKey: 'secret_t31' });
-    const wireClient = new ScutechRedmineClient(wireCfg, {
+    const wireCfg = normalizePluginConfig({ baseUrl: 'http://127.0.0.1:19997/redmine/', apiKey: 'secret_t31', defaultProjectId: 13, defaultProjectKey: 'demo-proj' });
+    const wireClient = new RedmineClient(wireCfg, {
       fetchImpl: async (url) => {
         const u = new URL(String(url));
         const json = (obj) => new Response(JSON.stringify(obj), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -1853,7 +1855,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
 
   await t.test('T-32: Workbench UX overhaul & reverse-proxy attachment HTTPS upgrade, lightbox, transition dropdown, resizable/expandable drawer, volatile theme, and unified filter bar', async () => {
     const { normalizePluginConfig, tryReadLiveConfig } = await import('../src/config.js');
-    const { ScutechRedmineClient } = await import('../src/adapters/scutech-redmine-client.js');
+    const { RedmineClient } = await import('../src/adapters/redmine-client.js');
     const { DomainGuardrailService } = await import('../src/domain/guardrail-service.js');
     const { TransitionValidator } = await import('../src/domain/transition-validator.js');
     const { RedmineWorkbenchView } = await import('../web/views/workbench.js');
@@ -1865,12 +1867,12 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     );
     const fetchedUrls = [];
     const httpsCfg = normalizePluginConfig({
-      baseUrl: 'https://redmine.scutech.com/redmine/',
+      baseUrl: 'https://redmine.example.com/redmine/',
       apiKey: 'secret_t32',
     });
 
     const makeAttachmentClient = (contentUrlToReturn) =>
-      new ScutechRedmineClient(httpsCfg, {
+      new RedmineClient(httpsCfg, {
         fetchImpl: async (url) => {
           const s = String(url);
           fetchedUrls.push(s);
@@ -1895,7 +1897,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     // 1a. Same-host default-port http:// -> upgraded to https://
     fetchedUrls.length = 0;
     const upgraded = await makeAttachmentClient(
-      'http://redmine.scutech.com/redmine/attachments/download/444098/shot.png'
+      'http://redmine.example.com/redmine/attachments/download/444098/shot.png'
     ).downloadAttachment(444098);
     assert.equal(upgraded.statusCode, 200);
     assert.equal(upgraded.headers['Content-Type'], 'image/png');
@@ -1904,20 +1906,20 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     assert.ok(upgraded.headers['Content-Disposition'].startsWith('attachment;'));
     assert.equal(
       fetchedUrls[1],
-      'https://redmine.scutech.com/redmine/attachments/download/444098/shot.png',
+      'https://redmine.example.com/redmine/attachments/download/444098/shot.png',
       'Same-host http:// content_url must upgrade to https://'
     );
 
     // 1b. Security rejections -> 502 ATTACHMENT_ORIGIN_MISMATCH
     const badContentUrls = [
       'http://evil.example/redmine/attachments/download/444098/shot.png', // cross-host
-      'http://redmine.scutech.com:8080/redmine/attachments/download/444098/shot.png', // non-default port
-      'http://user:pass@redmine.scutech.com/redmine/attachments/download/444098/shot.png', // embedded credentials
-      'https://redmine.scutech.com/other-app/secret.png', // wrong path prefix
-      'https://redmine.scutech.com/redmine/attachments/%2e%2e/secret.png', // encoded traversal
-      'https://redmine.scutech.com/redmine/attachments/%2e./secret.png', // mixed-encoded traversal
-      'https://redmine.scutech.com/redmine/attachments/download%2f444098', // encoded slash
-      'https://redmine.scutech.com/redmine/attachments/download%00444098', // null byte
+      'http://redmine.example.com:8080/redmine/attachments/download/444098/shot.png', // non-default port
+      'http://user:pass@redmine.example.com/redmine/attachments/download/444098/shot.png', // embedded credentials
+      'https://redmine.example.com/other-app/secret.png', // wrong path prefix
+      'https://redmine.example.com/redmine/attachments/%2e%2e/secret.png', // encoded traversal
+      'https://redmine.example.com/redmine/attachments/%2e./secret.png', // mixed-encoded traversal
+      'https://redmine.example.com/redmine/attachments/download%2f444098', // encoded slash
+      'https://redmine.example.com/redmine/attachments/download%00444098', // null byte
     ];
     for (const badUrl of badContentUrls) {
       await assert.rejects(
@@ -1928,8 +1930,8 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     }
 
     // 1c. Never downgrade https content_url when baseUrl is http://
-    const httpBaseClient = new ScutechRedmineClient(
-      normalizePluginConfig({ baseUrl: 'http://redmine.internal/redmine/', apiKey: 'secret_t32' }),
+    const httpBaseClient = new RedmineClient(
+      normalizePluginConfig({ baseUrl: 'http://redmine.example.com/redmine/', apiKey: 'secret_t32' }),
       {
         fetchImpl: async () =>
           new Response(
@@ -1939,7 +1941,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
                 filename: 'a.png',
                 filesize: 10,
                 content_type: 'image/png',
-                content_url: 'https://redmine.internal/redmine/attachments/download/1/a.png',
+                content_url: 'https://redmine.example.com/redmine/attachments/download/1/a.png',
               },
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -1975,9 +1977,9 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     assert.equal(allowedStatuses[2].isClosed, true);
 
     // 4. Volatile `theme` config does NOT change runtime fingerprint (no client rebuild / cache loss), yet bootstrap reads live theme
-    const liveAuto = tryReadLiveConfig({ apiKey: 'k1', baseUrl: 'https://redmine.scutech.com/redmine/', theme: 'auto' });
-    const liveLight = tryReadLiveConfig({ apiKey: 'k1', baseUrl: 'https://redmine.scutech.com/redmine/', theme: 'light' });
-    const liveDark = tryReadLiveConfig({ apiKey: 'k1', baseUrl: 'https://redmine.scutech.com/redmine/', theme: 'dark' });
+    const liveAuto = tryReadLiveConfig({ apiKey: 'k1', baseUrl: 'https://redmine.example.com/redmine/', theme: 'auto' });
+    const liveLight = tryReadLiveConfig({ apiKey: 'k1', baseUrl: 'https://redmine.example.com/redmine/', theme: 'light' });
+    const liveDark = tryReadLiveConfig({ apiKey: 'k1', baseUrl: 'https://redmine.example.com/redmine/', theme: 'dark' });
     assert.equal(liveAuto.config.theme, 'auto');
     assert.equal(liveLight.config.theme, 'light');
     assert.equal(liveDark.config.theme, 'dark');
@@ -1985,15 +1987,15 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     assert.equal(liveLight.fingerprint, liveDark.fingerprint, 'Theme change must NOT alter runtime fingerprint');
 
     let currentTheme = 'auto';
-    const themeClient = new ScutechRedmineClient(
-      normalizePluginConfig({ baseUrl: 'http://127.0.0.1:19996/redmine/', apiKey: 'k1', theme: 'auto' }),
+    const themeClient = new RedmineClient(
+      normalizePluginConfig({ baseUrl: 'http://127.0.0.1:19996/redmine/', apiKey: 'k1', defaultProjectId: 13, defaultProjectKey: 'demo-proj', theme: 'auto' }),
       {
         fetchImpl: async (url) => {
           const p = new URL(String(url)).pathname;
           const j = (o) => new Response(JSON.stringify(o), { status: 200, headers: { 'Content-Type': 'application/json' } });
           if (p.endsWith('/users/current.json')) return j({ user: { id: 7, login: 'dev', firstname: '工', lastname: '张' } });
           if (p.endsWith('/versions.json')) return j({ versions: [], total_count: 0 });
-          if (p.endsWith('/dbackup2.json')) return j({ project: { id: 13, trackers: [{ id: 6, name: 'Task' }] } });
+          if (p.endsWith('/demo-proj.json')) return j({ project: { id: 13, trackers: [{ id: 6, name: 'Task' }] } });
           if (p.endsWith('/issue_statuses.json')) return j({ issue_statuses: [{ id: 1, name: 'New', is_closed: false }] });
           if (p.endsWith('/time_entries.json')) return j({ time_entries: [], total_count: 0 });
           return j({});
@@ -2258,7 +2260,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
       checkForUpdate,
       validateUpdateManifest,
     } = await import('../src/adapters/plugin-updater.js');
-    const { ScutechRedmineClient } = await import('../src/adapters/scutech-redmine-client.js');
+    const { RedmineClient } = await import('../src/adapters/redmine-client.js');
     const { DomainGuardrailService } = await import('../src/domain/guardrail-service.js');
 
     // 1. Plugin updater manifest validation & check/apply semantics
@@ -2403,14 +2405,14 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     try {
       process.env.REDMINE_API_KEY = 'env_key_t33';
       const c1 = normalizePluginConfig(
-        { apiKey: 'legacy_key', baseUrl: 'https://redmine.scutech.com/redmine/' },
+        { apiKey: 'legacy_key', baseUrl: 'https://redmine.example.com/redmine/' },
         { resolvedCredential: { recordKey: 'cred_record_key', refKey: 'cred_ref_key' } }
       );
       assert.equal(c1.apiKey, 'cred_record_key');
       assert.equal(c1.configSource, 'credentials');
 
       const c2 = normalizePluginConfig(
-        { apiKey: '', baseUrl: 'https://redmine.scutech.com/redmine/' },
+        { apiKey: '', baseUrl: 'https://redmine.example.com/redmine/' },
         { resolvedCredential: { recordKey: '', refKey: 'cred_ref_key' } }
       );
       assert.equal(c2.apiKey, 'cred_ref_key');
@@ -2438,8 +2440,8 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     const seenUrls = [];
     let digestIssueCalls = 0;
     let fakeNow = Date.parse('2026-12-22T08:00:00Z');
-    const client = new ScutechRedmineClient(
-      normalizePluginConfig({ baseUrl: 'http://127.0.0.1:19995/redmine/', apiKey: 'secret_t33' }),
+    const client = new RedmineClient(
+      normalizePluginConfig({ baseUrl: 'http://127.0.0.1:19995/redmine/', apiKey: 'secret_t33', defaultProjectId: 13, defaultProjectKey: 'demo-proj' }),
       {
         nowFn: () => fakeNow,
         fetchImpl: async (url) => {
@@ -2540,7 +2542,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
       effect: () => () => {},
       inject: () => () => {},
     };
-    await plugin.apply(mockCtx, { apiKey: { get: () => 'legacy_migrate_key_123' }, baseUrl: { get: () => 'https://redmine.scutech.com/redmine/' } });
+    await plugin.apply(mockCtx, { apiKey: { get: () => 'legacy_migrate_key_123' }, baseUrl: { get: () => 'https://redmine.example.com/redmine/' } });
     assert.deepEqual(
       credRecords.get('dsh-redmine/default'),
       { kind: 'api-key', key: 'legacy_migrate_key_123' },
@@ -2548,8 +2550,8 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     );
 
     // 5. Major 4 regression: getActivityDigest throws when all 3 role queries fail (no false-empty 45s cache)
-    const failingClient = new ScutechRedmineClient(
-      normalizePluginConfig({ baseUrl: 'http://127.0.0.1:19994/redmine/', apiKey: 'secret_t33_fail' }),
+    const failingClient = new RedmineClient(
+      normalizePluginConfig({ baseUrl: 'http://127.0.0.1:19994/redmine/', apiKey: 'secret_t33_fail', defaultProjectId: 13, defaultProjectKey: 'demo-proj' }),
       {
         nowFn: () => fakeNow,
         fetchImpl: async (url) => {
@@ -2597,7 +2599,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
         return () => {};
       },
     };
-    await plugin.apply(httpCtx, { apiKey: { get: () => '' }, baseUrl: { get: () => 'https://redmine.scutech.com/redmine/' } });
+    await plugin.apply(httpCtx, { apiKey: { get: () => '' }, baseUrl: { get: () => 'https://redmine.example.com/redmine/' } });
     const callRoute = async (method, urlPath, bodyObj = undefined) => {
       let code = 0;
       const chunks = [];
@@ -2647,13 +2649,13 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     } = await import('../src/adapters/forge-bridge.js');
 
     // 1. URL extraction, canonicalization, and credential rejection
-    assert.equal(normalizeGitlabMrUrl('https://user:pass@gitlab.scutech.com/a/b/-/merge_requests/1'), null);
+    assert.equal(normalizeGitlabMrUrl('https://user:pass@gitlab.example.com/a/b/-/merge_requests/1'), null);
     assert.equal(
-      normalizeGitlabMrUrl('https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420/diffs?view=inline).')?.url,
-      'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420'
+      normalizeGitlabMrUrl('https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/420/diffs?view=inline).')?.url,
+      'https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/420'
     );
     const extracted = extractGitlabMrUrls(
-      'See https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420/commits and https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420.'
+      'See https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/420/commits and https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/420.'
     );
     assert.equal(extracted.length, 1);
     assert.equal(extracted[0].iid, 420);
@@ -2662,7 +2664,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     // 2. Multi-source resolution (url + session + branch findByHead) + deduplication + 60s cache
     let findByHeadCalls = 0;
     let fakeNow = Date.parse('2026-12-22T09:00:00Z');
-    const repo = { forge: 'gitlab', host: 'gitlab.scutech.com', owner: 'dbackup', name: 'dbackup2' };
+    const repo = { forge: 'gitlab', host: 'gitlab.example.com', owner: 'demo-app', name: 'demo-proj' };
     const trackedCalls = [];
     const mockForge = {
       readiness: async (target, signal) => {
@@ -2670,7 +2672,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
         if (!target || typeof target.host !== 'string' || !target.host) throw new TypeError('readiness requires host');
         return { state: 'ready' };
       },
-      repositoryFromRemote: (remote) => (remote.includes('gitlab.scutech.com') ? repo : undefined),
+      repositoryFromRemote: (remote) => (remote.includes('gitlab.example.com') ? repo : undefined),
       changeRequestFromUrl: (url) => {
         const m = /merge_requests\/(\d+)/.exec(url);
         return m ? { repository: repo, number: Number(m[1]) } : undefined;
@@ -2688,7 +2690,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
         if (ref.number === 420) {
           return {
             ref,
-            url: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420',
+            url: 'https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/420',
             title: 'fix(#135054): unmount dedup pool',
             state: 'open',
             draft: false,
@@ -2706,7 +2708,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
           return {
             snapshot: {
               ref,
-              url: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/421',
+              url: 'https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/421',
               title: 'Draft: follow-up test for #135054',
               state: 'open',
               draft: true,
@@ -2724,7 +2726,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     const mockForgeSession = {
       changeRequests: () => [
         {
-          url: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420',
+          url: 'https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/420',
           ref: { repository: repo, number: 420 },
           // Exact DSH 0.3.0-rc.4 SessionChangeRequest shape (`update.snapshot`)
           update: { key: 'gitlab:420', fetchedAt: '2026-12-22T08:50:00Z', snapshot: { title: 'fix(#135054): unmount dedup pool', state: 'open', headBranch: 'feat/cnware-fix' } },
@@ -2739,13 +2741,13 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
       getForge: () => mockForge,
       getForgeSession: () => mockForgeSession,
       nowFn: () => fakeNow,
-      readOriginRemoteFn: async () => 'git@gitlab.scutech.com:dbackup/dbackup2.git',
+      readOriginRemoteFn: async () => 'git@gitlab.example.com:demo-app/demo-proj.git',
     });
 
     const sampleDetail = {
       id: 135054,
-      customFields: { cf_56: 'feat/cnware-fix' },
-      rawDescriptionTextile: 'MR: https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/420/diffs',
+      customFields: { branch: 'feat/cnware-fix' },
+      rawDescriptionTextile: 'MR: https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/420/diffs',
       journals: [],
     };
     const r1 = await bridge.resolveLinkedMergeRequests({
@@ -2771,7 +2773,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
 
     // Protected branch (main) must skip findByHead
     await bridge.resolveLinkedMergeRequests({
-      issueDetail: { id: 135054, customFields: { cf_56: 'main' }, rawDescriptionTextile: '', journals: [] },
+      issueDetail: { id: 135054, customFields: { branch: 'main' }, rawDescriptionTextile: '', journals: [] },
       session: { id: 's-1' },
       workspaceRoot: '/tmp/ws',
     });
@@ -2789,7 +2791,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
         readiness: async () => ({ state: 'unauthenticated', signIn: { command: 'glab auth login' } }),
         repositoryFromRemote: () => repo,
       }),
-      readOriginRemoteFn: async () => 'https://gitlab.scutech.com/dbackup/dbackup2.git',
+      readOriginRemoteFn: async () => 'https://gitlab.example.com/demo-app/demo-proj.git',
     });
     const unauthRes = await unauthBridge.resolveLinkedMergeRequests({ issueDetail: sampleDetail });
     assert.equal(unauthRes.forgeState, 'unauthenticated');
@@ -2802,16 +2804,16 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
       getForge: () => ({
         readiness: async (target, signal) => {
           assert.ok(signal instanceof AbortSignal);
-          assert.equal(target.host, 'gitlab.scutech.com');
-          return { state: 'unavailable', message: 'forge-gitlab does not serve gitlab.scutech.com' };
+          assert.equal(target.host, 'gitlab.example.com');
+          return { state: 'unavailable', message: 'forge-gitlab does not serve gitlab.example.com' };
         },
         repositoryFromRemote: () => repo,
       }),
-      readOriginRemoteFn: async () => 'https://gitlab.scutech.com/dbackup/dbackup2.git',
+      readOriginRemoteFn: async () => 'https://gitlab.example.com/demo-app/demo-proj.git',
     });
     const unavailRes = await unavailBridge.resolveLinkedMergeRequests({ issueDetail: sampleDetail });
     assert.equal(unavailRes.forgeState, 'degraded', 'unavailable must map to degraded, not tool-missing');
-    assert.ok(unavailRes.forgeHint.includes('does not serve gitlab.scutech.com'));
+    assert.ok(unavailRes.forgeHint.includes('does not serve gitlab.example.com'));
 
     let emptyHostReadinessCalls = 0;
     const noHostBridge = new RedmineForgeBridge({
@@ -2834,7 +2836,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
       getForge: () => ({
         readiness: async () => ({ state: 'ready' }),
         changeRequestFromUrl: () => ({ repository: repo, number: 500 }),
-        changeRequestUrl: () => 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/500',
+        changeRequestUrl: () => 'https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/500',
         latest: () => undefined,
         watch: (_ref, cb) => {
           cb({ key: 'k', fetchedAt: '2026-12-22T09:00:00Z', brief: { state: 'merged', title: 'Sync brief MR', checksRollup: 'success' } });
@@ -2843,7 +2845,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
       }),
     });
     const watchRes = await watchBridge.resolveLinkedMergeRequests({
-      issueDetail: { id: 500, customFields: {}, rawDescriptionTextile: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/500', journals: [] },
+      issueDetail: { id: 500, customFields: {}, rawDescriptionTextile: 'https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/500', journals: [] },
     });
     assert.equal(syncDisposed, 1, 'Synchronous watch settlement must still invoke returned disposer');
     assert.equal(watchRes.items[0].state, 'merged');
@@ -2854,7 +2856,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
       getForge: () => ({
         readiness: async () => ({ state: 'ready' }),
         changeRequestFromUrl: () => ({ repository: repo, number: 501 }),
-        changeRequestUrl: () => 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/501',
+        changeRequestUrl: () => 'https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/501',
         latest: () => undefined,
         watch: (_ref, cb) => {
           queueMicrotask(() => cb({ key: 'k', fetchedAt: '2026-12-22T09:00:00Z', failure: { message: 'boom' } }));
@@ -2863,16 +2865,16 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
       }),
     });
     const failWatchRes = await failWatchBridge.resolveLinkedMergeRequests({
-      issueDetail: { id: 501, customFields: {}, rawDescriptionTextile: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/501', journals: [] },
+      issueDetail: { id: 501, customFields: {}, rawDescriptionTextile: 'https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/501', journals: [] },
     });
     assert.ok(Date.now() - t0Fail < 500, 'Failure update must short-circuit hydration immediately');
     assert.equal(failWatchRes.items[0].state, null);
 
     const { normalizePluginConfig } = await import('../src/config.js');
-    const badRepoCfg = normalizePluginConfig({ apiKey: 'k_valid', defaultGitlabRepoUrl: 'not a valid url' });
+    const badRepoCfg = normalizePluginConfig({ baseUrl: 'https://redmine.example.com/', apiKey: 'k_valid', defaultGitlabRepoUrl: 'not a valid url' });
     assert.equal(badRepoCfg.defaultGitlabRepoUrl, '', 'Malformed optional defaultGitlabRepoUrl must be ignored, not crash runtime');
-    const sshRepoCfg = normalizePluginConfig({ apiKey: 'k_valid', defaultGitlabRepoUrl: 'git@gitlab.scutech.com:dbackup/dbackup2.git' });
-    assert.equal(sshRepoCfg.defaultGitlabRepoUrl, 'git@gitlab.scutech.com:dbackup/dbackup2.git');
+    const sshRepoCfg = normalizePluginConfig({ baseUrl: 'https://redmine.example.com/', apiKey: 'k_valid', defaultGitlabRepoUrl: 'git@gitlab.example.com:demo-app/demo-proj.git' });
+    assert.equal(sshRepoCfg.defaultGitlabRepoUrl, 'git@gitlab.example.com:demo-app/demo-proj.git');
 
     // 4. trackMergeRequestInSession validation & execution
     await assert.rejects(
@@ -2881,11 +2883,11 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
     );
     const tracked = await bridge.trackMergeRequestInSession({
       session: { id: 's-1' },
-      url: 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/421/diffs',
+      url: 'https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/421/diffs',
     });
     assert.equal(tracked.tracked, true);
     assert.equal(tracked.iid, 421);
-    assert.deepEqual(trackedCalls, ['https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/421']);
+    assert.deepEqual(trackedCalls, ['https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/421']);
   });
 
   await t.test('T-35: write CSRF matrix allows client-header proof for LAN/proxy/app carriers while keeping Host, Origin, Sec-Fetch-Site, and duplicate-header fences strict', async () => {
@@ -3123,7 +3125,7 @@ test('Adversarial Goldfish audit regression suite (T-17 through T-35)', async (t
       ['applyPluginUpdate', () => client.applyPluginUpdate({ expectedVersion: '0' }), 'POST', 'application/json'],
       [
         'trackSessionMr',
-        () => client.trackSessionMr('s1', 'https://gitlab.scutech.com/dbackup/dbackup2/-/merge_requests/1'),
+        () => client.trackSessionMr('s1', 'https://gitlab.example.com/demo-app/demo-proj/-/merge_requests/1'),
         'POST',
         'application/json',
       ],

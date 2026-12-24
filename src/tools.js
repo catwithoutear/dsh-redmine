@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
-import { RedmineHttpError } from './adapters/scutech-redmine-client.js';
-import { formatShanghaiDate, scrubSecretFromText } from './constants.js';
+import { RedmineHttpError } from './adapters/redmine-client.js';
+import { formatDateInTimezone, scrubSecretFromText } from './constants.js';
 import { DomainValidationError } from './domain/transition-validator.js';
 
 /**
@@ -88,6 +88,20 @@ export class RedmineToolBridge {
           latestIssue: err.payload?.latestIssue,
         };
       }
+      if (
+        err.code === 'PROFILE_INSTANCE_MISMATCH' ||
+        err.code === 'PROFILE_LOAD_FAILED' ||
+        err.code === 'PROFILE_FIELD_DRIFT_UNACKNOWLEDGED' ||
+        err.code === 'SUBISSUE_TEMPLATE_NOT_CONFIGURED' ||
+        err.code === 'TIME_TRACKING_DISABLED' ||
+        err.code === 'PROJECT_NOT_CONFIGURED'
+      ) {
+        return {
+          ok: false,
+          code: err.code,
+          message: safeMsg,
+        };
+      }
       return {
         ok: false,
         code: 'INVALID_PARAMS',
@@ -169,6 +183,8 @@ export class RedmineToolBridge {
             ok: true,
             journalId: result.journalId,
             textile: result.textile,
+            formatUsed: result.formatUsed,
+            ...(result.formatWarning ? { formatWarning: result.formatWarning } : {}),
           };
         } catch (err) {
           return this._mapErrorToToolResult(err);
@@ -181,13 +197,12 @@ export class RedmineToolBridge {
         if (!resolved.ok) return resolved.error;
 
         try {
+          const { parentIssueId: _ignoredParent, ...restInput } = input;
           const created = await this.guardrails.createTestSubissue(
             resolved.issueId,
             {
-              subject: input.subject,
-              cf_56: input.cf_56,
-              cf_127: input.cf_127,
-              assigneeId: input.assigneeId,
+              templateKey: input.templateKey || 'test',
+              ...restInput,
             },
             { workspaceRoot: sessCtx.workspaceRoot }
           );
@@ -208,7 +223,7 @@ export class RedmineToolBridge {
 
         const spentOn = input.spentOn
           ? String(input.spentOn).trim()
-          : formatShanghaiDate(this.guardrails.nowFn());
+          : formatDateInTimezone(this.guardrails.nowFn(), this.config.timezone);
 
         const batchIdempotencyKey = `agent-tool-${crypto.randomBytes(8).toString('hex')}`;
         const clientEntryId = 'entry-1';
@@ -296,7 +311,7 @@ export class RedmineToolBridge {
     const toolSpecs = [
       {
         name: 'redmine_get_issue_context',
-        description: '读取当前绑定或指定 DBackup Redmine 单据的完整详情、父子任务层级、阻塞关系、关联 Wiki 与本地排查笔记。',
+        description: '读取当前绑定或指定 Redmine 单据的完整详情、父子任务层级、阻塞关系、关联 Wiki 与本地排查笔记。',
         parameters: {
           type: 'object',
           additionalProperties: false,
@@ -313,7 +328,7 @@ export class RedmineToolBridge {
       },
       {
         name: 'redmine_update_issue',
-        description: '更新 Redmine 单据状态（支持中英文名如 "Resolved" / "已解决"）或自定义字段，自动执行并发校验、必填项诊断与写后状态核查。',
+        description: '更新 Redmine 单据状态（支持中英文状态名如 "Resolved" / "已解决"）或自定义字段，自动执行并发校验、必填项诊断与写后状态核查。',
         parameters: {
           type: 'object',
           additionalProperties: false,
@@ -321,7 +336,7 @@ export class RedmineToolBridge {
             issueId: { type: 'integer', minimum: 1, description: '目标单据号；省略时使用当前会话绑定单据。' },
             statusId: { type: 'integer', minimum: 1, description: '目标状态数字 ID。' },
             statusName: { type: 'string', description: '目标状态名（支持中英文，如 "In Progress" / "处理中" / "Resolved" / "已解决"）。' },
-            customFields: { type: 'object', additionalProperties: true, description: '需要更新的自定义字段映射（如 cf_56、cf_146）。' },
+            customFields: { type: 'object', additionalProperties: true, description: '需要更新的自定义字段映射（键为动态字段键或 byId/extraFields）。' },
             expectedUpdatedOnUtc: { type: 'string', description: '乐观并发校验时间戳（来自最近一次单据读取）。' },
           },
         },
@@ -332,7 +347,7 @@ export class RedmineToolBridge {
       },
       {
         name: 'redmine_add_comment',
-        description: '将 Markdown 排查结论安全转译为 Scutech Textile（保留宏与代码特殊符号）并发表为单据评论。',
+        description: '按当前实例配置的文本格式（Textile / Markdown / 纯文本安全回退）发表 Redmine 单据评论。',
         parameters: {
           type: 'object',
           additionalProperties: false,
@@ -350,18 +365,19 @@ export class RedmineToolBridge {
       },
       {
         name: 'redmine_create_test_subissue',
-        description: '在父任务下创建 Test (id=5) 提测子任务，强校验分支名称 (cf_56) 与测试任务类型 (cf_127)。',
+        description: '在父任务下按 Profile 子单模板（默认 key: "test"）或显式 trackerId 创建子任务并校验必填字段。',
         parameters: {
           type: 'object',
-          additionalProperties: false,
+          additionalProperties: true,
           properties: {
             parentIssueId: { type: 'integer', minimum: 1, description: '父单据号；省略时使用当前会话绑定单据。' },
-            subject: { type: 'string', description: '提测子任务标题。' },
-            cf_56: { type: 'string', description: '代码分支名称（cf_56）。' },
-            cf_127: { type: 'string', description: '测试任务类型（cf_127）。' },
-            assigneeId: { type: 'integer', minimum: 1, description: '测试负责人用户 ID（可选）。' },
+            templateKey: { type: 'string', description: 'Profile subissueTemplates 中的模板 key（默认 "test"）。' },
+            trackerId: { type: 'integer', minimum: 1, description: '可选：显式指定子任务 Tracker ID（覆盖模板）。' },
+            subject: { type: 'string', description: '子任务标题。' },
+            customFields: { type: 'object', additionalProperties: true, description: '可选：自定义字段值映射。' },
+            assigneeId: { type: 'integer', minimum: 1, description: '指派人用户 ID（可选）。' },
           },
-          required: ['subject', 'cf_56', 'cf_127'],
+          required: ['subject'],
         },
         output: outputSpec,
         execute: handlers.redmine_create_test_subissue,
@@ -378,7 +394,7 @@ export class RedmineToolBridge {
             issueId: { type: 'integer', minimum: 1, description: '目标单据号；省略时使用当前会话绑定单据。' },
             hours: { type: 'number', description: '工时小时数（> 0）。' },
             activityId: { type: 'integer', minimum: 1, description: '工时活动 ID。' },
-            spentOn: { type: 'string', description: '日期 YYYY-MM-DD（Asia/Shanghai 口径，默认当日）。' },
+            spentOn: { type: 'string', description: '日期 YYYY-MM-DD（按已配置 IANA 时区口径，默认当日）。' },
             comments: { type: 'string', description: '工时说明（可选）。' },
             forceCreate: { type: 'boolean', description: '同日同单同活动分段工时确认标记（默认 false）。' },
             allowOverQuota: { type: 'boolean', description: '允许超出当日工时定额（默认 false）。' },

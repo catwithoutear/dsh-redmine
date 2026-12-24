@@ -43,6 +43,7 @@ export class RedmineCompanionBar {
     this.api = opts.apiClient;
     this.sessionId = opts.sessionId;
     this.onStageTimesheetEntry = opts.onStageTimesheetEntry || null;
+    this.timeTrackingEnabled = opts.timeTrackingEnabled !== false;
     this.onOpenIssueInWorkbench = opts.onOpenIssueInWorkbench || null;
     this.onNotify = opts.onNotify || (() => {});
     this.onProjectionChange = typeof opts.onProjectionChange === 'function' ? opts.onProjectionChange : null;
@@ -169,6 +170,13 @@ export class RedmineCompanionBar {
     }
   }
 
+  setTimeTrackingEnabled(enabled) {
+    const next = enabled !== false;
+    if (this.timeTrackingEnabled === next) return;
+    this.timeTrackingEnabled = next;
+    this.render();
+  }
+
   render() {
     if (!this.mountEl) return;
     const bound = this.projection?.boundIssue;
@@ -186,8 +194,8 @@ export class RedmineCompanionBar {
     }
 
     const isRunning = Boolean(this.projection?.timer?.running);
-    const branchHtml = bound.branchCf56
-      ? `<span class="rm-badge rm-code" data-tone="doing">${escapeText(bound.branchCf56)}</span>`
+    const branchHtml = bound.branch
+      ? `<span class="rm-badge rm-code" data-tone="doing">${escapeText(bound.branch)}</span>`
       : '';
     const parentHtml = bound.parentSummary
       ? `<span class="rm-badge" data-tone="todo">父单 #${Number(bound.parentSummary.id)}</span>`
@@ -207,7 +215,7 @@ export class RedmineCompanionBar {
         <div class="rm-companion-right">
           <span class="rm-code" data-role="companion-timer-readout" aria-live="off">${formatDurationHms(this._getLiveElapsedSec())}</span>
           <button type="button" class="rm-btn" data-action="toggle-timer">${isRunning ? '暂停计时' : '开始计时'}</button>
-          <button type="button" class="rm-btn rm-btn-primary" data-action="stage-hours">记工时</button>
+          ${this.timeTrackingEnabled ? '<button type="button" class="rm-btn rm-btn-primary" data-action="stage-hours">记工时</button>' : ''}
         </div>
       </header>
     `;

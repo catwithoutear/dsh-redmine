@@ -50,6 +50,10 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
         Boolean(v.apiKey),
         v.defaultProjectId || 0,
         v.defaultProjectKey || '',
+        v.textFormatting || 'auto',
+        v.timezone || '',
+        v.profile?.name || '',
+        v.profile?.instanceBaseUrl || '',
         v.allowInsecureTls || false,
         v.krokiBaseUrl || '',
       ]);
@@ -59,6 +63,7 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
       if (!workbenchRef.current) return undefined;
       const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
       const mountThemeMode = latestThemeRef.current;
+      let companion = null;
       const workbench = new RedmineWorkbenchView({
         mountEl: workbenchRef.current,
         apiClient,
@@ -68,6 +73,21 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
         themeOverride: mountThemeMode !== 'auto',
         themeManagedExternally: true,
         onOpenSettings,
+        onBootstrapLoaded: (boot) => {
+          if (companion && boot?.capabilities && typeof boot.capabilities.timeTracking === 'boolean') {
+            companion.setTimeTrackingEnabled(boot.capabilities.timeTracking);
+          }
+        },
+        onSelectProject: async ({ id, identifier }) => {
+          const form = configBridge?.getForm?.();
+          if (!form) {
+            throw new Error('当前宿主未提供可写配置表单，请手动在设置页填写项目 ID');
+          }
+          await form.set('schemaVersion', 2);
+          await form.set('defaultProjectId', Number(id));
+          await form.set('defaultProjectKey', String(identifier || ''));
+          configBridge.notifySaved();
+        },
         onOpenForgeMr,
         onOwnIssueMutation: (issueId, updatedOnUtc) => activityMonitor?.recordOwnMutation(issueId, updatedOnUtc),
         onMarkActivityRead: () => activityMonitor?.markAllRead(),
@@ -78,7 +98,6 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
         workbench.setActivityItems(activityMonitor.getSnapshot().unreadItems);
       }
 
-      let companion = null;
       if (sessionId && companionRef.current) {
         companion = new RedmineCompanionBar({
           mountEl: companionRef.current,

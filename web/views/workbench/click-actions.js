@@ -221,6 +221,47 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
       if (wb.onOpenSettings) wb.onOpenSettings();
       return;
 
+    case 'pick-initial-project': {
+      const pid = Number(targetEl.getAttribute('data-project-id') || 0);
+      const pkey = targetEl.getAttribute('data-project-key') || '';
+      if (!Number.isInteger(pid) || pid <= 0) return;
+      if (wb.onSelectProject) {
+        try {
+          await wb.onSelectProject({ id: pid, identifier: pkey });
+          wb.state.bannerMessage = `已选择默认项目 ${pkey || `#${pid}`}`;
+          await wb.loadBootstrapAndIssues();
+        } catch (err) {
+          wb.state.loadErrorMessage = err?.message || '保存默认项目失败';
+          renderBannerDom(wb);
+        }
+      } else if (wb.onOpenSettings) {
+        wb.onOpenSettings();
+      } else {
+        wb.state.bannerMessage = `请在 Redmine 设置页将默认项目设置为 #${pid}${pkey ? ` (${pkey})` : ''}`;
+        renderBannerDom(wb);
+      }
+      return;
+    }
+
+    case 'ack-profile-drift': {
+      const fp = targetEl.getAttribute('data-drift-fp') || '';
+      if (!fp || typeof wb.api?.acknowledgeProfileDrift !== 'function') return;
+      try {
+        await wb.api.acknowledgeProfileDrift(fp);
+        wb.state.bannerMessage = '已确认本会话继续使用当前自定义 Profile';
+        await wb.loadBootstrapAndIssues();
+      } catch (err) {
+        wb.state.loadErrorMessage = err?.message || '确认 Profile 漂移失败';
+        renderBannerDom(wb);
+      }
+      return;
+    }
+
+    case 'dismiss-onboarding-banner':
+      wb.state.onboardingDismissed = true;
+      renderBannerDom(wb);
+      return;
+
     case 'toggle-detail-expand': {
       stopDetailResize(wb);
       if (wb.state.openMenuId === 'transition') {
@@ -334,6 +375,10 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
       if (!md.trim()) return;
       const res = await wb.api.previewMarkdown(md, { appendAiNote: false });
       wb.state.commentPreviewHtml = res.renderedHtml;
+      if (res.formatWarning) {
+        wb.state.bannerMessage = res.formatWarning;
+        renderBannerDom(wb);
+      }
       wb._renderDetailRegion();
       return;
     }
@@ -401,23 +446,26 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
     case 'stage-issue-hour': {
       const d = wb.state.activeDetail;
       if (!d) return;
+      const defaultActId = wb.state.bootstrap?.activities?.[0]?.id || 1;
       wb.stageTimesheetEntry({
         issueId: d.id,
         subject: d.subject,
         hours: 2.0,
-        activityId: d.tracker.id === 5 ? 17 : 27,
+        activityId: defaultActId,
       });
       return;
     }
 
-    case 'add-preset-entry':
+    case 'add-preset-entry': {
+      const fallbackActId = wb.state.bootstrap?.activities?.[0]?.id || 1;
       wb.stageTimesheetEntry({
         issueId: Number(targetEl.getAttribute('data-issue-id')),
         subject: targetEl.getAttribute('data-title') || '',
         hours: Number(targetEl.getAttribute('data-hours') || 1.0),
-        activityId: Number(targetEl.getAttribute('data-activity-id') || 34),
+        activityId: Number(targetEl.getAttribute('data-activity-id') || fallbackActId),
       });
       return;
+    }
 
     case 'remove-staged-entry': {
       const idx = Number(targetEl.getAttribute('data-index'));

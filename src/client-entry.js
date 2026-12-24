@@ -17,6 +17,7 @@ import { createConfigBridge } from './client/config-bridge.js';
 import { createActivityMonitor } from './client/activity-monitor.js';
 import { createForgeNavigationActions } from './client/forge-actions.js';
 import { makeEmbeddedWorkbench } from './client/embedded-workbench.js';
+import { makeSettingsProfileCard } from './client/settings-profile-card.js';
 import { makeSettingsUpdateCard } from './client/settings-update-card.js';
 import { makeSettingsPanel } from './client/settings-panel.js';
 import { makeDrawerSections } from './client/drawer-sections.js';
@@ -27,8 +28,9 @@ export function makeClientPlugin(React) {
   const tokensCss = typeof TOKENS_CSS === 'string' ? TOKENS_CSS : '';
   const { RedmineIcon, StyleSheet } = makeClientUiPrimitives(React, tokensCss);
   const EmbeddedWorkbench = makeEmbeddedWorkbench(React, { StyleSheet });
+  const SettingsProfileCard = makeSettingsProfileCard(React);
   const SettingsUpdateCard = makeSettingsUpdateCard(React);
-  const SettingsPanel = makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard });
+  const SettingsPanel = makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, SettingsUpdateCard });
   const DrawerSections = makeDrawerSections(React);
   const RedmineIssueDrawer = makeRightSidebarDrawer(React, { StyleSheet, DrawerSections });
 

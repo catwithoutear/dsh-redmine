@@ -35,6 +35,7 @@ jobs:
       - name: Execute pre-release verification gates
         run: |
           npm run check:dsh
+          npm run check:sanitized
           npm run probe:self-test
           npm test
 

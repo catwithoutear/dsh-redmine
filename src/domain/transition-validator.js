@@ -1,13 +1,20 @@
 import {
-  CUSTOM_FIELD_CATALOG,
-  SCUTECH_STATUS_CATALOG,
-  formatShanghaiDate,
+  DEFAULT_STANDARD_STATUS_CATALOG,
+  customFieldKey,
+  formatDateInTimezone,
   getStatusMetadataById,
-  isIssueStatusResolvedOrClosed,
-  resolveCustomFieldMetaByNameOrKey,
   resolveStatusAlias,
+  toPublicStatusDto,
 } from '../constants.js';
-import { RedmineHttpError } from '../adapters/scutech-redmine-client.js';
+import {
+  findFieldMetaByNameOrKey,
+  findSubissueTemplate,
+  getBranchFieldId,
+  getFieldMetaById,
+  getMatchingTransitionRequiredFieldIds,
+  getMultiAssigneeFieldId,
+} from '../profile.js';
+import { RedmineHttpError } from '../adapters/redmine-client.js';
 
 export class DomainValidationError extends Error {
   constructor(message, { statusCode = 400, code = 'INVALID_PARAMS', payload = {} } = {}) {
@@ -21,38 +28,44 @@ export class DomainValidationError extends Error {
 
 export class TransitionValidator {
   /**
-   * @param {import('../adapters/scutech-redmine-client.js').ScutechRedmineClient} client
+   * @param {import('../adapters/redmine-client.js').RedmineClient} client
    * @param {import('../adapters/textile-macro-codec.js').TextileMacroCodec} codec
+   * @param {{ assertProfileWriteAllowed?: () => void }} [opts]
    */
-  constructor(client, codec) {
+  constructor(client, codec, opts = {}) {
     this.client = client;
     this.codec = codec;
+    this.assertProfileWriteAllowed =
+      typeof opts.assertProfileWriteAllowed === 'function' ? opts.assertProfileWriteAllowed : () => {};
   }
 
   /**
-   * Resolves bilingual `statusId` / `statusName` (e.g. `'Resolved'` or `'已解决'` -> `id: 3`).
-   * Rejects conflicting `statusId` + `statusName` pairs with `400 INVALID_STATUS_PARAMS`.
+   * Resolves bilingual `statusId` / `statusName` (e.g. `'Resolved'` or `'已解决'`) against discovered
+   * dynamic instance statuses first, then standard semantics. Rejects conflicting pairs with `400 INVALID_STATUS_PARAMS`.
    */
   resolveTargetStatus({ statusId, statusName } = {}) {
     const hasId = statusId !== undefined && statusId !== null && statusId !== '';
     const hasName = statusName !== undefined && statusName !== null && String(statusName).trim() !== '';
     if (!hasId && !hasName) return null;
 
+    const dynamicStatuses = typeof this.client?.getCachedStatuses === 'function' ? this.client.getCachedStatuses() : [];
+    const catalogById = new Map(dynamicStatuses.map((s) => [Number(s.id), s]));
+
     let byIdMeta = null;
     if (hasId) {
-      const numericId = typeof statusId === "boolean" ? NaN : Number(statusId);
+      const numericId = typeof statusId === 'boolean' ? NaN : Number(statusId);
       if (!Number.isInteger(numericId) || numericId <= 0) {
         throw new DomainValidationError(`非法的目标状态 ID: ${statusId}`, {
           statusCode: 400,
           code: 'INVALID_STATUS_PARAMS',
         });
       }
-      byIdMeta = getStatusMetadataById(numericId);
+      byIdMeta = getStatusMetadataById(numericId, '', { catalogById });
     }
 
     let byNameMeta = null;
     if (hasName) {
-      const matched = resolveStatusAlias(String(statusName));
+      const matched = resolveStatusAlias(String(statusName), dynamicStatuses);
       if (!matched) {
         throw new DomainValidationError(`无法识别的状态名称: "${statusName}"`, {
           statusCode: 400,
@@ -76,80 +89,93 @@ export class TransitionValidator {
   }
 
   /**
-   * Extracts `allowed_statuses` from live detail payload (`supportsAllowedStatuses: true`),
-   * falling back to `SCUTECH_STATUS_CATALOG` only if upstream omits it.
+   * Strictly extracts `allowed_statuses` from live detail payload (Redmine 5.0+):
+   * - Uses `'allowed_statuses' in rawIssue` (own property check) so a legitimate empty array `[]`
+   *   (no edit permission or terminal state) is NEVER misclassified as an old Redmine fallback.
+   * - Falls back to dynamically fetched `/issue_statuses.json` (or standard statuses) ONLY when
+   *   the `allowed_statuses` key is absent from the response.
    */
   extractAllowedStatuses(rawIssue) {
-    if (Array.isArray(rawIssue?.allowed_statuses) && rawIssue.allowed_statuses.length > 0) {
+    if (
+      rawIssue &&
+      Object.prototype.hasOwnProperty.call(rawIssue, 'allowed_statuses') &&
+      Array.isArray(rawIssue.allowed_statuses)
+    ) {
       return {
         allowedStatuses: rawIssue.allowed_statuses.map((s) => {
-          const meta = getStatusMetadataById(s.id, s.name);
-          return {
-            id: meta.id,
-            name: String(s.name || meta.name),
-            displayLabelZh: meta.displayLabelZh,
-            columnKey: meta.columnKey,
-            isClosed: meta.isClosed,
-            isOnHold: meta.isOnHold,
-          };
+          const meta = this.client.resolveStatusMetadata(s);
+          return toPublicStatusDto({
+            ...meta,
+            name: String(s?.name || meta.name),
+          });
         }),
         allowedStatusesSource: 'upstream',
       };
     }
+
+    const dynamicStatuses = typeof this.client?.getCachedStatuses === 'function' ? this.client.getCachedStatuses() : [];
+    const fallbackList = dynamicStatuses.length > 0 ? dynamicStatuses : DEFAULT_STANDARD_STATUS_CATALOG;
     return {
-      allowedStatuses: SCUTECH_STATUS_CATALOG.map((s) => ({
-        id: s.id,
-        name: s.name,
-        displayLabelZh: s.displayLabelZh,
-        columnKey: s.columnKey,
-        isClosed: s.isClosed,
-        isOnHold: s.isOnHold,
-      })),
+      allowedStatuses: fallbackList.map(toPublicStatusDto),
       allowedStatusesSource: 'static_fallback',
     };
   }
 
   /**
-   * Converts a `Partial<IssueCustomFieldsDto>` object into Redmine's numeric `{ id, value }[]` array.
+   * Converts dynamic custom-field patches (`cf_<id>`, `extraFields`, `byId`) into Redmine's
+   * numeric `{ id, value }[]` wire payload with zero hardcoded instance field IDs.
    */
   serializeCustomFieldsForRedmine(customFieldsPatch = {}) {
     if (!customFieldsPatch || typeof customFieldsPatch !== 'object') return [];
+    const profile = this.client?.profile;
+    const multiAssigneeFieldId = getMultiAssigneeFieldId(profile);
     const serialized = [];
     const seenCfIds = new Set();
 
-    for (const meta of Object.values(CUSTOM_FIELD_CATALOG)) {
-      if (Object.prototype.hasOwnProperty.call(customFieldsPatch, meta.key)) {
-        const val = customFieldsPatch[meta.key];
-        if (val !== undefined) {
-          seenCfIds.add(meta.id);
-          serialized.push({
-            id: meta.id,
-            value: meta.multiple
-              ? Array.isArray(val)
-                ? val.map(String)
-                : val
-                  ? [String(val)]
-                  : []
-              : String(val ?? ''),
-          });
-        }
+    const pushField = (cfId, val) => {
+      if (!Number.isInteger(cfId) || cfId <= 0 || val === undefined || seenCfIds.has(cfId)) return;
+      seenCfIds.add(cfId);
+      const fm = getFieldMetaById(profile, cfId);
+      const isMultiple = Boolean(fm?.multiple || cfId === multiAssigneeFieldId);
+      serialized.push({
+        id: cfId,
+        value: isMultiple
+          ? Array.isArray(val)
+            ? val.map(String)
+            : val
+              ? [String(val)]
+              : []
+          : Array.isArray(val)
+            ? val.map(String)
+            : String(val ?? ''),
+      });
+    };
+
+    for (const [rawKey, val] of Object.entries(customFieldsPatch)) {
+      const m = /^cf_(\d+)$/i.exec(rawKey);
+      if (m) {
+        pushField(Number(m[1]), val);
+      }
+    }
+
+    if (customFieldsPatch.byId && typeof customFieldsPatch.byId === 'object') {
+      for (const [rawId, entry] of Object.entries(customFieldsPatch.byId)) {
+        const cfId = Number(rawId);
+        const val = entry && typeof entry === 'object' && !Array.isArray(entry) && 'value' in entry ? entry.value : entry;
+        pushField(cfId, val);
       }
     }
 
     if (customFieldsPatch.extraFields && typeof customFieldsPatch.extraFields === 'object') {
       for (const [rawId, val] of Object.entries(customFieldsPatch.extraFields)) {
-        const cfId = Number(rawId);
-        if (Number.isInteger(cfId) && cfId > 0 && val !== undefined && !seenCfIds.has(cfId)) {
-          seenCfIds.add(cfId);
-          serialized.push({ id: cfId, value: val });
-        }
+        pushField(Number(rawId), val);
       }
     }
     return serialized;
   }
 
   /**
-   * Diagnoses missing required fields from upstream `422` errors + live `dbackup2` workflow rules.
+   * Diagnoses missing required fields from upstream `422` errors + Profile `transitionRequiredFields` rules.
    * Suggestions are returned purely as opt-in `suggestion` hints (NEVER pre-filled into form values).
    */
   diagnoseMissingFields({
@@ -159,6 +185,10 @@ export class TransitionValidator {
     upstreamErrors = [],
     nowMs = Date.now(),
   }) {
+    const profile = this.client?.profile;
+    const observedFields = typeof this.client?.getObservedCustomFieldsMap === 'function'
+      ? this.client.getObservedCustomFieldsMap()
+      : new Map();
     const currentCfs = rawIssue ? this.client.normalizeCustomFields(rawIssue.custom_fields) : {};
     const effective = { ...currentCfs, ...submittedCustomFields };
     const diagnosticsByKey = new Map();
@@ -168,62 +198,85 @@ export class TransitionValidator {
         diagnosticsByKey.set(meta.key, {
           key: meta.key,
           cfId: meta.id,
-          label: meta.label, // Clean trimmed display label, e.g. 'Reopened 原因'
+          label: meta.label,
+          ...(meta.format ? { format: meta.format } : {}),
+          ...(Array.isArray(meta.options) && meta.options.length > 0 ? { options: [...meta.options] } : {}),
           ...(suggestion ? { suggestion } : {}),
         });
       }
     };
 
     const defaultSuggestionFor = (cfId) => {
-      if (cfId === 90) return formatShanghaiDate(nowMs);
-      if (cfId === 137) {
-        const branch = String(effective.cf_56 || '').trim();
+      const mapping = profile?.fieldMapping || {};
+      const fm = getFieldMetaById(profile, cfId);
+      if (cfId === mapping.completionDateFieldId || fm?.format === 'date') {
+        return formatDateInTimezone(nowMs, this.client?.config?.timezone);
+      }
+      if (cfId === mapping.progressNoteFieldId) {
+        const branch = String(effective.branch || '').trim();
         return branch ? `已完成代码修改与自测（分支 ${branch}）` : undefined;
       }
       return undefined;
     };
 
-    // 1. Parse explicit upstream 422 error lines (immune to trailing spaces like `"Reopened 原因  cannot be blank"`)
+    const resolveMetaById = (cfId) => {
+      const fm = getFieldMetaById(profile, cfId);
+      const observedName = observedFields.get(cfId);
+      return {
+        id: cfId,
+        key: customFieldKey(cfId),
+        label: fm?.expectedName || (observedName ? String(observedName).trim() : customFieldKey(cfId)),
+        format: fm?.format || 'string',
+        options: fm?.options,
+      };
+    };
+
+    // 1. Parse explicit upstream 422 error lines (immune to trailing spaces via `.trim().toLowerCase()`)
     for (const errLine of upstreamErrors) {
       const cleaned = String(errLine || '').trim();
       if (!cleaned) continue;
       const prefixMatch = /^(.+?)\s+(?:cannot be blank|不能为空|is required|is invalid|必须填写)/i.exec(cleaned);
       const candidateName = prefixMatch ? prefixMatch[1].trim() : cleaned;
-      const matchedMeta = resolveCustomFieldMetaByNameOrKey(candidateName);
+      const matchedMeta = findFieldMetaByNameOrKey(profile, candidateName, observedFields);
       if (matchedMeta) {
         addDiag(matchedMeta, defaultSuggestionFor(matchedMeta.id));
-      } else {
-        // Also scan if any known upstreamName appears inside the error string
-        for (const meta of Object.values(CUSTOM_FIELD_CATALOG)) {
-          if (cleaned.toLowerCase().includes(meta.label.toLowerCase())) {
-            addDiag(meta, defaultSuggestionFor(meta.id));
+        continue;
+      }
+      // Scan Profile fieldMeta & observed names as substring fallback
+      let foundSub = false;
+      for (const fm of profile?.fieldMeta || []) {
+        const names = [fm.expectedName, ...(fm.expectedAliases || [])].filter(Boolean);
+        if (names.some((n) => cleaned.toLowerCase().includes(String(n).trim().toLowerCase()))) {
+          addDiag(resolveMetaById(fm.id), defaultSuggestionFor(fm.id));
+          foundSub = true;
+          break;
+        }
+      }
+      if (!foundSub) {
+        for (const [id, obsName] of observedFields.entries()) {
+          if (obsName && cleaned.toLowerCase().includes(obsName.trim().toLowerCase())) {
+            addDiag(resolveMetaById(id), defaultSuggestionFor(id));
+            break;
           }
         }
       }
     }
 
-    // 2. Complement with known dbackup2 transition requirements if upstream returned a generic 422
-    const wasClosedOrResolved = rawIssue
-      ? isIssueStatusResolvedOrClosed(rawIssue.status?.id, rawIssue.status?.name)
-      : false;
-    const isResolvingOrClosing = targetStatusId === 3 || targetStatusId === 5;
-    const isReopening =
-      wasClosedOrResolved && (targetStatusId === 1 || targetStatusId === 2 || targetStatusId === 4);
-
-    if (isResolvingOrClosing) {
-      if (!String(effective.cf_90 || '').trim()) {
-        addDiag(CUSTOM_FIELD_CATALOG[90], defaultSuggestionFor(90));
-      }
-      if (!String(effective.cf_137 || '').trim()) {
-        addDiag(CUSTOM_FIELD_CATALOG[137], defaultSuggestionFor(137));
+    // 2. Complement with Profile `transitionRequiredFields` rules for this (tracker, fromStatus, toStatus)
+    const ruleFieldIds = getMatchingTransitionRequiredFieldIds(profile, {
+      trackerId: rawIssue?.tracker?.id ? Number(rawIssue.tracker.id) : null,
+      fromStatusId: rawIssue?.status?.id ? Number(rawIssue.status.id) : null,
+      toStatusId: targetStatusId ? Number(targetStatusId) : null,
+    });
+    for (const fid of ruleFieldIds) {
+      const key = customFieldKey(fid);
+      const val = effective[key] ?? effective.extraFields?.[fid];
+      const isEmpty = Array.isArray(val) ? val.length === 0 : !String(val ?? '').trim();
+      if (isEmpty) {
+        addDiag(resolveMetaById(fid), defaultSuggestionFor(fid));
       }
     }
 
-    if (isReopening && !String(effective.cf_146 || '').trim()) {
-      addDiag(CUSTOM_FIELD_CATALOG[146]);
-    }
-
-    // Fallback if an unknown field caused 422
     if (diagnosticsByKey.size === 0 && upstreamErrors.length > 0) {
       diagnosticsByKey.set('upstream_validation', {
         key: 'upstream_validation',
@@ -236,12 +289,13 @@ export class TransitionValidator {
 
   /**
    * Executes a guarded issue update:
+   * - Enforces Profile write guard (`instanceBaseUrl` hard block / fail-closed env / unacked drift)
    * - Validates bilingual status params (`400 INVALID_STATUS_PARAMS`)
    * - Checks `expectedUpdatedOnUtc` (`409 STALE_ISSUE`)
-   * - Converts `commentMd` via `OpaqueRegions`
+   * - Formats `commentMd` via read/write-split `formatOutgoingText`
    * - Maps `422` to structured `MISSING_REQUIRED_FIELDS`
-   * - Performs mandatory post-`PUT` `GET` read-back to catch Redmine `204` silent workflow rejections
-   *   (`409 WORKFLOW_TRANSITION_DENIED` with `partiallyApplied` & `latestIssue`).
+   * - Performs mandatory post-`PUT` `GET` read-back to catch silent workflow rejections (`409 WORKFLOW_TRANSITION_DENIED`)
+   *   and silent readonly custom-field drops on closed statuses.
    */
   async updateIssueGuarded({
     issueId,
@@ -255,8 +309,11 @@ export class TransitionValidator {
     hydrateDetailFn,
     nowMs = Date.now(),
   }) {
+    this.assertProfileWriteAllowed();
     const targetStatus = this.resolveTargetStatus({ statusId, statusName });
     const rawBefore = await this.client.getRawIssueDetail(issueId);
+    // Re-check after observing live custom field names on a cold runtime before any write
+    this.assertProfileWriteAllowed();
 
     const expectedTrimmed = typeof expectedUpdatedOnUtc === 'string' ? expectedUpdatedOnUtc.trim() : '';
     const actualTrimmed = String(rawBefore.updated_on || '').trim();
@@ -292,8 +349,18 @@ export class TransitionValidator {
     }
 
     const trimmedComment = typeof commentMd === 'string' ? commentMd.trim() : '';
+    let formatWarning = '';
     if (trimmedComment) {
-      putPayload.notes = this.codec.markdownToTextile(trimmedComment, { appendAiNote });
+      if (typeof this.codec.formatOutgoingText === 'function') {
+        const formatted = this.codec.formatOutgoingText(trimmedComment, {
+          textFormatting: this.client?.config?.textFormatting || 'auto',
+          appendAiNote,
+        });
+        putPayload.notes = formatted.text;
+        formatWarning = formatted.formatWarning || '';
+      } else {
+        putPayload.notes = this.codec.markdownToTextile(trimmedComment, { appendAiNote });
+      }
     }
 
     if (Array.isArray(uploads) && uploads.length > 0) {
@@ -327,7 +394,6 @@ export class TransitionValidator {
       throw err;
     }
 
-    // Mandatory post-PUT GET verification (`G2`: catch Redmine 204 silent workflow rejection)
     const rawAfter = await this.client.getRawIssueDetail(issueId);
     const latestIssue = await hydrateDetailFn(rawAfter);
 
@@ -350,53 +416,141 @@ export class TransitionValidator {
       );
     }
 
+    // Detect silently dropped custom fields (e.g., readonly fields on closed statuses)
+    const droppedFields = [];
+    if (serializedCfs.length > 0 && Array.isArray(rawAfter.custom_fields)) {
+      const afterById = new Map(rawAfter.custom_fields.map((cf) => [Number(cf.id), cf.value]));
+      for (const sent of serializedCfs) {
+        const actual = afterById.get(sent.id);
+        const sentNorm = Array.isArray(sent.value) ? sent.value.map(String).sort().join(',') : String(sent.value ?? '');
+        const actNorm = Array.isArray(actual) ? actual.map(String).sort().join(',') : String(actual ?? '');
+        if (sentNorm !== actNorm) {
+          droppedFields.push(sent.id);
+        }
+      }
+    }
+
+    if (droppedFields.length > 0 || formatWarning) {
+      return {
+        ...latestIssue,
+        ...(droppedFields.length > 0 ? { silentlyDroppedFieldIds: droppedFields } : {}),
+        ...(formatWarning ? { formatWarning } : {}),
+      };
+    }
+
     return latestIssue;
   }
 
   /**
-   * Creates a `Test` (`tracker_id = 5`) child sub-issue with pre-flight + upstream `422` missing field validation.
+   * Creates a child sub-issue driven by Profile `subissueTemplates` (e.g. `key: "test"`),
+   * or explicit `trackerId`/`customFields`. Enforces `copyFieldIds`, `defaultCustomFields`,
+   * `requiredFieldIds`, and Profile anti-drift write guards.
    */
   async createTestSubissueGuarded({
     parentIssueId,
+    templateKey = 'test',
+    trackerId = null,
     subject,
-    cf_56,
-    cf_127,
+    customFields = {},
     assigneeId,
     hydrateDetailFn,
+    ...legacyFields
   }) {
+    this.assertProfileWriteAllowed();
     const pid = Number(parentIssueId);
     if (!Number.isInteger(pid) || pid <= 0) {
       throw new DomainValidationError('非法的父单据编号', { statusCode: 400, code: 'INVALID_PARAMS' });
     }
+    const profile = this.client?.profile;
+    const template = findSubissueTemplate(profile, templateKey);
+    const resolvedTrackerId =
+      Number(trackerId) > 0 ? Number(trackerId) : template?.trackerId ? Number(template.trackerId) : 0;
+
+    if (!resolvedTrackerId) {
+      throw new DomainValidationError(
+        `当前未配置 "${templateKey}" 子单模板（且未指定 trackerId），请在 Profile 的 subissueTemplates 中配置模板后重试。`,
+        {
+          statusCode: 422,
+          code: 'SUBISSUE_TEMPLATE_NOT_CONFIGURED',
+          payload: {
+            code: 'SUBISSUE_TEMPLATE_NOT_CONFIGURED',
+            templateKey,
+            message: `当前未配置 "${templateKey}" 子单模板，请在设置页导入或配置包含 subissueTemplates 的 Profile。`,
+          },
+        }
+      );
+    }
+
     const parentRaw = await this.client.getRawIssueDetail(pid);
+    // Re-check after observing live custom field names on a cold runtime before creating sub-issue
+    this.assertProfileWriteAllowed();
     const parentCfs = this.client.normalizeCustomFields(parentRaw.custom_fields);
+    const observedFields = typeof this.client?.getObservedCustomFieldsMap === 'function'
+      ? this.client.getObservedCustomFieldsMap()
+      : new Map();
+
+    // Merge inputs: defaults -> copied parent fields -> explicit customFields / dynamic cf_<id> fields
+    const mergedCfMap = new Map();
+    for (const def of template?.defaultCustomFields || []) {
+      mergedCfMap.set(Number(def.id), def.value);
+    }
+    for (const copyId of template?.copyFieldIds || []) {
+      const parentVal = parentCfs[customFieldKey(copyId)] ?? parentCfs.extraFields?.[copyId];
+      if (parentVal !== undefined && parentVal !== '' && !(Array.isArray(parentVal) && parentVal.length === 0)) {
+        mergedCfMap.set(Number(copyId), parentVal);
+      }
+    }
+
+    const applyPatchMap = (obj) => {
+      if (!obj || typeof obj !== 'object') return;
+      for (const [k, v] of Object.entries(obj)) {
+        if (v === undefined) continue;
+        const m = /^cf_(\d+)$/i.exec(k);
+        if (m) {
+          mergedCfMap.set(Number(m[1]), v);
+        }
+      }
+    };
+    applyPatchMap(legacyFields);
+    applyPatchMap(customFields);
+    if (customFields?.extraFields && typeof customFields.extraFields === 'object') {
+      for (const [rawId, val] of Object.entries(customFields.extraFields)) {
+        const fid = Number(rawId);
+        if (Number.isInteger(fid) && fid > 0 && val !== undefined) {
+          mergedCfMap.set(fid, val);
+        }
+      }
+    }
 
     const missingFields = [];
-    if (!String(subject || '').trim()) {
+    const subjectTrimmed = String(subject || '').trim();
+    if (!subjectTrimmed) {
+      const prefix = template?.subjectPrefix || '[Subtask] ';
       missingFields.push({
         key: 'subject',
-        label: '提测子任务标题',
-        suggestion: `[提测] ${parentRaw.subject || `#${pid}`}`,
+        label: '子任务标题',
+        suggestion: `${prefix}${parentRaw.subject || `#${pid}`}`,
       });
     }
-    if (!String(cf_56 || '').trim()) {
-      missingFields.push({
-        key: 'cf_56',
-        cfId: 56,
-        label: CUSTOM_FIELD_CATALOG[56].label,
-        ...(parentCfs.cf_56 ? { suggestion: parentCfs.cf_56 } : {}),
-      });
-    }
-    if (!String(cf_127 || '').trim()) {
-      missingFields.push({
-        key: 'cf_127',
-        cfId: 127,
-        label: CUSTOM_FIELD_CATALOG[127].label,
-      });
+
+    for (const reqId of template?.requiredFieldIds || []) {
+      const val = mergedCfMap.get(Number(reqId));
+      const isEmpty = Array.isArray(val) ? val.length === 0 : !String(val ?? '').trim();
+      if (isEmpty) {
+        const fm = getFieldMetaById(profile, reqId);
+        const obsName = observedFields.get(reqId);
+        const parentVal = parentCfs[customFieldKey(reqId)];
+        missingFields.push({
+          key: customFieldKey(reqId),
+          cfId: Number(reqId),
+          label: fm?.expectedName || (obsName ? String(obsName).trim() : customFieldKey(reqId)),
+          ...(parentVal && typeof parentVal === 'string' ? { suggestion: parentVal } : {}),
+        });
+      }
     }
 
     if (missingFields.length > 0) {
-      throw new DomainValidationError('创建提测子任务缺少必填项', {
+      throw new DomainValidationError('创建子任务缺少必填项', {
         statusCode: 422,
         code: 'MISSING_REQUIRED_FIELDS',
         payload: {
@@ -406,18 +560,23 @@ export class TransitionValidator {
       });
     }
 
+    const serializedCfs = [];
+    for (const [cfId, val] of mergedCfMap.entries()) {
+      serializedCfs.push({
+        id: cfId,
+        value: Array.isArray(val) ? val.map(String) : String(val ?? '').trim(),
+      });
+    }
+
     const effectiveAssignee = assigneeId ?? this.client.config.defaultQaAssigneeId;
     const issuePayload = {
       project_id: Number(parentRaw.project?.id ?? this.client.config.defaultProjectId),
-      tracker_id: 5, // Test
+      tracker_id: resolvedTrackerId,
       parent_issue_id: pid,
-      subject: String(subject).trim(),
+      subject: subjectTrimmed,
       ...(parentRaw.fixed_version?.id ? { fixed_version_id: Number(parentRaw.fixed_version.id) } : {}),
       ...(effectiveAssignee ? { assigned_to_id: Number(effectiveAssignee) } : {}),
-      custom_fields: [
-        { id: 56, value: String(cf_56).trim() },
-        { id: 127, value: String(cf_127).trim() },
-      ],
+      ...(serializedCfs.length > 0 ? { custom_fields: serializedCfs } : {}),
     };
 
     try {
@@ -426,12 +585,16 @@ export class TransitionValidator {
       return await hydrateDetailFn(detailRaw);
     } catch (err) {
       if (err instanceof RedmineHttpError && err.statusCode === 422) {
+        const submittedPatch = {};
+        for (const [cfId, val] of mergedCfMap.entries()) {
+          submittedPatch[customFieldKey(cfId)] = val;
+        }
         const upstreamMissing = this.diagnoseMissingFields({
           rawIssue: parentRaw,
-          submittedCustomFields: { cf_56, cf_127 },
+          submittedCustomFields: submittedPatch,
           upstreamErrors: err.upstreamErrors,
         });
-        throw new DomainValidationError('创建提测子任务校验未通过', {
+        throw new DomainValidationError('创建子任务校验未通过', {
           statusCode: 422,
           code: 'MISSING_REQUIRED_FIELDS',
           payload: {

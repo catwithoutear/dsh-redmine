@@ -48,7 +48,7 @@ export function renderLinkedMrsMarkup(wb) {
       <div class="rm-mr-section" data-role="linked-mrs-section">
         <div class="rm-mr-section-head">
           <span>关联 GitLab MR (${items.length})</span>
-          ${data?.cf_56 ? `<span class="rm-code">${escapeHtml(data.cf_56)}</span>` : ''}
+          ${data?.branch ? `<span class="rm-code">${escapeHtml(data.branch)}</span>` : ''}
         </div>
         ${showHint ? `<div class="rm-mr-hint">${escapeHtml(data.forgeHint)}</div>` : ''}
         ${items
@@ -107,6 +107,11 @@ export function renderDetailPanelMarkup(wb) {
     const draftComment = wb.state.draftCommentsByIssue.get(d.id) || '';
     const tab = wb.state.activeDetailTab;
     const transitionTargets = (d.allowedStatuses || []).filter((st) => st.id !== d.status.id);
+    const timeTrackingEnabled = wb.state.bootstrap?.capabilities?.timeTracking !== false;
+    const dynamicFields = Object.values(d.customFields?.byId || {}).filter((f) => {
+      if (!f) return false;
+      return Array.isArray(f.value) ? f.value.length > 0 : Boolean(String(f.value ?? '').trim());
+    });
 
     return `
         <div class="rm-detail-backdrop" data-action="close-detail" aria-hidden="true"></div>
@@ -120,7 +125,7 @@ export function renderDetailPanelMarkup(wb) {
             </div>
             <div class="rm-group">
               ${expandBtnMarkup}
-              <button type="button" class="rm-btn" data-action="stage-issue-hour" data-issue-id="${d.id}">加入待提交工时</button>
+              ${timeTrackingEnabled ? `<button type="button" class="rm-btn" data-action="stage-issue-hour" data-issue-id="${d.id}">加入待提交工时</button>` : ''}
               <button type="button" class="rm-btn" data-action="close-detail">关闭</button>
             </div>
           </div>
@@ -164,11 +169,14 @@ export function renderDetailPanelMarkup(wb) {
                 ? `
               <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; font-size: 12px">
                 <div>经办与协作：${escapeHtml(d.assignees.map((a) => a.name).join('、') || '未指派')}</div>
-                <div>开发分支：<span class="rm-code">${escapeHtml(d.customFields.cf_56 || '未填写')}</span></div>
-                <div>实际完成日期：<span class="rm-code">${escapeHtml(d.customFields.cf_90 || '-')}</span></div>
-                <div>累计工时：<span class="rm-code">本人 ${d.mySprintSpentHours}h / 全员 ${d.issueTotalSpentHours}h</span></div>
-                ${d.customFields.cf_137 ? `<div style="grid-column: 1 / -1">进度说明：${escapeHtml(d.customFields.cf_137)}</div>` : ''}
-                ${d.customFields.cf_146 ? `<div style="grid-column: 1 / -1">Reopened 原因：${escapeHtml(d.customFields.cf_146)}</div>` : ''}
+                ${d.customFields?.branch ? `<div>开发分支：<span class="rm-code">${escapeHtml(d.customFields.branch)}</span></div>` : ''}
+                ${timeTrackingEnabled ? `<div>累计工时：<span class="rm-code">本人 ${d.mySprintSpentHours}h / 全员 ${d.issueTotalSpentHours}h</span></div>` : ''}
+                ${dynamicFields
+                  .map((cf) => {
+                    const textVal = Array.isArray(cf.value) ? cf.value.join(', ') : String(cf.value ?? '');
+                    return `<div>${escapeHtml(cf.name)}：<span class="rm-code">${escapeHtml(textVal)}</span></div>`;
+                  })
+                  .join('')}
               </div>
               <div data-region="linked-mrs">${renderLinkedMrsMarkup(wb)}</div>
               <div class="rm-prose">${d.renderedDescriptionHtml || '<p>暂无任务描述</p>'}</div>

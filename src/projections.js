@@ -298,7 +298,7 @@ export class RedmineProjectionService {
               parentSummary = {
                 id: node.issue.id,
                 subject: node.issue.subject,
-                branchCf56: node.issue.customFields.cf_56,
+                branch: node.issue.customFields?.branch || '',
               };
             }
 
@@ -308,7 +308,7 @@ export class RedmineProjectionService {
               subject: node.issue.subject,
               statusName: node.issue.status.name,
               statusLabelZh: node.issue.status.displayLabelZh,
-              branchCf56: node.issue.customFields.cf_56,
+              branch: node.issue.customFields?.branch || '',
               relationRole: role,
             });
             for (const ch of node.children) flatten(ch);
@@ -321,7 +321,7 @@ export class RedmineProjectionService {
             subject: issue.subject,
             statusName: issue.status.name,
             statusLabelZh: issue.status.displayLabelZh,
-            branchCf56: issue.customFields.cf_56,
+            branch: issue.customFields?.branch || '',
             relationRole: 'self',
           });
         }
@@ -334,7 +334,7 @@ export class RedmineProjectionService {
               subject: rel.targetSubject || `单据 #${rel.targetId}`,
               statusName: rel.targetStatusName || '',
               statusLabelZh: rel.targetStatusName || '未知',
-              branchCf56: '',
+              branch: '',
               relationRole: 'blocker',
             });
           }
@@ -347,7 +347,7 @@ export class RedmineProjectionService {
           statusId: issue.status.id,
           statusName: issue.status.name,
           statusLabelZh: issue.status.displayLabelZh,
-          branchCf56: issue.customFields.cf_56,
+          branch: issue.customFields?.branch || '',
           readiness: issue.triageNote.readiness,
           ...(parentSummary ? { parentSummary } : {}),
         };

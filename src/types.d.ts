@@ -1,9 +1,68 @@
-// TypeScript contract definitions for dsh-redmine (v1.1 live-calibrated specification)
+// TypeScript contract definitions for dsh-redmine (v0.2.3 generic Redmine core + Profile v2)
 
 export type WorkbenchThemeMode = 'auto' | 'light' | 'dark';
 export type AutoRefreshMinutes = 0 | 1 | 5 | 10 | 15;
+export type RedmineTextFormatting = 'auto' | 'textile' | 'markdown';
+
+export interface ProfileFieldMetaDto {
+  id: number;
+  expectedName?: string;
+  expectedAliases?: string[];
+  format?: string;
+  multiple?: boolean;
+  options?: string[];
+  filterable?: true | false | 'unknown';
+}
+
+export interface ProfileTransitionRuleDto {
+  trackerIds?: number[];
+  fromStatusIds?: number[];
+  toStatusIds?: number[];
+  requiredFieldIds: number[];
+}
+
+export interface ProfileSubissueTemplateDto {
+  key: string;
+  label: string;
+  trackerId: number;
+  copyFieldIds?: number[];
+  defaultCustomFields?: Array<{ id: number; value: string | string[] }>;
+  requiredFieldIds?: number[];
+  subjectPrefix?: string;
+}
+
+export interface ProfileProjectOverrideDto {
+  projectId: number;
+  transitionRequiredFields?: ProfileTransitionRuleDto[];
+  subissueTemplates?: ProfileSubissueTemplateDto[];
+}
+
+export interface RedmineInstanceProfileDto {
+  schemaVersion: 2;
+  name?: string;
+  instanceBaseUrl?: string;
+  textFormatting?: RedmineTextFormatting;
+  timezone?: string;
+  fieldMapping?: {
+    branchFieldId?: number | null;
+    multiAssigneeFieldId?: number | null;
+    completionDateFieldId?: number | null;
+    progressNoteFieldId?: number | null;
+    reopenReasonFieldId?: number | null;
+  };
+  fieldMeta?: ProfileFieldMetaDto[];
+  transitionRequiredFields?: ProfileTransitionRuleDto[];
+  subissueTemplates?: ProfileSubissueTemplateDto[];
+  containerIssues?: ContainerIssuePresetDto[];
+  projectOverrides?: ProfileProjectOverrideDto[];
+  quirks?: {
+    batchQueryHonorsIncludeChildren?: boolean;
+    upgradeSameHostAttachmentHttp?: boolean;
+  };
+}
 
 export interface RedminePluginConfig {
+  schemaVersion?: 1 | 2;
   baseUrl: string;
   apiKey: string;
   defaultProjectId: number;
@@ -15,6 +74,10 @@ export interface RedminePluginConfig {
   autoRefreshMinutes?: AutoRefreshMinutes;
   desktopNotifications?: boolean;
   updateManifestUrl?: string;
+  defaultGitlabRepoUrl?: string;
+  textFormatting?: RedmineTextFormatting;
+  timezone?: string;
+  profile?: RedmineInstanceProfileDto | null;
   cacheTtlMs: number;
   dailyQuota: {
     monToThuHours: number;
@@ -24,7 +87,7 @@ export interface RedminePluginConfig {
   };
 }
 
-export type KnownScutechStatusId = 1 | 2 | 3 | 4 | 5 | 17 | (number & {});
+export type RedmineStatusId = number;
 export type KanbanColumnKey = 'todo' | 'doing' | 'review' | 'done';
 export type AssigneeScope = 'sole' | 'collab' | 'watched' | 'reported' | 'all';
 export type TriageReadiness = 'needs-info' | 'diagnose-first' | 'plan-ready' | 'review-ready' | 'no-code';
@@ -46,17 +109,20 @@ export interface IssueRelationDto {
   isResolved: boolean;
 }
 
+export interface IssueCustomFieldEntryDto {
+  id: number;
+  key: string;
+  name: string;
+  value: string | string[];
+  multiple: boolean;
+}
+
 export interface IssueCustomFieldsDto {
-  cf_56: string;
-  cf_90: string;
-  cf_106: string[];
-  cf_127: string;
-  cf_137: string;
-  cf_142: string;
-  cf_143: string;
-  cf_144: string;
-  cf_146: string;
+  branch: string;
+  multiAssigneeIds: string[];
+  byId: Record<number, IssueCustomFieldEntryDto>;
   extraFields?: Record<number, string | string[]>;
+  [dynamicCfKey: string]: unknown;
 }
 
 export interface RedmineAssigneeDto {
@@ -70,10 +136,10 @@ export interface RedmineIssueSummaryDto {
   id: number;
   isAccessible: boolean;
   projectId: number;
-  tracker: { id: 1 | 2 | 3 | 5 | 6 | 26; name: string };
+  tracker: { id: number; name: string };
   subject: string;
   status: {
-    id: KnownScutechStatusId;
+    id: RedmineStatusId;
     name: string;
     displayLabelZh: string;
     columnKey: KanbanColumnKey;
@@ -123,7 +189,7 @@ export interface RedmineIssueDetailDto extends RedmineIssueSummaryDto {
     propertyChanges: Array<{ property: string; name: string; oldValue?: string; newValue?: string }>;
   }>;
   allowedStatuses: Array<{
-    id: KnownScutechStatusId;
+    id: RedmineStatusId;
     name: string;
     displayLabelZh: string;
     columnKey?: KanbanColumnKey;
@@ -236,27 +302,39 @@ export interface ActivityDigestResponseDto {
 }
 
 export interface BootstrapResponseDto {
+  configured?: boolean;
+  projectConfigured?: boolean;
   theme?: WorkbenchThemeMode;
+  timezone?: string;
+  textFormatting?: RedmineTextFormatting;
   autoRefreshMinutes?: AutoRefreshMinutes;
   desktopNotifications?: boolean;
   pluginVersion?: string;
   credentialStorage?: CredentialStorageStatusDto;
-  currentUser: { id: number; login: string; name: string };
+  currentUser: { id: number; login: string; name: string } | null;
+  availableProjects?: Array<{ id: number; identifier: string; name: string; description?: string }>;
   openVersions: Array<{ id: number; name: string; status: 'open'; dueDate?: string }>;
   archivedVersionsCount: number;
   allVersions?: Array<{ id: number; name: string; status: 'open' | 'locked' | 'closed'; dueDate?: string }>;
-  trackers: Array<{ id: 1 | 2 | 3 | 5 | 6 | 26; name: string }>;
+  trackers: Array<{ id: number; name: string }>;
   statuses?: Array<{
     id: number;
     name: string;
     displayLabelZh: string;
-    columnKey: 'todo' | 'doing' | 'review' | 'done';
+    columnKey: KanbanColumnKey;
     isClosed: boolean;
     isOnHold: boolean;
   }>;
   activities: TimeActivityOptionDto[];
+  enabledModules?: string[] | null;
+  capabilities?: {
+    timeTracking: boolean;
+    hasBranchField: boolean;
+    hasMultiAssigneeField: boolean;
+    hasTestSubissueTemplate: boolean;
+  };
   containerIssues: ContainerIssuePresetDto[];
-  activeDaySummary: TimesheetDaySummaryDto;
+  activeDaySummary: TimesheetDaySummaryDto | null;
 }
 
 export interface IssueListResponseDto {
@@ -278,6 +356,8 @@ export interface MissingFieldDiagnosticDto {
   key: string;
   cfId?: number;
   label: string;
+  format?: string;
+  options?: string[];
   suggestion?: string;
 }
 
@@ -295,12 +375,12 @@ export interface RedmineSessionProjection {
     id: number;
     trackerName: string;
     subject: string;
-    statusId: KnownScutechStatusId;
+    statusId: RedmineStatusId;
     statusName: string;
     statusLabelZh: string;
-    branchCf56: string;
+    branch: string;
     readiness: TriageReadiness;
-    parentSummary?: { id: number; subject: string; branchCf56: string };
+    parentSummary?: { id: number; subject: string; branch: string };
   } | null;
   linkedTaskGroup: Array<{
     id: number;
@@ -308,7 +388,7 @@ export interface RedmineSessionProjection {
     subject: string;
     statusName: string;
     statusLabelZh: string;
-    branchCf56: string;
+    branch: string;
     relationRole: 'root' | 'self' | 'child' | 'sibling' | 'blocker';
   }>;
   timer: {
@@ -362,7 +442,18 @@ export interface OverQuotaErrorResponse {
 
 export type ToolCommonError = {
   ok: false;
-  code: 'NO_BOUND_ISSUE' | 'FORBIDDEN' | 'NOT_FOUND' | 'UPSTREAM_ERROR' | 'INVALID_PARAMS';
+  code:
+    | 'NO_BOUND_ISSUE'
+    | 'FORBIDDEN'
+    | 'NOT_FOUND'
+    | 'UPSTREAM_ERROR'
+    | 'INVALID_PARAMS'
+    | 'PROJECT_NOT_CONFIGURED'
+    | 'TIME_TRACKING_DISABLED'
+    | 'PROFILE_INSTANCE_MISMATCH'
+    | 'PROFILE_LOAD_FAILED'
+    | 'PROFILE_FIELD_DRIFT_UNACKNOWLEDGED'
+    | 'SUBISSUE_TEMPLATE_NOT_CONFIGURED';
   message: string;
 };
 
@@ -375,7 +466,7 @@ export interface DshRedmineAgentTools {
 
   redmine_update_issue(input: {
     issueId?: number;
-    statusId?: KnownScutechStatusId;
+    statusId?: RedmineStatusId;
     statusName?: string;
     customFields?: Partial<IssueCustomFieldsDto>;
     expectedUpdatedOnUtc?: string;
@@ -394,10 +485,12 @@ export interface DshRedmineAgentTools {
 
   redmine_create_test_subissue(input: {
     parentIssueId?: number;
+    templateKey?: string;
+    trackerId?: number;
     subject: string;
-    cf_56: string;
-    cf_127: string;
+    customFields?: Record<string, unknown>;
     assigneeId?: number;
+    [dynamicFieldKey: string]: unknown;
   }): Promise<
     | { ok: true; createdIssueId: number; subject: string }
     | { ok: false; code: 'MISSING_REQUIRED_FIELDS'; missingFields: MissingFieldDiagnosticDto[] }
@@ -421,5 +514,5 @@ export interface DshRedmineAgentTools {
 }
 
 export declare const name: 'dsh-redmine';
-export declare const inject: { sessionProjections: { required: false } };
+export declare const inject: string[];
 export declare function apply(ctx: unknown, config: RedminePluginConfig): Promise<void>;

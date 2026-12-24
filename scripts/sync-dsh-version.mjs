@@ -116,7 +116,7 @@ function collectJsFilesRecursive(dir) {
 function runStaticChecks(pkg) {
   const errors = [];
   if (pkg.private !== true) {
-    errors.push('package.json must set "private": true for internal Scutech plugin distribution');
+    errors.push('package.json must set "private": true for controlled tarball plugin distribution');
   }
   if (Object.keys(pkg.dependencies || {}).length !== 0) {
     errors.push('package.json "dependencies" must be empty (zero runtime npm dependencies invariant)');
