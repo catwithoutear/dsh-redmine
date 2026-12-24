@@ -446,6 +446,25 @@ function createUnconfiguredHttpHandler({
         return true;
       }
 
+      if (/^\/api\/redmine\/sessions\/([^/]+)\/branch-recommend$/.test(parsedUrl.pathname) && method === 'GET') {
+        sendJson(
+          res,
+          200,
+          {
+            branch: '',
+            workspaceRootPresent: false,
+            skippedReason: 'not_configured',
+            scanBounded: false,
+            scanLimit: 100,
+            scannedCount: 0,
+            scanTruncated: false,
+            recommendations: [],
+          },
+          collectSecrets(reqSecrets)
+        );
+        return true;
+      }
+
       const live = getLiveState();
       sendJson(
         res,

@@ -544,8 +544,8 @@ export class CloseoutActionService {
     issueId,
     operationId = '',
     confirmed = false,
-    timeEntry = null,
-    issueUpdate = null,
+    timeEntry = undefined,
+    issueUpdate = undefined,
     expectedUpdatedOnUtc = '',
     workspaceRoot = null,
   } = {}) {

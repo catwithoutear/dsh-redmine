@@ -573,8 +573,10 @@ export function createRedmineHttpHandler({
         issueId,
         operationId: body?.operationId,
         confirmed: body?.confirmed === true,
-        timeEntry: body?.timeEntry ?? null,
-        issueUpdate: body?.issueUpdate ?? null,
+        timeEntry:
+          body && Object.prototype.hasOwnProperty.call(body, 'timeEntry') ? body.timeEntry : undefined,
+        issueUpdate:
+          body && Object.prototype.hasOwnProperty.call(body, 'issueUpdate') ? body.issueUpdate : undefined,
         expectedUpdatedOnUtc: body?.expectedUpdatedOnUtc || '',
         workspaceRoot,
       });

@@ -1439,19 +1439,11 @@ async function main() {
     await evalJson(`(() => {
       const comp = window.__e2eCompanion;
       if (!comp) return false;
-      comp._recommendFetched = true;
-      comp.branchRecommendation = {
+      comp.api.getSessionBranchRecommend = async () => ({
         branch: 'feat/160000-e2e-branch',
         recommendations: [{ id: 160000, subject: 'Mock Issue #160000' }],
-      };
-      comp._dismissedBranch = '';
+      });
       comp._applyProjection(${JSON.stringify(unbindJson.projection)});
-      comp._recommendFetched = true;
-      comp.branchRecommendation = {
-        branch: 'feat/160000-e2e-branch',
-        recommendations: [{ id: 160000, subject: 'Mock Issue #160000' }],
-      };
-      comp.render();
       return true;
     })()`);
     await runAgentBrowser(['wait', '[data-action="dismiss-recommend"]']);

@@ -1175,12 +1175,44 @@ test('V26-08 (P1-2, P2-1, P2-2): Intermediate parent symlink rejection, corrupt 
     assert.equal(comp2.deduped, true);
 
     // 5. HTTP GET /api/redmine/closeout/ledger?issueId=abc returns 400 INVALID_PARAMS
+    // AND HTTP POST /execute omitting `timeEntry` on `step1_failed` retries Step 1 (does NOT coerce omitted key to null/skip!)
     const apiSrv = await startHttpServer((req, res) => runtime.httpHandler(req, res));
     try {
       const badRes = await fetch(`${apiSrv.origin}/api/redmine/closeout/ledger?issueId=abc`);
       assert.equal(badRes.status, 400);
       const badJson = await badRes.json();
       assert.equal(badJson.code, 'INVALID_PARAMS');
+
+      mock.issuesById[1001].status = { id: 2, name: 'In Progress' };
+      mock.stats.failNextTimeEntryPostWith422 = true;
+      const failS1Res = await fetch(`${apiSrv.origin}/api/redmine/issues/1001/closeout/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-DSH-Redmine-Client': '1', Origin: apiSrv.origin },
+        body: JSON.stringify({
+          operationId: 'op-http-s1-omit-retry',
+          confirmed: true,
+          timeEntry: { spentOn: '2026-12-24', hours: 1.0, activityId: 8, comments: 'HTTP retry S1' },
+          issueUpdate: { statusId: 3, commentMd: 'HTTP omit timeEntry retry' },
+        }),
+      });
+      assert.equal(failS1Res.status, 200);
+      const failS1Json = await failS1Res.json();
+      assert.equal(failS1Json.status, 'step1_failed');
+
+      // Resume via HTTP WITHOUT `timeEntry` key in body -> must retry original persisted Step 1, NOT skip it!
+      const retryS1Res = await fetch(`${apiSrv.origin}/api/redmine/issues/1001/closeout/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-DSH-Redmine-Client': '1', Origin: apiSrv.origin },
+        body: JSON.stringify({
+          operationId: 'op-http-s1-omit-retry',
+          confirmed: true,
+        }),
+      });
+      assert.equal(retryS1Res.status, 200);
+      const retryS1Json = await retryS1Res.json();
+      assert.equal(retryS1Json.status, 'completed');
+      assert.equal(retryS1Json.ledger.step1.status, 'succeeded', 'Omitting timeEntry on HTTP resume must retry Step 1, not skip');
+      assert.ok(retryS1Json.ledger.step1.timeEntryId > 8001);
     } finally {
       apiSrv.server.close();
     }
