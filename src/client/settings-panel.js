@@ -9,7 +9,7 @@ import {
   resolveEffectiveTheme,
 } from './constants.js';
 
-export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}) {
+export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, SettingsUpdateCard } = {}) {
   const h = React.createElement;
   const SafeStyleSheet = StyleSheet || (() => null);
 
@@ -59,6 +59,9 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
     const [saveMsg, setSaveMsg] = React.useState('');
     const [connStatus, setConnStatus] = React.useState('');
     const [testing, setTesting] = React.useState(false);
+    const [onboardingHint, setOnboardingHint] = React.useState(null);
+    const [availableProjects, setAvailableProjects] = React.useState([]);
+    const [loadingProjects, setLoadingProjects] = React.useState(false);
 
     const loadCredentialStatus = React.useCallback(async () => {
       try {
@@ -123,6 +126,10 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
         } else {
           setHasStoredKey(Boolean(val.apiKey || boot?.configSource === 'settings'));
         }
+        if (boot?.onboarding) setOnboardingHint(boot.onboarding);
+        if (Array.isArray(boot?.availableProjects) && boot.availableProjects.length > 0) {
+          setAvailableProjects(boot.availableProjects);
+        }
         if (boot.configured === false) {
           setConnStatus(boot.configMessage || '尚未配置 Redmine API 密钥。');
         } else {
@@ -134,8 +141,11 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
             settings: '旧版插件配置',
           };
           const srcLabel = srcMap[boot.configSource] || '插件设置';
+          const projPart = boot.projectConfigured === false
+            ? '尚未选择默认项目'
+            : `活跃版本 ${boot.openVersions?.length ?? 0} 个`;
           setConnStatus(
-            `连接正常：当前用户 ${userLabel}，活跃版本 ${boot.openVersions?.length ?? 0} 个，凭据来源：${srcLabel}（${boot.baseUrl || ''}）`
+            `连接正常：当前用户 ${userLabel}，${projPart}，凭据来源：${srcLabel}（${boot.baseUrl || ''}）`
           );
         }
       } catch (err) {
@@ -303,6 +313,21 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
       }
     };
 
+    const handleLoadProjects = async () => {
+      setLoadingProjects(true);
+      try {
+        const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+        const res = await apiClient.listProjects({ refresh: true });
+        if (mountedRef.current) {
+          setAvailableProjects(Array.isArray(res?.projects) ? res.projects : []);
+        }
+      } catch (err) {
+        if (mountedRef.current) setSaveMsg(`拉取项目列表失败：${err?.message || String(err)}`);
+      } finally {
+        if (mountedRef.current) setLoadingProjects(false);
+      }
+    };
+
     const handleToggleDesktopNotif = async (checked) => {
       if (checked && typeof Notification !== 'undefined' && Notification.permission === 'default') {
         try {
@@ -354,6 +379,14 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
           h('button', { type: 'button', className: 'rm-btn rm-btn-primary', onClick: openWorkbench }, t('openWorkbench'))
         ),
         connStatus && h('div', { className: 'rm-settings-status', role: 'status' }, connStatus),
+        onboardingHint?.showProfileUpgradeBanner &&
+          h(
+            'div',
+            { className: 'rm-settings-status', role: 'status' },
+            '升级与扩展提示：当前正使用内置标准 Redmine 模式。如需启用团队自定义字段、分支检查或公共工时预设，可运行 ',
+            h('code', { className: 'rm-code' }, onboardingHint.probeHintCommand || 'node scripts/probe-redmine-instance.mjs --emit-profile'),
+            ' 并在下方 Profile 卡片导入。'
+          ),
         !writable && h('div', { className: 'rm-settings-status', role: 'status' }, t('formUnavailable'))
       ),
       h(
@@ -446,6 +479,103 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
             }),
             h('span', { className: 'rm-settings-help' }, t('helpQaId'))
           )
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-field' },
+          h(
+            'div',
+            { className: 'rm-settings-row' },
+            h(
+              'button',
+              { type: 'button', className: 'rm-btn', disabled: loadingProjects || saving, onClick: handleLoadProjects },
+              loadingProjects ? '拉取项目列表中...' : '从 Redmine 拉取可选项目'
+            ),
+            availableProjects.length > 0 &&
+              h('span', { className: 'rm-settings-help' }, `已发现 ${availableProjects.length} 个可见项目，点击即可填入项目 ID 与标识：`)
+          ),
+          availableProjects.length > 0 &&
+            h(
+              'div',
+              { className: 'rm-settings-row' },
+              availableProjects.slice(0, 12).map((proj) =>
+                h(
+                  'button',
+                  {
+                    key: proj.id,
+                    type: 'button',
+                    className: `rm-btn${String(proj.id) === String(projectId) ? ' rm-btn-active' : ''}`,
+                    disabled: !writable || saving,
+                    onClick: () => {
+                      setProjectId(String(proj.id));
+                      setProjectKey(String(proj.identifier || ''));
+                    },
+                  },
+                  `${proj.name} (#${proj.id})`
+                )
+              )
+            )
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-field' },
+          h('span', { className: 'rm-settings-label' }, t('fieldTextFormatting')),
+          h(
+            'div',
+            { className: 'rm-settings-row', role: 'group', 'aria-label': t('fieldTextFormatting') },
+            [
+              ['auto', '自动识别（写纯文本）'],
+              ['textile', 'Textile'],
+              ['markdown', 'Markdown (CommonMark)'],
+            ].map(([fmtKey, label]) =>
+              h(
+                'button',
+                {
+                  key: fmtKey,
+                  type: 'button',
+                  className: `rm-btn${textFormatting === fmtKey ? ' rm-btn-active' : ''}`,
+                  'aria-pressed': String(textFormatting === fmtKey),
+                  disabled: !writable || saving,
+                  onClick: () => setTextFormatting(fmtKey),
+                },
+                label
+              )
+            )
+          ),
+          h('span', { className: 'rm-settings-help' }, t('helpTextFormatting'))
+        ),
+        h(
+          'div',
+          { className: 'rm-settings-field' },
+          h('label', { className: 'rm-settings-label', htmlFor: 'rm-cfg-tz' }, t('fieldTimezone')),
+          h(
+            'div',
+            { className: 'rm-settings-row' },
+            h('input', {
+              id: 'rm-cfg-tz',
+              type: 'text',
+              className: 'rm-input',
+              style: { flex: '1 1 200px' },
+              value: timezone,
+              disabled: !writable || saving,
+              placeholder: '留空使用系统时区（如 Asia/Shanghai / UTC）',
+              onChange: (e) => setTimezone(e.target.value),
+            }),
+            ['', 'Asia/Shanghai', 'UTC', 'America/Los_Angeles'].map((tzOpt) =>
+              h(
+                'button',
+                {
+                  key: tzOpt || 'sys',
+                  type: 'button',
+                  className: `rm-btn${timezone === tzOpt ? ' rm-btn-active' : ''}`,
+                  disabled: !writable || saving,
+                  onClick: () => setTimezone(tzOpt),
+                },
+                tzOpt || '系统默认'
+              )
+            )
+          ),
+          h('span', { className: 'rm-settings-help' }, t('helpTimezone'))
         ),
         h(
           'div',
@@ -604,6 +734,9 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsUpdateCard } = {}
         ),
         saveMsg && h('div', { className: 'rm-settings-status', role: 'status' }, saveMsg)
       ),
+      SettingsProfileCard
+        ? h(SettingsProfileCard, { configBridge, writable, t, onProfileChanged: runConnectionCheck })
+        : null,
       SettingsUpdateCard ? h(SettingsUpdateCard, { pluginVersion, onVersionUpdated: setPluginVersion, t }) : null
     );
   }

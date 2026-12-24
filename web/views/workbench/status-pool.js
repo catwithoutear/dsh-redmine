@@ -113,7 +113,7 @@ export async function loadBootstrapAndIssuesFlow(wb) {
   if (!wb.themeManagedExternally && bootstrap?.theme) {
     wb.setTheme(bootstrap.theme);
   }
-  if (bootstrap && bootstrap.configured === false) {
+  if (bootstrap && (bootstrap.configured === false || bootstrap.projectConfigured === false)) {
     wb._listRequestSeq += 1;
     if (wb._listAbortController) {
       try {

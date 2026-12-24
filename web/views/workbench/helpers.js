@@ -168,6 +168,7 @@ export function createInitialWorkbenchState({ initThemeMode, initResolvedTheme, 
     activityItems: [],
     bannerMessage: '',
     loadErrorMessage: '',
+    onboardingDismissed: false,
   };
 }
 

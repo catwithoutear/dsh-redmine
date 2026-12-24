@@ -2,6 +2,41 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.2.3] - 2026-12-24
+
+### New features
+- **Generic zero-config Redmine core (`RedmineClient`) & dynamic project discovery**:
+  - Removed all instance-specific hardcoded domains, project IDs/keys, custom field IDs, static tracker/activity tables, and hardcoded `UTC+8` offsets; standard Redmine 4.2–6.x instances now work out of the box.
+  - Added project-scoped dynamic discovery via `GET /projects/:id.json?include=trackers,time_entry_activities,enabled_modules,issue_custom_fields` (with fallback to `enumerations/time_entry_activities.json`), Redmine 5.0+ per-issue `include=allowed_statuses` (strict `'allowed_statuses' in issue` semantics so explicit empty `[]` stays `upstream`), and graceful disabling of timesheet UI/API (`403 TIME_TRACKING_DISABLED`) when `time_tracking` is absent from `enabled_modules`.
+  - Added first-run project picker (`GET /api/redmine/projects` + workbench initial picker screen + Settings project loader) with structured `PROJECT_NOT_CONFIGURED` responses until a default project is selected.
+- **Custom Instance Profile (`schemaVersion: 2`), Config v2, and two-tier anti-drift guardrails**:
+  - Added `src/profile.js` and Config `schemaVersion: 2` (Schemastery `Schema.union([1, 2])` pre-validation + pure read-time `migrateConfigV1ToV2`, object arrays for `fieldMeta[]`/`projectOverrides[]`, preserving omission vs explicit `[]` on `projectOverrides[]` override arrays).
+  - Implemented 3-tier Profile loading: `DSH_REDMINE_PROFILE_PATH` read-only lock with fail-closed write blocking & manual `POST /api/redmine/profile/reload`, local Settings Profile JSON import/export/reset (`src/client/settings-profile-card.js`), and built-in zero-config Standard Redmine fallback.
+  - Implemented two-tier anti-drift guard: Tier 1 normalized `instanceBaseUrl` mismatch hard-blocks writes (`409 PROFILE_INSTANCE_MISMATCH`); Tier 2 `fieldMeta[].expectedName`/`expectedAliases[]` trimmed case-insensitive mismatch blocks writes until in-memory session acknowledgement (`POST /api/redmine/profile/acknowledge-drift`); unobserved fields stay `unverified` without deadlocking non-admin accounts.
+- **Generic Read-Only Redmine Instance Probe (`scripts/probe-redmine-instance.mjs`)**:
+  - Replaced legacy instance-specific probe with a universal Redmine probe supporting non-admin `403` degradation, type-aware `cf` filterability probing with `status_id=*` (`true` / `false` / `'unknown'` on HTTP `422`), `textFormatting` inference, `schemaVersion: 2` Profile JSON generation (`--emit-profile`), and `--redact` privacy scrubbing.
+- **Read/write-split Textile + CommonMark rendering & IANA timezone support**:
+  - Added zero-dependency CommonMark core subset renderer (`src/adapters/markdown-renderer.js` + `src/adapters/rich-text-utils.js`) supporting headings, code blocks/inline code, tables, nested/task lists, blockquotes, `#id` refs, same-origin attachment image proxy, SVG/external image downgrade, zero raw HTML passthrough, and strict `http:`/`https:` protocol allowlist.
+  - Added `textFormatting` (`auto` / `textile` / `markdown`) where reads support `auto` detection while writes strictly follow explicit configuration (`auto` emits dual-format plain text + warning without sniffing issue bodies).
+  - Added configurable IANA `timezone` (`Intl.DateTimeFormat`, default system/browser timezone) across daily timesheet ledgers and date calculations.
+- **Layered sanitization CI gate (`scripts/check-sanitized.mjs`)**:
+  - Added zero-plaintext-secret CI scanner wired into `npm run check:sanitized`, `npm run check:dsh`, `verify.yml`, and `release.yml`, blocking hardcoded `cf_<id>` keys, hardcoded default project IDs/URLs, non-allowlisted external hosts, and one-way hashed legacy proprietary tokens.
+
+### Fixed bugs
+- **Double config normalization in `src/index.js` misclassified built-in zero-config Profile as `custom`**:
+  - **Symptom**: When `profile` was unset (`null`), `ensureLiveRuntime()` passed already-normalized `live.config` (populated with `DEFAULT_STANDARD_PROFILE`) into `createRedminePluginRuntime()`, causing a second `normalizePluginConfig()` pass to mark `profileState.source` as `'custom'` and suppress the non-blocking upgrade onboarding banner.
+  - **Fix**: Passed `preNormalizedConfig: live.config` directly into `createRedminePluginRuntime()` so `profileState.source` (`builtin-default` / `custom` / `env`) and `configSource` are preserved verbatim without double normalization.
+- **Same-host `http:` -> `https:` attachment upgrade now aligns non-default `baseUrl.port` and respects `quirks.upgradeSameHostAttachmentHttp`**:
+  - Ensures reverse-proxy Redmine instances on custom HTTPS ports (e.g. `:8443`) proxy attachments cleanly while failing closed (`502 ATTACHMENT_ORIGIN_MISMATCH`) when upgrade is disabled.
+
+### Other changes and upgrade steps
+- Rebuilt zero-dependency DSH client bundle (`client.js`, `"dependencies": {}` preserved); added `test/v023-generic-core.test.js` (`V23-01`–`V23-10`, 51/51 total unit tests passing) and upgraded `test/browser/workbench-e2e.mjs` to dual-mode Chromium E2E covering zero-config first-run project selection + Markdown rendering and custom Profile + drift acknowledgement (`46/46` declared actions, `0` missing, `0` browser errors, `0` unexpected 5xx).
+- **Upgrade notes for existing `<= v0.2.2` users**:
+  - Existing `baseUrl` and `ctx.credentials` API keys are preserved automatically via pure read-time v1 -> v2 migration.
+  - Users upgrading from older builds without an explicit `baseUrl` or custom Profile will see a non-blocking onboarding banner in the Workbench, Right-Sidebar Drawer, and Settings with instructions to configure `baseUrl` and optionally run `node scripts/probe-redmine-instance.mjs --base-url <REDMINE_URL> --project <PROJECT_ID> --emit-profile` to generate and import a `schemaVersion: 2` Profile JSON (or set `DSH_REDMINE_PROFILE_PATH`).
+- Concrete upgrade command:
+  已在 DSH 发现页接入 `https://raw.githubusercontent.com/catwithoutear/dsh-plugins/main/index.json` 的用户可直接在插件设置页点击「检查更新 → 立即升级」；本地包用户可执行 `dsh plugin --profile web add ./dsh-redmine-0.2.3.tgz`（或通过 DSH 桌面端插件管理界面安装）。
+
 ## [0.2.2] - 2026-12-24
 
 ### New features

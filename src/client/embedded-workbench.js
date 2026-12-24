@@ -50,6 +50,10 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
         Boolean(v.apiKey),
         v.defaultProjectId || 0,
         v.defaultProjectKey || '',
+        v.textFormatting || 'auto',
+        v.timezone || '',
+        v.profile?.name || '',
+        v.profile?.instanceBaseUrl || '',
         v.allowInsecureTls || false,
         v.krokiBaseUrl || '',
       ]);
@@ -68,6 +72,16 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
         themeOverride: mountThemeMode !== 'auto',
         themeManagedExternally: true,
         onOpenSettings,
+        onSelectProject: async ({ id, identifier }) => {
+          const form = configBridge?.getForm?.();
+          if (!form) {
+            throw new Error('当前宿主未提供可写配置表单，请手动在设置页填写项目 ID');
+          }
+          await form.set('schemaVersion', 2);
+          await form.set('defaultProjectId', Number(id));
+          await form.set('defaultProjectKey', String(identifier || ''));
+          configBridge.notifySaved();
+        },
         onOpenForgeMr,
         onOwnIssueMutation: (issueId, updatedOnUtc) => activityMonitor?.recordOwnMutation(issueId, updatedOnUtc),
         onMarkActivityRead: () => activityMonitor?.markAllRead(),

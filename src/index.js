@@ -50,10 +50,12 @@ export const Config = buildSchemasteryConfig(resolveHostSchemastery());
  * Used both by Cordis `apply(ctx, config)` inside DSH 0.3.x and by `node:test` integration suites.
  */
 export function createRedminePluginRuntime(rawConfig, options = {}) {
-  const config = normalizePluginConfig(rawConfig, {
-    envProfileState: options.envProfileState ?? null,
-    envProfilePath: options.envProfilePath,
-  });
+  const config =
+    options.preNormalizedConfig ||
+    normalizePluginConfig(rawConfig, {
+      envProfileState: options.envProfileState ?? null,
+      envProfilePath: options.envProfilePath,
+    });
   const nowFn = options.nowFn || (() => Date.now());
   const fetchImpl = options.fetchImpl || globalThis.fetch;
 
@@ -727,6 +729,7 @@ export async function apply(ctx, rawConfig = {}) {
     if (!activeRuntime || activeFingerprint !== live.fingerprint) {
       if (activeRuntime) activeRuntime.dispose();
       activeRuntime = createRedminePluginRuntime(live.config, {
+        preNormalizedConfig: live.config,
         envProfileState: cachedEnvProfileState,
         resolveSession,
         resolveSessionObject: resolveRawSession,

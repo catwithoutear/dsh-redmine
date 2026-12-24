@@ -104,6 +104,34 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
       }
     }, [sessionId, sessionIssueStore]);
 
+    // Fetch lightweight bootstrap metadata on mount even before an issue is bound so
+    // onboarding / profile-guard banners are visible immediately in the right-sidebar drawer.
+    React.useEffect(() => {
+      let active = true;
+      const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+      api
+        .getBootstrap()
+        .then((bootRes) => {
+          if (!active || !mountedRef.current || !bootRes) return;
+          setBootstrapMeta(bootRes);
+          if (bootRes.capabilities && typeof bootRes.capabilities.timeTracking === 'boolean') {
+            setTimeTrackingEnabled(bootRes.capabilities.timeTracking);
+          }
+          if (bootRes.activeDaySummary?.spentOn) {
+            setActiveDayYmd(bootRes.activeDaySummary.spentOn);
+          }
+          if (Array.isArray(bootRes.activities) && bootRes.activities.length > 0) {
+            activitiesLoadedRef.current = true;
+            setActivities(bootRes.activities);
+            setTsActivityId((prev) => (prev > 0 ? prev : bootRes.activities[0].id));
+          }
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    }, []);
+
     const loadIssueAndMrs = React.useCallback(
       async (issueId) => {
         if (loadAbortRef.current) {

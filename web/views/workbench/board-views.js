@@ -211,6 +211,44 @@ export function renderUnconfiguredStageMarkup(bootstrap, hasOnOpenSettings) {
       `;
 }
 
+export function renderProjectPickerStageMarkup(bootstrap, hasOnOpenSettings) {
+  const projects = Array.isArray(bootstrap?.availableProjects) ? bootstrap.availableProjects : [];
+  return `
+        <div class="rm-card" style="max-width: 640px; margin: 40px auto; padding: 24px;" role="region" aria-label="选择默认 Redmine 项目">
+          <h2 style="margin: 0 0 8px 0; font-size: 16px;">选择要接入的 Redmine 项目</h2>
+          <p style="margin: 0 0 16px 0; color: var(--rm-text-secondary); line-height: 1.6;">
+            连接已就绪（${escapeHtml(bootstrap?.baseUrl || '')}），尚未指定默认项目。请从以下可见项目中选择一个作为当前工作台项目，或在设置页手动填写项目 ID：
+          </p>
+          ${
+            projects.length > 0
+              ? `<div style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; max-height: 320px; overflow-y: auto">
+                  ${projects
+                    .map(
+                      (p) => `
+                    <button
+                      type="button"
+                      class="rm-btn"
+                      style="justify-content: space-between; text-align: left; padding: 10px 12px"
+                      data-action="pick-initial-project"
+                      data-project-id="${Number(p.id)}"
+                      data-project-key="${escapeHtml(p.identifier || '')}"
+                    >
+                      <span><strong>${escapeHtml(p.name)}</strong> ${p.identifier ? `<span class="rm-code">${escapeHtml(p.identifier)}</span>` : ''}</span>
+                      <span class="rm-code">#${Number(p.id)}</span>
+                    </button>`
+                    )
+                    .join('')}
+                </div>`
+              : `<div class="rm-code" style="margin-bottom: 16px">当前账号下未列出可见项目，请在设置页手动填写默认项目 ID 或标识。</div>`
+          }
+          <div class="rm-group">
+            ${hasOnOpenSettings ? '<button type="button" class="rm-btn rm-btn-primary" data-action="open-redmine-settings">前往 Redmine 设置</button>' : ''}
+            <button type="button" class="rm-btn" data-action="retry-bootstrap">刷新项目列表</button>
+          </div>
+        </div>
+      `;
+}
+
 export function renderEmptyScopeStageMarkup(scope) {
   const scopeLabel = SCOPE_LABELS[scope] || '当前范围';
   return `

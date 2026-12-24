@@ -19,6 +19,21 @@ export function renderWorkbenchModalMarkup(state) {
                 <label for="rm-missing-${escapeHtml(f.key)}" style="font-size: 13px; font-weight: 600">${escapeHtml(f.label)}</label>
                 <input id="rm-missing-${escapeHtml(f.key)}" type="text" class="rm-input" data-missing-key="${escapeHtml(f.key)}" value="${escapeHtml(m.values[f.key] ?? '')}" />
                 ${
+                  Array.isArray(f.options) && f.options.length > 0
+                    ? `<div class="rm-group" style="flex-wrap: wrap">
+                        ${f.options
+                          .slice(0, 12)
+                          .map(
+                            (opt) => `
+                          <button type="button" class="rm-btn" data-action="apply-field-suggestion" data-missing-key="${escapeHtml(f.key)}" data-suggestion="${escapeHtml(opt)}">
+                            ${escapeHtml(opt)}
+                          </button>`
+                          )
+                          .join('')}
+                      </div>`
+                    : ''
+                }
+                ${
                   f.suggestion
                     ? `<div>
                         <button type="button" class="rm-btn" data-action="apply-field-suggestion" data-missing-key="${escapeHtml(f.key)}" data-suggestion="${escapeHtml(f.suggestion)}">

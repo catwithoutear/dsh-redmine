@@ -115,6 +115,7 @@ export class RedmineWorkbenchView {
     this.sessionId = opts.sessionId || null;
     this.themeManagedExternally = Boolean(opts.themeManagedExternally);
     this.onOpenSettings = typeof opts.onOpenSettings === 'function' ? opts.onOpenSettings : null;
+    this.onSelectProject = typeof opts.onSelectProject === 'function' ? opts.onSelectProject : null;
     this.onOpenForgeMr = typeof opts.onOpenForgeMr === 'function' ? opts.onOpenForgeMr : null;
     this.overlayStack = new OverlayStackController(
       this.mountEl?.ownerDocument || globalThis.document,

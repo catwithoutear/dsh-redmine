@@ -63,6 +63,7 @@ function collectDeclaredDataActions() {
   const files = [
     ...collectJsFilesRecursive(path.join(ROOT, 'web/views')),
     path.join(ROOT, 'src/adapters/textile-macro-codec.js'),
+    path.join(ROOT, 'src/adapters/markdown-renderer.js'),
   ];
   const actions = new Set();
   const re = /data-action="([^"]+)"/g;
@@ -97,6 +98,7 @@ function startMockRedmineServer() {
   const today = shanghaiToday();
   const state = {
     failNextDetailOnce: false,
+    simulateDriftedBranchField: false,
     nextTimeEntryId: 9001,
     timeEntries: [
       {
@@ -170,7 +172,14 @@ function startMockRedmineServer() {
               '@state: "error"@',
               '}}',
             ].join('\n')
-          : `单据 #${id} 的正文描述内容。`,
+          : id === 160003
+            ? [
+                '## Markdown E2E Heading',
+                '',
+                '- [x] Verified **Markdown** task with [Safe Link](https://redmine.example.com/)',
+                '- [ ] Pending check <script>alert(1)</script> [Blocked](javascript:alert(2))',
+              ].join('\n')
+            : `单据 #${id} 的正文描述内容。`,
       spent_hours: 1.0,
       total_spent_hours: 2.0,
       updated_on: '2026-12-22T02:00:00Z',
@@ -228,6 +237,15 @@ function startMockRedmineServer() {
       if (req.method === 'GET' && u.pathname === '/redmine/users/current.json') {
         return send(200, { user: { id: 7, login: 'dev', firstname: '工', lastname: '张' } });
       }
+      if (req.method === 'GET' && u.pathname === '/redmine/projects.json') {
+        return send(200, {
+          projects: [
+            { id: 13, identifier: 'demo-proj', name: 'DemoApp' },
+            { id: 99, identifier: 'other-proj', name: 'OtherApp' },
+          ],
+          total_count: 2,
+        });
+      }
       if (req.method === 'GET' && u.pathname === '/redmine/projects/13/versions.json') {
         return send(200, { versions, total_count: versions.length });
       }
@@ -248,7 +266,7 @@ function startMockRedmineServer() {
             ],
             enabled_modules: [{ name: 'issue_tracking' }, { name: 'time_tracking' }, { name: 'wiki' }],
             issue_custom_fields: [
-              { id: 56, name: '分支名称' },
+              { id: 56, name: state.simulateDriftedBranchField ? 'Drifted Branch Column' : '分支名称' },
               { id: 90, name: '实际完成日期' },
               { id: 106, name: '指派给(多人)' },
               { id: 137, name: '进度说明' },
@@ -587,6 +605,14 @@ function buildEmbeddedShellHtml() {
       apiClient,
       sessionId,
       onOpenSettings: () => { window.__e2eSettingsClicks += 1; },
+      onSelectProject: async ({ id, identifier }) => {
+        const res = await fetch('/__e2e/select-project', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id, identifier }),
+        });
+        if (!res.ok) throw new Error('select-project failed');
+      },
       onOpenForgeMr: (url, opts) => { window.__e2eOpenedMrs.push({ url, ...(opts || {}) }); },
     });
     window.__e2eWorkbench = workbench;
@@ -676,6 +702,9 @@ async function main() {
   const cordisHost = createStrictCordisHost({ activeSessions });
 
   let liveApiKey = 'e2e_secret_api_key_9999';
+  let liveProjectId = 13;
+  let liveProjectKey = 'demo-proj';
+  let liveTextFormatting = 'textile';
   const e2eProfile = {
     schemaVersion: 2,
     name: 'e2e-demo-profile',
@@ -690,9 +719,9 @@ async function main() {
     },
     fieldMeta: [
       { id: 56, expectedName: '分支名称', format: 'string', multiple: false },
-      { id: 90, expectedName: '实际完成日期', format: 'date', multiple: false },
+      { id: 90, expectedName: '实际完成日期', expectedAliases: ['实际完成时间'], format: 'date', multiple: false },
       { id: 106, expectedName: '指派给(多人)', format: 'user', multiple: true },
-      { id: 137, expectedName: '进度说明', format: 'string', multiple: false },
+      { id: 137, expectedName: '进度说明', expectedAliases: ['解决方法/原因'], format: 'string', multiple: false },
       { id: 146, expectedName: 'Reopened 原因', format: 'string', multiple: false },
     ],
     transitionRequiredFields: [
@@ -704,18 +733,19 @@ async function main() {
       { issueId: 157040, title: '技术预研日常池', activityId: 34, activityName: '技术预研', defaultHours: 1.0 },
     ],
   };
+  let liveProfile = e2eProfile;
   const volatileConfig = {
     schemaVersion: { get: () => 2 },
     apiKey: { get: () => liveApiKey },
     baseUrl: { get: () => mockRedmine.baseUrl },
-    defaultProjectId: { get: () => 13 },
-    defaultProjectKey: { get: () => 'demo-proj' },
+    defaultProjectId: { get: () => liveProjectId },
+    defaultProjectKey: { get: () => liveProjectKey },
     defaultQaAssigneeId: { get: () => 0 },
     allowInsecureTls: { get: () => false },
     krokiBaseUrl: { get: () => '' },
-    textFormatting: { get: () => 'textile' },
+    textFormatting: { get: () => liveTextFormatting },
     timezone: { get: () => 'Asia/Shanghai' },
-    profile: { get: () => e2eProfile },
+    profile: { get: () => liveProfile },
     cacheTtlMs: { get: () => 60000 },
     dailyQuota: { get: () => ({ monToThuHours: 8, fridayHours: 6, weekendHours: 0, quotaOverrides: {} }) },
   };
@@ -744,6 +774,14 @@ async function main() {
     if (u.pathname === '/__e2e/embedded') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(buildEmbeddedShellHtml());
+      return;
+    }
+    if (u.pathname === '/__e2e/select-project' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      liveProjectId = Number(body.id || 0);
+      liveProjectKey = String(body.identifier || '');
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, id: liveProjectId, identifier: liveProjectKey }));
       return;
     }
 
@@ -798,6 +836,53 @@ async function main() {
     // Clean any stale browser session
     await runAgentBrowser(['close'], { allowNonZero: true });
     await runAgentBrowser(['set', 'viewport', '1280', '760']);
+
+    // =========================================================================
+    // FLOW 0: Zero-Config Standard Redmine Mode (First-Run Project Picker + Onboarding + Markdown)
+    // =========================================================================
+    liveProjectId = 0;
+    liveProjectKey = '';
+    liveProfile = null;
+    liveTextFormatting = 'auto';
+    await runAgentBrowser(['open', `${hostOrigin}/__e2e/embedded?sessionId=idle-unregistered-uuid`]);
+    await runAgentBrowser(['wait', '--load', 'networkidle']);
+    await runAgentBrowser(['wait', '[data-action="pick-initial-project"][data-project-id="13"]']);
+    await runAgentBrowser(['wait', '[data-action="dismiss-onboarding-banner"]']);
+
+    await runAgentBrowser(['click', '[data-action="dismiss-onboarding-banner"]']);
+    markAction('dismiss-onboarding-banner');
+    await runAgentBrowser(['wait', '80']);
+    const onboardingDismissed = await evalJson(`!document.querySelector('[data-role="profile-onboarding-banner"]')`);
+    assert.equal(onboardingDismissed, true, 'dismiss-onboarding-banner must hide onboarding banner');
+
+    await runAgentBrowser(['click', '[data-action="pick-initial-project"][data-project-id="13"]']);
+    markAction('pick-initial-project');
+    await runAgentBrowser(['wait', '[data-issue-card="160003"]']);
+
+    // Open Markdown-formatted issue #160003 under zero-config auto mode and verify CommonMark + XSS safety
+    await runAgentBrowser(['click', '[data-issue-card="160003"]']);
+    await runAgentBrowser(['wait', '[data-role="detail-panel"] .rm-prose h2.redmine-h2']);
+    const mdCheck = await evalJson(`(() => {
+      const prose = document.querySelector('[data-role="detail-panel"] .rm-prose');
+      return {
+        h2Text: prose?.querySelector('h2.redmine-h2')?.textContent?.trim() || '',
+        checkedBox: Boolean(prose?.querySelector('input[type="checkbox"][checked]')),
+        hasScriptEl: Boolean(prose?.querySelector('script')),
+        hasJsHref: Boolean(prose?.querySelector('a[href^="javascript:"]')),
+        hasSafeLink: Boolean(prose?.querySelector('a[href="https://redmine.example.com/"]')),
+      };
+    })()`);
+    assert.equal(mdCheck.h2Text, 'Markdown E2E Heading');
+    assert.equal(mdCheck.checkedBox, true);
+    assert.equal(mdCheck.hasScriptEl, false, 'Markdown renderer must never inject <script>');
+    assert.equal(mdCheck.hasJsHref, false, 'Markdown renderer must never allow javascript: href');
+    assert.equal(mdCheck.hasSafeLink, true);
+
+    // Switch back to Loaded Custom Profile Mode for FLOW 1-4
+    liveProjectId = 13;
+    liveProjectKey = 'demo-proj';
+    liveProfile = e2eProfile;
+    liveTextFormatting = 'textile';
 
     // =========================================================================
     // FLOW 1: Standalone Workbench — Toolbar Filters, Menus, Keyboard, Resize, Views
@@ -1297,6 +1382,20 @@ async function main() {
       return Boolean(wrap && wrap.hidden && getComputedStyle(wrap).display === 'none');
     })()`);
     assert.equal(activityCleared, true, 'mark-activity-read must visually hide persistent activity dropdown (display: none)');
+
+    // 4.1c Profile Tier 2 drift banner -> ack-profile-drift recovery in current session
+    mockRedmine.state.simulateDriftedBranchField = true;
+    liveProfile = { ...e2eProfile, name: 'e2e-demo-profile-drift' };
+    await runAgentBrowser(['open', `${hostOrigin}/__e2e/embedded?sessionId=idle-unregistered-uuid`]);
+    await runAgentBrowser(['wait', '--load', 'networkidle']);
+    await runAgentBrowser(['wait', '[data-action="ack-profile-drift"]']);
+    await runAgentBrowser(['click', '[data-action="ack-profile-drift"]']);
+    markAction('ack-profile-drift');
+    await runAgentBrowser(['wait', '200']);
+    const driftCleared = await evalJson(`!document.querySelector('[data-action="ack-profile-drift"]')`);
+    assert.equal(driftCleared, true, 'ack-profile-drift must clear drift warning banner for current session');
+    mockRedmine.state.simulateDriftedBranchField = false;
+    liveProfile = e2eProfile;
 
     // 4.2 Unconfigured state -> open-redmine-settings + retry-bootstrap recovery
     liveApiKey = '';
