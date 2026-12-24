@@ -162,9 +162,23 @@ export function createRedmineHttpHandler({
     const sp = parsedUrl.searchParams;
     const secrets = collectSecrets(reqSecrets);
 
+    const resolveProjectParam = (explicitRaw, sessionIdRaw) => {
+      const trimmed = typeof explicitRaw === 'string' ? explicitRaw.trim() : '';
+      if (trimmed) return trimmed;
+      const sid = typeof sessionIdRaw === 'string' ? sessionIdRaw.trim() : '';
+      if (sid && projections) {
+        const rec = projections.resolveSessionRecord(sid);
+        const boundPid = Number(rec?.projection?.boundIssue?.projectId || rec?.projection?.projectId || 0);
+        if (Number.isInteger(boundPid) && boundPid > 0) return boundPid;
+      }
+      return undefined;
+    };
+
     // 1. GET /api/redmine/bootstrap
     if (method === 'GET' && pathname === '/api/redmine/bootstrap') {
+      const project = resolveProjectParam(sp.get('project'), sp.get('sessionId'));
       const dto = await guardrails.getBootstrap({
+        project,
         activeDay: sp.get('activeDay') || undefined,
         includeClosedVersions: sp.get('includeClosedVersions') === '1',
       });
@@ -174,6 +188,7 @@ export function createRedmineHttpHandler({
 
     // 2. GET /api/redmine/issues
     if (method === 'GET' && pathname === '/api/redmine/issues') {
+      const project = resolveProjectParam(sp.get('project'), sp.get('sessionId'));
       const versionId = sp.get('versionId') || sp.get('version') || 'all';
       const scope = sp.get('scope') || 'sole';
       const q = sp.get('q') || '';
@@ -197,6 +212,7 @@ export function createRedmineHttpHandler({
       }
       const statusColumn = (sp.get('statusColumn') || '').trim();
       const dto = await guardrails.listIssues({
+        project,
         versionId,
         scope,
         q,
@@ -310,12 +326,13 @@ export function createRedmineHttpHandler({
 
     // 11. GET /api/redmine/timesheet
     if (method === 'GET' && pathname === '/api/redmine/timesheet') {
+      const project = resolveProjectParam(sp.get('project'), sp.get('sessionId'));
       const todayYmd = formatDateInTimezone(guardrails.nowFn(), config.timezone);
       const rawFrom = (sp.get('from') || '').trim();
       const rawTo = (sp.get('to') || '').trim();
       const from = rawFrom || rawTo || todayYmd;
       const to = rawTo || rawFrom || todayYmd;
-      const rangeDto = await guardrails.getTimesheet(from, to);
+      const rangeDto = await guardrails.getTimesheet(from, to, { project });
       sendJson(res, 200, rangeDto, secrets);
       return true;
     }
@@ -323,7 +340,14 @@ export function createRedmineHttpHandler({
     // 12. POST /api/redmine/timesheet/commit
     if (method === 'POST' && pathname === '/api/redmine/timesheet/commit') {
       const body = await readJsonBody(req);
-      const result = await guardrails.commitTimesheet(body);
+      const project = resolveProjectParam(
+        body?.project !== undefined && body?.project !== null ? String(body.project) : '',
+        body?.sessionId
+      );
+      const result = await guardrails.commitTimesheet({
+        ...body,
+        ...(project !== undefined ? { project } : {}),
+      });
       sendJson(res, 200, result, secrets);
       return true;
     }
@@ -348,8 +372,9 @@ export function createRedmineHttpHandler({
 
     // 14. GET /api/redmine/activity-digest
     if (method === 'GET' && pathname === '/api/redmine/activity-digest') {
+      const project = resolveProjectParam(sp.get('project'), sp.get('sessionId'));
       const since = sp.get('since') || '';
-      const digest = await guardrails.getActivityDigest({ since });
+      const digest = await guardrails.getActivityDigest({ project, since });
       sendJson(res, 200, digest, secrets);
       return true;
     }

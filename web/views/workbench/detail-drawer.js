@@ -107,7 +107,12 @@ export function renderDetailPanelMarkup(wb) {
     const draftComment = wb.state.draftCommentsByIssue.get(d.id) || '';
     const tab = wb.state.activeDetailTab;
     const transitionTargets = (d.allowedStatuses || []).filter((st) => st.id !== d.status.id);
-    const timeTrackingEnabled = wb.state.bootstrap?.capabilities?.timeTracking !== false;
+    const timeTrackingEnabled = d.projectCapabilities
+      ? d.projectCapabilities.timeTracking !== false
+      : wb.state.bootstrap?.capabilities?.timeTracking !== false;
+    const isCrossProjectIssue = Boolean(
+      d.projectId && wb.state.bootstrap?.project?.id && Number(d.projectId) !== Number(wb.state.bootstrap.project.id)
+    );
     const dynamicFields = Object.values(d.customFields?.byId || {}).filter((f) => {
       if (!f) return false;
       return Array.isArray(f.value) ? f.value.length > 0 : Boolean(String(f.value ?? '').trim());
@@ -120,6 +125,7 @@ export function renderDetailPanelMarkup(wb) {
           <div class="rm-toolbar-row" style="flex-shrink: 0; padding: 12px 14px; border-bottom: 1px solid var(--rm-border-subtle)">
             <div class="rm-group">
               <span class="rm-code">#${d.id}</span>
+              ${isCrossProjectIssue ? `<span class="rm-badge" data-tone="review" data-role="cross-project-badge">${escapeHtml(d.projectName || `项目 #${d.projectId}`)}</span>` : ''}
               <span class="rm-badge" data-tone="${statusBadgeTone(d.status)}">${escapeHtml(d.status.displayLabelZh)} (${escapeHtml(d.status.name)})</span>
               ${wb.state.detailLoading ? `<span class="rm-loading-badge" role="status">刷新中...</span>` : ''}
             </div>

@@ -26,7 +26,7 @@ export class RedmineToolBridge {
     const agent = toolCtx?.agent;
     const sess = toolCtx?.session || agent?.session || agent;
     if (!sess) {
-      return { sessionId: null, workspaceRoot: null, boundIssueId: null };
+      return { sessionId: null, workspaceRoot: null, boundIssueId: null, boundProjectId: null };
     }
     const sid = String(sess.id || sess.sessionId || agent?.id || '').trim() || null;
     const resolvedWs = agent && this.resolveWorkspaceRoot ? this.resolveWorkspaceRoot(agent) : null;
@@ -37,13 +37,32 @@ export class RedmineToolBridge {
         sessionId: sid,
         workspaceRoot: rec?.workspaceRoot ?? explicitWs,
         boundIssueId: rec?.projection?.boundIssue?.id ?? null,
+        boundProjectId: rec?.projection?.boundIssue?.projectId ?? rec?.projection?.projectId ?? null,
       };
     }
     return {
       sessionId: null,
       workspaceRoot: explicitWs,
       boundIssueId: null,
+      boundProjectId: null,
     };
+  }
+
+  /**
+   * Resolves effective session/tool project scope without reading workbench UI state:
+   * explicit `project` (numeric ID or identifier) -> bound issue's `projectId` -> plugin default project.
+   */
+  async _resolveSessionProject(explicitProject, sessionCtx) {
+    const hasExplicit =
+      explicitProject !== undefined && explicitProject !== null && String(explicitProject).trim() !== '';
+    if (hasExplicit && this.guardrails?.client?.resolveProjectRef) {
+      const resolved = await this.guardrails.client.resolveProjectRef(explicitProject);
+      return resolved.id > 0 ? resolved.id : resolved.ref;
+    }
+    if (sessionCtx?.boundProjectId && Number.isInteger(Number(sessionCtx.boundProjectId))) {
+      return Number(sessionCtx.boundProjectId);
+    }
+    return null;
   }
 
   _resolveTargetIssueId(explicitId, sessionCtx) {
@@ -229,9 +248,11 @@ export class RedmineToolBridge {
         const clientEntryId = 'entry-1';
 
         try {
+          const effectiveProject = await this._resolveSessionProject(input.project, sessCtx);
           const res = await this.guardrails.commitTimesheet({
             batchIdempotencyKey,
             allowOverQuota: Boolean(input.allowOverQuota ?? false),
+            ...(effectiveProject !== null ? { project: effectiveProject } : {}),
             entries: [
               {
                 clientEntryId,
@@ -392,6 +413,10 @@ export class RedmineToolBridge {
           additionalProperties: false,
           properties: {
             issueId: { type: 'integer', minimum: 1, description: '目标单据号；省略时使用当前会话绑定单据。' },
+            project: {
+              oneOf: [{ type: 'integer', minimum: 1 }, { type: 'string', minLength: 1 }],
+              description: '可选：目标项目数字 ID 或字符串 identifier；省略时继承会话绑定单据项目，未绑定时回落插件默认项目。',
+            },
             hours: { type: 'number', description: '工时小时数（> 0）。' },
             activityId: { type: 'integer', minimum: 1, description: '工时活动 ID。' },
             spentOn: { type: 'string', description: '日期 YYYY-MM-DD（按已配置 IANA 时区口径，默认当日）。' },

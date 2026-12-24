@@ -60,15 +60,21 @@ export class RedmineWorkbenchApiClient {
     return data;
   }
 
-  getBootstrap({ activeDay, includeClosedVersions = false } = {}) {
+  getBootstrap({ project = null, sessionId = null, activeDay, includeClosedVersions = false, signal = undefined } = {}) {
     const sp = new URLSearchParams();
+    if (project !== null && project !== undefined && String(project).trim() !== '') {
+      sp.set('project', String(project).trim());
+    }
+    if (sessionId) sp.set('sessionId', String(sessionId));
     if (activeDay) sp.set('activeDay', activeDay);
     if (includeClosedVersions) sp.set('includeClosedVersions', '1');
     const qs = sp.toString();
-    return this._request(`/bootstrap${qs ? `?${qs}` : ''}`);
+    return this._request(`/bootstrap${qs ? `?${qs}` : ''}`, { signal });
   }
 
   listIssues({
+    project = null,
+    sessionId = null,
     versionId = 'all',
     scope = 'sole',
     q = '',
@@ -84,6 +90,10 @@ export class RedmineWorkbenchApiClient {
       includeHierarchy: includeHierarchy ? '1' : '0',
       includeClosed: includeClosed ? '1' : '0',
     });
+    if (project !== null && project !== undefined && String(project).trim() !== '') {
+      sp.set('project', String(project).trim());
+    }
+    if (sessionId) sp.set('sessionId', String(sessionId));
     if (q) sp.set('q', q);
     if (Array.isArray(statusIds) && statusIds.length > 0) {
       sp.set('statusIds', statusIds.map(Number).filter((n) => Number.isInteger(n) && n > 0).join(','));
@@ -143,9 +153,12 @@ export class RedmineWorkbenchApiClient {
     });
   }
 
-  getTimesheet(from, to) {
+  getTimesheet(from, to, { project = null, signal = undefined } = {}) {
     const sp = new URLSearchParams({ from, to });
-    return this._request(`/timesheet?${sp.toString()}`);
+    if (project !== null && project !== undefined && String(project).trim() !== '') {
+      sp.set('project', String(project).trim());
+    }
+    return this._request(`/timesheet?${sp.toString()}`, { signal });
   }
 
   commitTimesheet(payload) {
@@ -166,9 +179,14 @@ export class RedmineWorkbenchApiClient {
     });
   }
 
-  getActivityDigest({ since = '', signal = undefined } = {}) {
-    const qs = since ? `?since=${encodeURIComponent(String(since))}` : '';
-    return this._request(`/activity-digest${qs}`, { signal });
+  getActivityDigest({ project = null, since = '', signal = undefined } = {}) {
+    const sp = new URLSearchParams();
+    if (project !== null && project !== undefined && String(project).trim() !== '') {
+      sp.set('project', String(project).trim());
+    }
+    if (since) sp.set('since', String(since));
+    const qs = sp.toString();
+    return this._request(`/activity-digest${qs ? `?${qs}` : ''}`, { signal });
   }
 
   getCredentialsStatus({ signal = undefined } = {}) {

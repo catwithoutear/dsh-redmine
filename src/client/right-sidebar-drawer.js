@@ -69,9 +69,10 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
     const [timerTick, setTimerTick] = React.useState(0);
     const [timerBusy, setTimerBusy] = React.useState(false);
     const mountedRef = React.useRef(true);
+    const bootSeqRef = React.useRef(0);
     const loadSeqRef = React.useRef(0);
     const loadAbortRef = React.useRef(null);
-    const activitiesLoadedRef = React.useRef(false);
+    const activitiesProjectIdRef = React.useRef(null);
     const targetIssueRef = React.useRef(null);
 
     React.useEffect(() => {
@@ -108,11 +109,15 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
       }
     }, [sessionId, sessionIssueStore]);
 
-    const refreshBootstrapMeta = React.useCallback(async () => {
+    const refreshBootstrapMeta = React.useCallback(async (explicitProjectId = null) => {
+      const seq = ++bootSeqRef.current;
       try {
         const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
-        const bootRes = await api.getBootstrap();
-        if (!mountedRef.current || !bootRes) return;
+        const bootRes = await api.getBootstrap({
+          project: explicitProjectId || undefined,
+          sessionId: !explicitProjectId && sessionId ? sessionId : undefined,
+        });
+        if (!mountedRef.current || seq !== bootSeqRef.current || !bootRes) return;
         setBootstrapMeta(bootRes);
         if (bootRes.capabilities && typeof bootRes.capabilities.timeTracking === 'boolean') {
           setTimeTrackingEnabled(bootRes.capabilities.timeTracking);
@@ -121,18 +126,20 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
           setActiveDayYmd(bootRes.activeDaySummary.spentOn);
         }
         if (Array.isArray(bootRes.activities) && bootRes.activities.length > 0) {
-          activitiesLoadedRef.current = true;
+          activitiesProjectIdRef.current = Number(bootRes.project?.id || explicitProjectId || 0) || null;
           setActivities(bootRes.activities);
-          setTsActivityId((prev) => (prev > 0 ? prev : bootRes.activities[0].id));
+          setTsActivityId((prev) =>
+            bootRes.activities.some((a) => Number(a.id) === Number(prev)) ? prev : bootRes.activities[0].id
+          );
         }
       } catch {
         // ignore transient bootstrap refresh errors
       }
-    }, []);
+    }, [sessionId]);
 
     // Refresh bootstrap metadata on mount and whenever plugin config saves (keeps banners & capabilities fresh)
     React.useEffect(() => {
-      void refreshBootstrapMeta();
+      void refreshBootstrapMeta(detail?.projectId || null);
     }, [saveRevision, refreshBootstrapMeta]);
 
     const loadIssueAndMrs = React.useCallback(
@@ -160,29 +167,19 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
         setLinkedMrs((prev) => (prev && Number(prev.issueId) === Number(issueId) ? prev : null));
         try {
           const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
-          const detailPromise = api.getIssueDetail(issueId, {
+          const detailRes = await api.getIssueDetail(issueId, {
             sessionId: sessionId || undefined,
             signal: controller?.signal,
           });
-          const bootPromise = !activitiesLoadedRef.current
-            ? api.getBootstrap().catch(() => null)
-            : Promise.resolve(null);
-          const [detailRes, bootRes] = await Promise.all([detailPromise, bootPromise]);
           if (!mountedRef.current || seq !== loadSeqRef.current) return;
-          setDetail(detailRes?.issue || null);
-          if (bootRes) {
-            setBootstrapMeta(bootRes);
-            if (bootRes.capabilities && typeof bootRes.capabilities.timeTracking === 'boolean') {
-              setTimeTrackingEnabled(bootRes.capabilities.timeTracking);
-            }
-            if (bootRes.activeDaySummary?.spentOn) {
-              setActiveDayYmd(bootRes.activeDaySummary.spentOn);
-            }
+          const loadedIssue = detailRes?.issue || null;
+          setDetail(loadedIssue);
+          const issueProjectId = Number(loadedIssue?.projectId || 0) || null;
+          if (loadedIssue?.projectCapabilities && typeof loadedIssue.projectCapabilities.timeTracking === 'boolean') {
+            setTimeTrackingEnabled(loadedIssue.projectCapabilities.timeTracking);
           }
-          if (Array.isArray(bootRes?.activities) && bootRes.activities.length > 0) {
-            activitiesLoadedRef.current = true;
-            setActivities(bootRes.activities);
-            setTsActivityId((prev) => (prev > 0 ? prev : bootRes.activities[0].id));
+          if (issueProjectId && activitiesProjectIdRef.current !== issueProjectId) {
+            void refreshBootstrapMeta(issueProjectId);
           }
           const mrsRes = await api
             .getIssueLinkedMrs(issueId, {
@@ -204,7 +201,7 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
           }
         }
       },
-      [sessionId]
+      [sessionId, refreshBootstrapMeta]
     );
 
     React.useEffect(() => {
@@ -399,6 +396,7 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
         const resolvedActId = Number(tsActivityId) || Number(activities[0]?.id) || 1;
         const res = await api.commitTimesheet({
           batchIdempotencyKey: `drawer-${reqIssueId}-${Date.now()}`,
+          ...(detail.projectId ? { project: detail.projectId } : {}),
           entries: [
             {
               clientEntryId: `drawer-entry-${Date.now()}`,
@@ -725,7 +723,7 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections } = {
             className: 'rm-btn',
             disabled: loading,
             onClick: () => {
-              void refreshBootstrapMeta();
+              void refreshBootstrapMeta(detail?.projectId || null);
               if (sessionId) void sessionIssueStore.refresh(sessionId);
               if (targetIssueId) void loadIssueAndMrs(targetIssueId);
             },

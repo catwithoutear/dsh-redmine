@@ -39,6 +39,51 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
       toggleDropdownMenu(wb, targetEl.getAttribute('data-menu'), targetEl);
       return;
 
+    case 'pick-project': {
+      const nextProjectId = Number(targetEl.getAttribute('data-project-id') || 0);
+      const nextProjectKey = targetEl.getAttribute('data-project-key') || '';
+      if (!Number.isInteger(nextProjectId) || nextProjectId <= 0) return;
+      wb.overlayStack.remove('menu-project', { restoreFocus: true });
+      wb.state.openMenuId = null;
+
+      const curId = Number(wb.state.activeProjectId || wb.state.bootstrap?.project?.id || 0);
+      if (curId === nextProjectId) return;
+
+      // Monotonic selectionEpoch + immediate AbortController cancellation prevent cross-project race conditions
+      wb.state.selectionEpoch += 1;
+      if (wb._bootstrapAbortController) {
+        try {
+          wb._bootstrapAbortController.abort();
+        } catch {
+          // ignore
+        }
+        wb._bootstrapAbortController = null;
+      }
+      if (wb._listAbortController) {
+        try {
+          wb._listAbortController.abort();
+        } catch {
+          // ignore
+        }
+        wb._listAbortController = null;
+      }
+      wb.state.activeProjectId = nextProjectId;
+      wb.state.activeProjectKey = nextProjectKey;
+      wb.state.versionId = 'all';
+      wb.state.showArchivedVersions = false;
+      wb.state.trackerFilter = 0;
+      wb.state.loadedHierarchyKey = null;
+      wb.state.hierarchyRoots = [];
+      wb.state.issues = [];
+      wb.state.columnLimits = createDefaultColumnLimits();
+      wb.state.listLimit = LIST_PAGE_SIZE;
+      wb.state.bannerMessage = '';
+      wb.state.loadErrorMessage = '';
+
+      await wb.loadBootstrapAndIssues();
+      return;
+    }
+
     case 'pick-version': {
       const nextVersionId = targetEl.getAttribute('data-version-id') || 'all';
       const prevVersionId = wb.state.versionId;

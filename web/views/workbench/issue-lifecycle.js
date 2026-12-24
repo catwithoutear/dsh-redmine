@@ -388,6 +388,7 @@ export async function commitStagedTimesheetFlow(wb, { allowOverQuota = false } =
     const res = await wb.api.commitTimesheet({
       batchIdempotencyKey: batchKey,
       allowOverQuota,
+      ...(wb.state.activeProjectId ? { project: wb.state.activeProjectId } : {}),
       entries: wb.state.stagedTimesheet.map((item) => ({
         clientEntryId: item.clientEntryId,
         spentOn: item.spentOn,

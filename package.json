@@ -1,6 +1,6 @@
 {
   "name": "dsh-redmine",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": true,
   "description": "Generic Redmine dual-mode workbench, customizable Profile v2 guardrails, right-sidebar drawer, and conversational agent tools for DeepSeek Harness 0.3.x",
   "repository": {

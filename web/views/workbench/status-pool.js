@@ -104,10 +104,38 @@ export function currentHierarchyKey(wb, queryStr = wb.state.searchQuery.trim()) 
 
 export async function loadBootstrapAndIssuesFlow(wb) {
   const reqSeq = ++wb._bootstrapRequestSeq;
-  const bootstrap = await wb.api.getBootstrap({
-    includeClosedVersions: wb.state.showArchivedVersions,
-  });
-  if (reqSeq !== wb._bootstrapRequestSeq) return;
+  const epoch = wb.state.selectionEpoch;
+  if (wb._bootstrapAbortController) {
+    try {
+      wb._bootstrapAbortController.abort();
+    } catch {
+      // ignore
+    }
+    wb._bootstrapAbortController = null;
+  }
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  wb._bootstrapAbortController = controller;
+
+  let bootstrap;
+  try {
+    bootstrap = await wb.api.getBootstrap({
+      project: wb.state.activeProjectId || undefined,
+      includeClosedVersions: wb.state.showArchivedVersions,
+      signal: controller ? controller.signal : undefined,
+    });
+  } catch (err) {
+    if (wb._bootstrapAbortController === controller) {
+      wb._bootstrapAbortController = null;
+    }
+    if (err?.name === 'AbortError' || reqSeq !== wb._bootstrapRequestSeq || epoch !== wb.state.selectionEpoch) {
+      return;
+    }
+    throw err;
+  }
+  if (wb._bootstrapAbortController === controller) {
+    wb._bootstrapAbortController = null;
+  }
+  if (reqSeq !== wb._bootstrapRequestSeq || epoch !== wb.state.selectionEpoch) return;
   wb.state.bootstrap = bootstrap;
   if (typeof wb.onBootstrapLoaded === 'function') {
     wb.onBootstrapLoaded(bootstrap);
@@ -144,6 +172,7 @@ export async function loadBootstrapAndIssuesFlow(wb) {
 
 export async function reloadIssuesFlow(wb, { forceServerQuery = false } = {}) {
   const seq = ++wb._listRequestSeq;
+  const epoch = wb.state.selectionEpoch;
   if (wb._listAbortController) {
     try {
       wb._listAbortController.abort();
@@ -170,6 +199,7 @@ export async function reloadIssuesFlow(wb, { forceServerQuery = false } = {}) {
 
   try {
     const listDto = await wb.api.listIssues({
+      project: wb.state.activeProjectId || undefined,
       versionId: wb.state.versionId,
       scope: wb.state.scope,
       q: qParam,
@@ -180,7 +210,7 @@ export async function reloadIssuesFlow(wb, { forceServerQuery = false } = {}) {
       signal: controller ? controller.signal : undefined,
     });
 
-    if (seq !== wb._listRequestSeq) return;
+    if (seq !== wb._listRequestSeq || epoch !== wb.state.selectionEpoch) return;
     if (wb._listAbortController === controller) {
       wb._listAbortController = null;
     }
@@ -215,7 +245,7 @@ export async function reloadIssuesFlow(wb, { forceServerQuery = false } = {}) {
     if (wb._listAbortController === controller) {
       wb._listAbortController = null;
     }
-    if (err?.name === 'AbortError' || seq !== wb._listRequestSeq) {
+    if (err?.name === 'AbortError' || seq !== wb._listRequestSeq || epoch !== wb.state.selectionEpoch) {
       return;
     }
     wb.state.isLoadingIssues = false;
@@ -270,15 +300,17 @@ export async function applyStatusFilterChangeFlow(wb, { refocusStatusId = null }
 
 export async function toggleArchivedVersionsFlow(wb) {
   const reqSeq = ++wb._bootstrapRequestSeq;
+  const epoch = wb.state.selectionEpoch;
   wb.state.showArchivedVersions = !wb.state.showArchivedVersions;
   if (wb.state.openMenuId === 'version') {
     renderVersionDropdownDom(wb);
   }
   try {
     const bootstrap = await wb.api.getBootstrap({
+      project: wb.state.activeProjectId || undefined,
       includeClosedVersions: wb.state.showArchivedVersions,
     });
-    if (reqSeq !== wb._bootstrapRequestSeq) return;
+    if (reqSeq !== wb._bootstrapRequestSeq || epoch !== wb.state.selectionEpoch) return;
     wb.state.bootstrap = bootstrap;
     registerStatuses(wb, bootstrap?.statuses);
     wb._renderToolbarStats();
@@ -286,7 +318,7 @@ export async function toggleArchivedVersionsFlow(wb) {
       renderVersionDropdownDom(wb);
     }
   } catch (err) {
-    if (reqSeq !== wb._bootstrapRequestSeq) return;
+    if (reqSeq !== wb._bootstrapRequestSeq || epoch !== wb.state.selectionEpoch) return;
     wb.state.loadErrorMessage = err?.message || '加载历史版本列表失败';
     renderBannerDom(wb);
   }

@@ -1,9 +1,11 @@
 import { escapeHtml } from './helpers.js';
 import {
+  getSelectedProjectLabel,
   getSelectedVersionLabel,
   getSelectedStatusLabel,
   getSelectedScopeLabel,
   getSelectedTrackerLabel,
+  renderProjectListboxMarkup,
   renderScopeListboxMarkup,
   renderActivityListboxMarkup,
   renderTrackerListboxMarkup,
@@ -45,6 +47,10 @@ export function ensureWorkbenchShell(wb) {
             </div>
           </div>
           <div class="rm-toolbar-row rm-filter-bar" role="search" aria-label="任务筛选器">
+            <div class="rm-dropdown" data-dropdown="project" hidden>
+              <button type="button" class="rm-btn" data-action="toggle-menu" data-menu="project" data-region="project-trigger" aria-haspopup="listbox" aria-expanded="false"></button>
+              <div data-region="project-listbox-host"></div>
+            </div>
             <div class="rm-dropdown" data-dropdown="version">
               <button type="button" class="rm-btn" data-action="toggle-menu" data-menu="version" data-region="version-trigger" aria-haspopup="listbox" aria-expanded="false"></button>
               <div data-region="version-listbox-host"></div>
@@ -75,6 +81,30 @@ export function ensureWorkbenchShell(wb) {
     `;
 
   return Boolean(typeof wb.mountEl.querySelector === 'function' && wb.mountEl.querySelector('[data-region="main"]'));
+}
+
+export function renderProjectDropdownDom(wb) {
+  if (!ensureWorkbenchShell(wb)) return;
+  const projects = Array.isArray(wb.state.bootstrap?.availableProjects) ? wb.state.bootstrap.availableProjects : [];
+  const wrap = wb.mountEl.querySelector('[data-dropdown="project"]');
+  const showSwitcher = wb.state.bootstrap?.projectConfigured !== false && projects.length > 1;
+  if (wrap) {
+    wrap.hidden = !showSwitcher;
+  }
+  const trigger = wb.mountEl.querySelector('[data-region="project-trigger"]');
+  if (trigger) {
+    trigger.textContent = `项目：${getSelectedProjectLabel(wb.state)}`;
+    trigger.setAttribute('aria-expanded', String(showSwitcher && wb.state.openMenuId === 'project'));
+    if (wb.state.activeProjectId !== null) {
+      trigger.classList?.add('rm-btn-active');
+    } else {
+      trigger.classList?.remove('rm-btn-active');
+    }
+  }
+  const host = wb.mountEl.querySelector('[data-region="project-listbox-host"]');
+  if (host) {
+    host.innerHTML = showSwitcher ? renderProjectListboxMarkup(wb.state) : '';
+  }
 }
 
 export function renderVersionDropdownDom(wb) {
@@ -193,7 +223,9 @@ export function renderTransitionDropdownDom(wb) {
 }
 
 export function renderDropdownByIdDom(wb, menuId, metrics = null) {
-  if (menuId === 'version') {
+  if (menuId === 'project') {
+    renderProjectDropdownDom(wb);
+  } else if (menuId === 'version') {
     renderVersionDropdownDom(wb);
   } else if (menuId === 'scope') {
     renderScopeDropdownDom(wb);
@@ -299,6 +331,7 @@ export function renderBannerDom(wb) {
 export function syncWorkbenchToolbarAndBannerDom(wb, metrics = null) {
   if (!ensureWorkbenchShell(wb)) return;
   const derived = metrics || wb._deriveDisplayMetrics();
+  renderProjectDropdownDom(wb);
   renderVersionDropdownDom(wb);
   renderScopeDropdownDom(wb);
   renderStatusDropdownDom(wb, derived);

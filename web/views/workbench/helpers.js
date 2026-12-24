@@ -121,6 +121,9 @@ export function createInitialWorkbenchState({ initThemeMode, initResolvedTheme, 
     theme: initResolvedTheme,
     themeOverride: Boolean(themeOverride),
     viewMode: 'kanban', // 'kanban' | 'list' | 'hierarchy'
+    activeProjectId: null, // null = plugin default project; number = explicit workbench view project
+    activeProjectKey: '',
+    selectionEpoch: 0,
     versionId: 'all',
     statusFilterMode: 'active', // 'active' | 'all' | 'review' | 'custom'
     selectedStatusIds: new Set(),
@@ -178,10 +181,7 @@ export function isStatusDone(statusObj) {
   const lower = String(statusObj.name || '').trim().toLowerCase();
   if (lower) {
     return (
-      lower.includes('resolved') ||
-      lower.includes('closed') ||
-      lower.includes('rejected') ||
-      lower.includes('done') ||
+      /\b(?:resolved|closed|rejected|done)\b/.test(lower) ||
       lower.includes('已解决') ||
       lower.includes('已关闭')
     );

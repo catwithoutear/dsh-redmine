@@ -262,8 +262,9 @@ export class TransitionValidator {
       }
     }
 
-    // 2. Complement with Profile `transitionRequiredFields` rules for this (tracker, fromStatus, toStatus)
+    // 2. Complement with Profile `transitionRequiredFields` rules for this (project, tracker, fromStatus, toStatus)
     const ruleFieldIds = getMatchingTransitionRequiredFieldIds(profile, {
+      projectId: rawIssue?.project?.id ? Number(rawIssue.project.id) : null,
       trackerId: rawIssue?.tracker?.id ? Number(rawIssue.tracker.id) : null,
       fromStatusId: rawIssue?.status?.id ? Number(rawIssue.status.id) : null,
       toStatusId: targetStatusId ? Number(targetStatusId) : null,
@@ -461,29 +462,32 @@ export class TransitionValidator {
     if (!Number.isInteger(pid) || pid <= 0) {
       throw new DomainValidationError('非法的父单据编号', { statusCode: 400, code: 'INVALID_PARAMS' });
     }
+    const parentRaw = await this.client.getRawIssueDetail(pid);
+    // Re-check after observing live custom field names on a cold runtime before creating sub-issue
+    this.assertProfileWriteAllowed();
+
+    const parentProjectId = Number(parentRaw?.project?.id || 0);
     const profile = this.client?.profile;
-    const template = findSubissueTemplate(profile, templateKey);
+    const template = findSubissueTemplate(profile, templateKey, { projectId: parentProjectId || null });
     const resolvedTrackerId =
       Number(trackerId) > 0 ? Number(trackerId) : template?.trackerId ? Number(template.trackerId) : 0;
 
     if (!resolvedTrackerId) {
       throw new DomainValidationError(
-        `当前未配置 "${templateKey}" 子单模板（且未指定 trackerId），请在 Profile 的 subissueTemplates 中配置模板后重试。`,
+        `当前项目未配置 "${templateKey}" 子单模板（且未指定 trackerId），请在 Profile 的 subissueTemplates 中配置模板后重试。`,
         {
           statusCode: 422,
           code: 'SUBISSUE_TEMPLATE_NOT_CONFIGURED',
           payload: {
             code: 'SUBISSUE_TEMPLATE_NOT_CONFIGURED',
             templateKey,
-            message: `当前未配置 "${templateKey}" 子单模板，请在设置页导入或配置包含 subissueTemplates 的 Profile。`,
+            projectId: parentProjectId || undefined,
+            message: `当前项目未配置 "${templateKey}" 子单模板，请在设置页导入或配置包含 subissueTemplates 的 Profile。`,
           },
         }
       );
     }
 
-    const parentRaw = await this.client.getRawIssueDetail(pid);
-    // Re-check after observing live custom field names on a cold runtime before creating sub-issue
-    this.assertProfileWriteAllowed();
     const parentCfs = this.client.normalizeCustomFields(parentRaw.custom_fields);
     const observedFields = typeof this.client?.getObservedCustomFieldsMap === 'function'
       ? this.client.getObservedCustomFieldsMap()

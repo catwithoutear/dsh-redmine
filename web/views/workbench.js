@@ -152,6 +152,7 @@ export class RedmineWorkbenchView {
     this._onMarkActivityIssueRead = typeof opts.onMarkActivityIssueRead === 'function' ? opts.onMarkActivityIssueRead : null;
 
     this._discoveredStatusesById = new Map();
+    this._bootstrapAbortController = null;
     this._listAbortController = null;
     this._listRequestSeq = 0;
     this._detailAbortController = null;
@@ -223,6 +224,14 @@ export class RedmineWorkbenchView {
     this._listRequestSeq += 1;
     this._detailRequestSeq += 1;
     this._bootstrapRequestSeq += 1;
+    if (this._bootstrapAbortController) {
+      try {
+        this._bootstrapAbortController.abort();
+      } catch {
+        // ignore abort failure
+      }
+      this._bootstrapAbortController = null;
+    }
     if (this._listAbortController) {
       try {
         this._listAbortController.abort();

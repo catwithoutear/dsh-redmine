@@ -249,7 +249,23 @@ function startMockRedmineServer() {
       if (req.method === 'GET' && u.pathname === '/redmine/projects/13/versions.json') {
         return send(200, { versions, total_count: versions.length });
       }
-      if (req.method === 'GET' && u.pathname === '/redmine/projects/demo-proj.json') {
+      if (req.method === 'GET' && (u.pathname === '/redmine/projects/99/versions.json' || u.pathname === '/redmine/projects/other-proj/versions.json')) {
+        return send(200, { versions: [{ id: 299, name: 'OtherApp v1.0', status: 'open' }], total_count: 1 });
+      }
+      if (req.method === 'GET' && (u.pathname === '/redmine/projects/99.json' || u.pathname === '/redmine/projects/other-proj.json')) {
+        return send(200, {
+          project: {
+            id: 99,
+            identifier: 'other-proj',
+            name: 'OtherApp',
+            trackers: [{ id: 7, name: 'Support' }],
+            time_entry_activities: [],
+            enabled_modules: [{ name: 'issue_tracking' }], // NO time_tracking!
+            issue_custom_fields: [],
+          },
+        });
+      }
+      if (req.method === 'GET' && (u.pathname === '/redmine/projects/demo-proj.json' || u.pathname === '/redmine/projects/13.json')) {
         return send(200, {
           project: {
             id: 13,
@@ -303,6 +319,33 @@ function startMockRedmineServer() {
         return send(201, { time_entry: created });
       }
       if (req.method === 'GET' && u.pathname === '/redmine/issues.json') {
+        const projectFilter = u.searchParams.get('project_id');
+        if (projectFilter === '99' || projectFilter === 'other-proj') {
+          const otherIssues = [
+            {
+              id: 299001,
+              project: { id: 99, name: 'OtherApp' },
+              tracker: { id: 7, name: 'Support' },
+              status: { id: 1, name: 'New' },
+              priority: { id: 2, name: 'Normal' },
+              author: { id: 7, name: '张工' },
+              assigned_to: { id: 7, name: '张工' },
+              fixed_version: { id: 299, name: 'OtherApp v1.0' },
+              parent: null,
+              children: [],
+              subject: 'E2E 跨项目单据 #299001 (OtherApp)',
+              description: 'OtherApp 项目独立单据正文。',
+              spent_hours: 0,
+              total_spent_hours: 0,
+              updated_on: '2026-12-24T01:00:00Z',
+              custom_fields: [],
+              relations: [],
+              journals: [],
+              attachments: [],
+            },
+          ];
+          return send(200, { issues: otherIssues, total_count: 1, offset: 0, limit: 100 });
+        }
         let list = issues;
         const issueIdFilter = u.searchParams.get('issue_id');
         if (issueIdFilter) {
@@ -1034,6 +1077,30 @@ async function main() {
 
     await runAgentBrowser(['click', '[data-action="set-view"][data-view="kanban"]']);
     await runAgentBrowser(['wait', '200']);
+
+    // 1.8 Multi-project switcher (pick-project -> #99 OtherApp disables time_tracking -> switch back to #13 DemoApp)
+    await runAgentBrowser(['wait', '[data-region="project-trigger"]']);
+    await runAgentBrowser(['click', '[data-region="project-trigger"]']);
+    await runAgentBrowser(['wait', '[data-menu-box="project"]']);
+    await runAgentBrowser(['click', '[data-action="pick-project"][data-project-id="99"]']);
+    markAction('pick-project');
+    await runAgentBrowser(['wait', '[data-issue-card="299001"]']);
+    const otherProjCheck = await evalJson(`({
+      hasOtherCard: Boolean(document.querySelector('[data-issue-card="299001"]')),
+      hasDemoCard: Boolean(document.querySelector('[data-issue-card="160000"]')),
+      hasTimesheetBtn: Boolean(document.querySelector('[data-action="open-timesheet-modal"]')),
+    })`);
+    assert.equal(otherProjCheck.hasOtherCard, true, 'Switching to project #99 must render #299001');
+    assert.equal(otherProjCheck.hasDemoCard, false, 'Switching to project #99 must clear project #13 cards');
+    assert.equal(otherProjCheck.hasTimesheetBtn, false, 'Project #99 disables time_tracking so toolbar timesheet button must hide');
+
+    // Switch back to project #13 DemoApp and verify timesheet button & #160000 return cleanly
+    await runAgentBrowser(['click', '[data-region="project-trigger"]']);
+    await runAgentBrowser(['wait', '[data-menu-box="project"]']);
+    await runAgentBrowser(['click', '[data-action="pick-project"][data-project-id="13"]']);
+    await runAgentBrowser(['wait', '[data-issue-card="160000"]']);
+    const backToDemoTs = await evalJson(`Boolean(document.querySelector('[data-action="open-timesheet-modal"]'))`);
+    assert.equal(backToDemoTs, true, 'Switching back to project #13 must restore toolbar timesheet button');
 
     // =========================================================================
     // FLOW 2: Detail Drawer — Error/Retry, Tabs, Triage Note, Comment, 422 Transition Modal

@@ -197,6 +197,10 @@ export interface RedmineIssueDetailDto extends RedmineIssueSummaryDto {
     isOnHold?: boolean;
   }>;
   allowedStatusesSource: 'upstream' | 'static_fallback';
+  projectCapabilities?: {
+    timeTracking: boolean;
+    hasTestSubissueTemplate: boolean;
+  };
   linkedWiki?: {
     pageTitle: string;
     version: number;
@@ -369,10 +373,18 @@ export interface IssueConflictErrorResponse {
 }
 
 export interface RedmineSessionProjection {
+  schemaVersion: 1;
+  contractStability: 'v1-provisional';
   rev: number;
   hasWorkspace: boolean;
+  instanceBaseUrl: string;
+  projectId: number | null;
+  issueId: number | null;
+  updatedOn: string | null;
   boundIssue: {
     id: number;
+    projectId: number | null;
+    projectName?: string;
     trackerName: string;
     subject: string;
     statusId: RedmineStatusId;
@@ -380,6 +392,7 @@ export interface RedmineSessionProjection {
     statusLabelZh: string;
     branch: string;
     readiness: TriageReadiness;
+    updatedOnUtc?: string;
     parentSummary?: { id: number; subject: string; branch: string };
   } | null;
   linkedTaskGroup: Array<{
