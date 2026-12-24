@@ -60,10 +60,11 @@ export class DomainGuardrailService {
     }
     this.triageNotes = deps.triageNoteStore || new TriageNoteStore();
 
-    this._recentHoursCache = null;
-    this._inFlightHoursPromise = null;
+    this._recentHoursCache = null; // { baseUrl, expiresAt, map }
+    this._inFlightHoursPromise = null; // { baseUrl, promise }
     this._hoursCacheEpoch = 0;
     this._activityDigestCache = new Map();
+    this._activityDigestBaseUrl = this.client.baseUrl;
     this._inFlightDigest = new Map();
   }
 
@@ -132,9 +133,10 @@ export class DomainGuardrailService {
     }
   }
 
-  async assertTimeTrackingEnabled() {
-    if (!this.client.config.projectConfigured) return;
-    const meta = await this.client.getProjectMetadata();
+  async assertTimeTrackingEnabled({ project = null } = {}) {
+    const hasExplicitProject = project !== undefined && project !== null && String(project).trim() !== '';
+    if (!hasExplicitProject && !this.client.config.projectConfigured) return;
+    const meta = await this.client.getProjectMetadata({ project: hasExplicitProject ? project : null });
     if (meta && meta.hasTimeTracking === false) {
       throw new DomainValidationError('当前 Redmine 项目未启用工时追踪（time_tracking）模块。', {
         statusCode: 403,
@@ -151,18 +153,24 @@ export class DomainGuardrailService {
 
   async _getRecentMyHoursMap() {
     const now = this.nowFn();
-    if (this._recentHoursCache && this._recentHoursCache.expiresAt > now) {
+    const curBaseUrl = this.client.baseUrl;
+    if (this._recentHoursCache && this._recentHoursCache.baseUrl !== curBaseUrl) {
+      this._hoursCacheEpoch += 1;
+      this._recentHoursCache = null;
+      this._inFlightHoursPromise = null;
+    }
+    if (this._recentHoursCache && this._recentHoursCache.baseUrl === curBaseUrl && this._recentHoursCache.expiresAt > now) {
       return this._recentHoursCache.map;
     }
-    if (this._inFlightHoursPromise) {
-      return await this._inFlightHoursPromise;
+    if (this._inFlightHoursPromise && this._inFlightHoursPromise.baseUrl === curBaseUrl) {
+      return await this._inFlightHoursPromise.promise;
     }
 
     const startEpoch = this._hoursCacheEpoch;
     const tz = this.client.config.timezone;
     const toYmd = formatDateInTimezone(now, tz);
     const fromYmd = formatDateInTimezone(now - 28 * 86_400_000, tz);
-    const inflight = (async () => {
+    const promise = (async () => {
       const map = new Map();
       let fetchFailed = false;
       try {
@@ -175,8 +183,9 @@ export class DomainGuardrailService {
       } catch {
         fetchFailed = true;
       }
-      if (!fetchFailed && this._hoursCacheEpoch === startEpoch) {
+      if (!fetchFailed && this._hoursCacheEpoch === startEpoch && this.client.baseUrl === curBaseUrl) {
         this._recentHoursCache = {
+          baseUrl: curBaseUrl,
           expiresAt: this.nowFn() + this.client.config.cacheTtlMs,
           map,
         };
@@ -184,9 +193,10 @@ export class DomainGuardrailService {
       return map;
     })();
 
+    const inflight = { baseUrl: curBaseUrl, promise };
     this._inFlightHoursPromise = inflight;
     try {
-      return await inflight;
+      return await promise;
     } finally {
       if (this._inFlightHoursPromise === inflight) {
         this._inFlightHoursPromise = null;
@@ -214,7 +224,7 @@ export class DomainGuardrailService {
     return await this.client.listProjects({ forceRefresh });
   }
 
-  async getBootstrap({ activeDay, includeClosedVersions = false } = {}) {
+  async getBootstrap({ project = null, activeDay, includeClosedVersions = false } = {}) {
     const tz = this.client.config.timezone;
     const dayYmd = activeDay ? String(activeDay).trim() : formatDateInTimezone(this.nowFn(), tz);
     if (!parseIsoDateStrict(dayYmd).valid) {
@@ -226,9 +236,10 @@ export class DomainGuardrailService {
 
     const liveMeta = this.getLiveMeta() || {};
     const profile = this.client.profile || DEFAULT_STANDARD_PROFILE;
+    const hasExplicitProject = project !== undefined && project !== null && String(project).trim() !== '';
 
-    // First-run zero-config mode: baseUrl + apiKey ready, but default project not yet chosen
-    if (!this.client.config.projectConfigured) {
+    // First-run zero-config mode: baseUrl + apiKey ready, but neither explicit nor default project configured
+    if (!hasExplicitProject && !this.client.config.projectConfigured) {
       const [currentUser, availableProjects, statuses] = await Promise.all([
         this.client.getCurrentUser(),
         this.client.listProjects().catch(() => []),
@@ -268,15 +279,19 @@ export class DomainGuardrailService {
       };
     }
 
-    const [currentUser, projectMeta, versionInfo, statuses] = await Promise.all([
+    const targetProject = hasExplicitProject ? project : null;
+    const [currentUser, projectMeta, versionInfo, statuses, availableProjects] = await Promise.all([
       this.client.getCurrentUser(),
-      this.client.getProjectMetadata(),
-      this.client.getProjectVersions(),
+      this.client.getProjectMetadata({ project: targetProject }),
+      this.client.getProjectVersions({ project: targetProject }),
       this.client.getIssueStatuses(),
+      this.client.listProjects().catch(() => []),
     ]);
 
     const dayRange = projectMeta.hasTimeTracking
-      ? await this.timesheet.getTimesheetRange(dayYmd, dayYmd, { activities: projectMeta.activities }).catch(() => null)
+      ? await this.timesheet
+          .getTimesheetRange(dayYmd, dayYmd, { activities: projectMeta.activities, project: targetProject })
+          .catch(() => null)
       : null;
 
     const profileGuard = this.getProfileGuard();
@@ -297,6 +312,7 @@ export class DomainGuardrailService {
         identifier: projectMeta.identifier,
         name: projectMeta.name,
       },
+      availableProjects,
       currentUser,
       openVersions: versionInfo.openVersions,
       archivedVersionsCount: versionInfo.archivedVersionsCount,
@@ -309,7 +325,9 @@ export class DomainGuardrailService {
         timeTracking: projectMeta.hasTimeTracking,
         hasBranchField: Boolean(getBranchFieldId(profile)),
         hasMultiAssigneeField: Boolean(getMultiAssigneeFieldId(profile)),
-        hasTestSubissueTemplate: Boolean(findSubissueTemplate(profile, 'test')),
+        hasTestSubissueTemplate: Boolean(
+          findSubissueTemplate(profile, 'test', { projectId: projectMeta.id || null })
+        ),
       },
       containerIssues: [...(profile.containerIssues || [])],
       profileGuard,
@@ -338,6 +356,7 @@ export class DomainGuardrailService {
   }
 
   async listIssues({
+    project = null,
     versionId = 'all',
     scope = 'sole',
     q = '',
@@ -369,17 +388,20 @@ export class DomainGuardrailService {
       });
     }
 
-    if (!this.client.config.projectConfigured) {
+    const hasExplicitProject = project !== undefined && project !== null && String(project).trim() !== '';
+    if (!hasExplicitProject && !this.client.config.projectConfigured) {
       throw new DomainValidationError('尚未选定默认 Redmine 项目，请先在工作台首屏或设置页选择项目。', {
         statusCode: 400,
         code: 'PROJECT_NOT_CONFIGURED',
       });
     }
+    const targetProject = hasExplicitProject ? project : null;
 
     const [currentUser, projectMeta, pool, myHoursByIssue] = await Promise.all([
       this.client.getCurrentUser(),
-      this.client.getProjectMetadata(),
+      this.client.getProjectMetadata({ project: targetProject }),
       this.client.fetchSprintIssuePool({
+        project: targetProject,
         versionId,
         scope,
         includeClosed: Boolean(includeClosed),
@@ -438,12 +460,22 @@ export class DomainGuardrailService {
     };
   }
 
-  async getActivityDigest({ since = '' } = {}) {
-    if (!this.client.config.projectConfigured) {
+  async getActivityDigest({ project = null, since = '' } = {}) {
+    const hasExplicitProject = project !== undefined && project !== null && String(project).trim() !== '';
+    if (!hasExplicitProject && !this.client.config.projectConfigured) {
       throw new DomainValidationError('尚未选定默认 Redmine 项目，请先在工作台首屏或设置页选择项目。', {
         statusCode: 400,
         code: 'PROJECT_NOT_CONFIGURED',
       });
+    }
+    const targetProject = hasExplicitProject ? project : null;
+    const resolvedProj = await this.client.resolveProjectRef(targetProject);
+    const projectKey = resolvedProj.id > 0 ? String(resolvedProj.id) : resolvedProj.ref;
+
+    if (this._activityDigestBaseUrl !== this.client.baseUrl) {
+      this._activityDigestBaseUrl = this.client.baseUrl;
+      this._activityDigestCache.clear();
+      this._inFlightDigest.clear();
     }
     const now = this.nowFn();
     const serverTimeIso = new Date(now).toISOString();
@@ -451,7 +483,7 @@ export class DomainGuardrailService {
     const parsedSinceMs = trimmedSince ? Date.parse(trimmedSince) : NaN;
     const effectiveSinceMs = Number.isFinite(parsedSinceMs) ? parsedSinceMs : now - 24 * 3600_000;
     const sinceYmd = formatDateInTimezone(effectiveSinceMs - 86_400_000, this.client.config.timezone);
-    const cacheKey = `${sinceYmd}:${Number.isFinite(parsedSinceMs) ? Math.floor(parsedSinceMs / 1000) : 'init'}`;
+    const cacheKey = `${this.client.baseUrl}::${projectKey}:${sinceYmd}:${Number.isFinite(parsedSinceMs) ? Math.floor(parsedSinceMs / 1000) : 'init'}`;
 
     const cached = this._activityDigestCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
@@ -465,9 +497,9 @@ export class DomainGuardrailService {
     const promise = (async () => {
       const currentUser = await this.client.getCurrentUser();
       const settled = await Promise.allSettled([
-        this.client.fetchRecentUpdatedIssues({ sinceYmd, roleParam: 'assigned_to_id', limit: 30 }),
-        this.client.fetchRecentUpdatedIssues({ sinceYmd, roleParam: 'watcher_id', limit: 30 }),
-        this.client.fetchRecentUpdatedIssues({ sinceYmd, roleParam: 'author_id', limit: 30 }),
+        this.client.fetchRecentUpdatedIssues({ project: targetProject, sinceYmd, roleParam: 'assigned_to_id', limit: 30 }),
+        this.client.fetchRecentUpdatedIssues({ project: targetProject, sinceYmd, roleParam: 'watcher_id', limit: 30 }),
+        this.client.fetchRecentUpdatedIssues({ project: targetProject, sinceYmd, roleParam: 'author_id', limit: 30 }),
       ]);
       const failed = settled.filter((r) => r.status === 'rejected');
       if (failed.length === settled.length) {
@@ -649,6 +681,12 @@ export class DomainGuardrailService {
 
     const { allowedStatuses, allowedStatusesSource } = this.transitions.extractAllowedStatuses(rawIssue);
 
+    const issueProjectId = Number(rawIssue?.project?.id || 0);
+    const issueProjectMeta =
+      issueProjectId > 0
+        ? await this.client.getProjectMetadata({ project: issueProjectId }).catch(() => null)
+        : null;
+
     let linkedWiki;
     const targetWikiTitle =
       typeof wikiPage === 'string' && wikiPage.trim()
@@ -659,7 +697,8 @@ export class DomainGuardrailService {
 
     if (targetWikiTitle) {
       try {
-        const wp = await this.client.getWikiPage(targetWikiTitle);
+        const wikiProjectRef = issueProjectMeta?.identifier || (issueProjectId > 0 ? String(issueProjectId) : '');
+        const wp = await this.client.getWikiPage(targetWikiTitle, wikiProjectRef);
         if (wp) {
           const wikiRender = await this._renderReadText(wp.rawTextile, wp.attachments || []);
           linkedWiki = {
@@ -683,6 +722,13 @@ export class DomainGuardrailService {
       journals,
       allowedStatuses,
       allowedStatusesSource,
+      projectCapabilities: {
+        timeTracking: issueProjectMeta ? issueProjectMeta.hasTimeTracking : true,
+        hasTestSubissueTemplate: Boolean(
+          findSubissueTemplate(this.client.profile, 'test', { projectId: issueProjectId || null })
+        ),
+      },
+      projectActivities: issueProjectMeta?.activities || [],
       ...(linkedWiki ? { linkedWiki } : {}),
       triageNote,
     };
@@ -787,29 +833,68 @@ export class DomainGuardrailService {
     });
   }
 
-  async getTimesheet(fromYmd, toYmd) {
-    await this.assertTimeTrackingEnabled();
+  async getTimesheet(fromYmd, toYmd, { project = null } = {}) {
+    const hasExplicitProject = project !== undefined && project !== null && String(project).trim() !== '';
+    const targetProject = hasExplicitProject ? project : null;
+    await this.assertTimeTrackingEnabled({ project: targetProject });
     let candidateIssues = [];
     let activities = [];
     try {
       const [currentUser, projectMeta] = await Promise.all([
         this.client.getCurrentUser(),
-        this.client.config.projectConfigured ? this.client.getProjectMetadata() : Promise.resolve(null),
+        hasExplicitProject || this.client.config.projectConfigured
+          ? this.client.getProjectMetadata({ project: targetProject })
+          : Promise.resolve(null),
       ]);
       activities = projectMeta?.activities || [];
-      if (this.client.config.projectConfigured) {
-        const pool = await this.client.fetchSprintIssuePool({ versionId: 'all', scope: 'collab' });
+      if (hasExplicitProject || this.client.config.projectConfigured) {
+        const pool = await this.client.fetchSprintIssuePool({
+          project: targetProject,
+          versionId: 'all',
+          scope: 'collab',
+        });
         candidateIssues = pool.rawIssues.map((r) => this.client.mapRawIssueToSummary(r, currentUser.id));
       }
     } catch {
       // Optional enrichment
     }
-    return await this.timesheet.getTimesheetRange(fromYmd, toYmd, { candidateIssues, activities });
+    return await this.timesheet.getTimesheetRange(fromYmd, toYmd, {
+      candidateIssues,
+      activities,
+      project: targetProject,
+    });
   }
 
   async commitTimesheet(body = {}) {
     this.assertProfileWriteAllowed();
-    await this.assertTimeTrackingEnabled();
+    const hasExplicitProject =
+      body.project !== undefined && body.project !== null && String(body.project).trim() !== '';
+    if (hasExplicitProject) {
+      await this.assertTimeTrackingEnabled({ project: body.project });
+    }
+
+    // Enforce each target entry's own `issue.project.id` time_tracking module so cross-project
+    // batches can neither bypass disabled projects nor be falsely rejected by an unrelated view project.
+    const entryIssueIds = Array.isArray(body.entries)
+      ? [...new Set(body.entries.map((e) => Number(e?.issueId)).filter((id) => Number.isInteger(id) && id > 0))]
+      : [];
+    const entryIssueIdSet = new Set(entryIssueIds);
+    const checkedProjectIds = new Set();
+    if (entryIssueIds.length > 0 && typeof this.client?.fetchIssuesByIds === 'function') {
+      const rawIssues = await this.client.fetchIssuesByIds(entryIssueIds);
+      for (const raw of rawIssues) {
+        if (!entryIssueIdSet.has(Number(raw?.id))) continue;
+        const pid = Number(raw?.project?.id || 0);
+        if (Number.isInteger(pid) && pid > 0 && !checkedProjectIds.has(pid)) {
+          checkedProjectIds.add(pid);
+          await this.assertTimeTrackingEnabled({ project: pid });
+        }
+      }
+    }
+    if (!hasExplicitProject && checkedProjectIds.size === 0) {
+      await this.assertTimeTrackingEnabled();
+    }
+
     const res = await this.timesheet.commitTimesheetBatch({
       batchIdempotencyKey: body.batchIdempotencyKey,
       allowOverQuota: Boolean(body.allowOverQuota ?? false),

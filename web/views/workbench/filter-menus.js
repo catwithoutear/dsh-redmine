@@ -5,6 +5,17 @@ import {
   ACTIVITY_KIND_LABELS,
 } from './helpers.js';
 
+export function getSelectedProjectLabel(state) {
+  const boot = state.bootstrap;
+  const activeId = Number(state.activeProjectId || boot?.project?.id || 0);
+  const projects = Array.isArray(boot?.availableProjects) ? boot.availableProjects : [];
+  const matched = activeId > 0 ? projects.find((p) => Number(p.id) === activeId) : null;
+  if (matched) return matched.name;
+  if (boot?.project?.name) return boot.project.name;
+  if (state.activeProjectKey) return state.activeProjectKey;
+  return activeId > 0 ? `项目 #${activeId}` : '默认项目';
+}
+
 export function getSelectedVersionLabel(state) {
   const boot = state.bootstrap;
   const versions =
@@ -148,6 +159,28 @@ export function renderTransitionListboxMarkup(state, discoveredStatusesById) {
                 </span>
               </button>`;
           })
+          .join('')}
+      </div>
+    `;
+}
+
+export function renderProjectListboxMarkup(state) {
+  if (state.openMenuId !== 'project') return '';
+  const boot = state.bootstrap;
+  const projects = Array.isArray(boot?.availableProjects) ? boot.availableProjects : [];
+  const activeId = Number(state.activeProjectId || boot?.project?.id || 0);
+  if (projects.length === 0) return '';
+
+  return `
+      <div class="rm-listbox" role="listbox" data-menu-box="project" aria-label="切换 Redmine 项目">
+        ${projects
+          .map(
+            (p) => `
+          <button type="button" role="option" class="rm-listbox-option" aria-selected="${Number(p.id) === activeId}" data-action="pick-project" data-project-id="${Number(p.id)}" data-project-key="${escapeHtml(p.identifier || '')}">
+            <span>${escapeHtml(p.name)}</span>
+            <span class="rm-code">#${Number(p.id)}</span>
+          </button>`
+          )
           .join('')}
       </div>
     `;

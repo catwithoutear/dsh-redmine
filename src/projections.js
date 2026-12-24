@@ -1,5 +1,152 @@
 import { DomainValidationError } from './domain/transition-validator.js';
 
+export const REDMINE_SESSION_PROJECTION_KEY = 'redmineSession';
+export const REDMINE_SESSION_SCHEMA_VERSION = 1;
+export const REDMINE_SESSION_CONTRACT_STABILITY = 'v1-provisional';
+
+/**
+ * Dual-host read helper for the `redmineSession` (`v1-provisional`) session projection.
+ * Supports:
+ * - Real DSH `0.2.3+` / `0.3.0-rc.1`: `ctx` or `ctx.sessionProjections.getProjections(session, ['redmineSession']) -> { values: { redmineSession } }`
+ * - Async `sessionProjections.register()` handle: `handle.stateOf(session)` or `handle.get(sessionId)`
+ * - Legacy registries: `stateOf(sessionOrId, 'redmineSession')` / `getState(sessionOrId, 'redmineSession')`
+ * - Local `RedmineProjectionService`: `getProjection(sessionId)`
+ * Accepts either a DSH `session` object or a string `sessionId`. Never throws; returns `null` when absent/invalid.
+ */
+export async function readRedmineSessionProjection(hostOrRegistry, sessionOrId) {
+  if (!hostOrRegistry || !sessionOrId) return null;
+  const isSessionObj = typeof sessionOrId === 'object' && !Array.isArray(sessionOrId);
+  const sid = isSessionObj
+    ? String(sessionOrId.id || sessionOrId.sessionId || '').trim()
+    : typeof sessionOrId === 'string'
+      ? sessionOrId.trim()
+      : '';
+  if (!isSessionObj && !sid) return null;
+
+  // Safely unwrap Cordis v4 `ctx` via `ctx.get('sessionProjections')` inside try/catch so
+  // uninjected/inactive Cordis proxies never throw synchronously.
+  const isCordisCtx =
+    typeof hostOrRegistry === 'object' &&
+    typeof hostOrRegistry.inject === 'function' &&
+    typeof hostOrRegistry.effect === 'function';
+  let target = null;
+  if (isCordisCtx) {
+    try {
+      target =
+        typeof hostOrRegistry.get === 'function'
+          ? hostOrRegistry.get('sessionProjections')
+          : hostOrRegistry.sessionProjections;
+    } catch {
+      return null;
+    }
+    if (!target || typeof target !== 'object') return null;
+  } else {
+    try {
+      target =
+        hostOrRegistry.sessionProjections && typeof hostOrRegistry.sessionProjections === 'object'
+          ? hostOrRegistry.sessionProjections
+          : hostOrRegistry;
+    } catch {
+      return null;
+    }
+  }
+
+  const looksLikeProjection = (obj) =>
+    Boolean(
+      obj &&
+        typeof obj === 'object' &&
+        !Array.isArray(obj) &&
+        ('schemaVersion' in obj ||
+          'rev' in obj ||
+          'boundIssue' in obj ||
+          'issueId' in obj ||
+          'projectId' in obj ||
+          'timer' in obj ||
+          'linkedTaskGroup' in obj ||
+          'hasWorkspace' in obj)
+    );
+
+  const unwrapProjectionPayload = (res, { containerOnly = false } = {}) => {
+    if (!res || typeof res !== 'object' || Array.isArray(res)) return null;
+    if (res instanceof Map) {
+      return res.get(REDMINE_SESSION_PROJECTION_KEY) ?? null;
+    }
+    if (res.values && typeof res.values === 'object' && !Array.isArray(res.values)) {
+      return res.values[REDMINE_SESSION_PROJECTION_KEY] ?? null;
+    }
+    if (REDMINE_SESSION_PROJECTION_KEY in res) {
+      return res[REDMINE_SESSION_PROJECTION_KEY] ?? null;
+    }
+    if (containerOnly) return null;
+    return looksLikeProjection(res) ? res : null;
+  };
+
+  let raw = null;
+  // When `getProjections` is present (DSH 0.2.3+ / 0.3.0-rc.1), treat it as authoritative and
+  // never fall through to deprecated `ctx.sessionProjections.stateOf()` on empty `{ values: {} }`.
+  if (typeof target.getProjections === 'function') {
+    try {
+      const res = await target.getProjections(sessionOrId, [REDMINE_SESSION_PROJECTION_KEY]);
+      raw = unwrapProjectionPayload(res, { containerOnly: true });
+    } catch {
+      raw = null;
+    }
+  } else if (typeof target.stateOf === 'function') {
+    try {
+      const res = await target.stateOf(sessionOrId, REDMINE_SESSION_PROJECTION_KEY);
+      raw = unwrapProjectionPayload(res);
+    } catch {
+      raw = null;
+    }
+  } else if (typeof target.getState === 'function') {
+    try {
+      const res = await target.getState(sessionOrId, REDMINE_SESSION_PROJECTION_KEY);
+      raw = unwrapProjectionPayload(res);
+    } catch {
+      raw = null;
+    }
+  } else if (typeof target.getProjection === 'function' && sid) {
+    try {
+      raw = await target.getProjection(sid);
+    } catch {
+      raw = null;
+    }
+  } else if (typeof target.get === 'function') {
+    try {
+      const res = await target.get(isSessionObj ? (sid || sessionOrId) : sid);
+      raw = unwrapProjectionPayload(res);
+    } catch {
+      raw = null;
+    }
+  }
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const parsePosInt = (v) => {
+    if (typeof v === 'boolean' || v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  };
+  const bound = raw.boundIssue && typeof raw.boundIssue === 'object' && !Array.isArray(raw.boundIssue) ? raw.boundIssue : null;
+  const issueId = parsePosInt(raw.issueId) ?? parsePosInt(bound?.id);
+  const projectId = parsePosInt(raw.projectId) ?? parsePosInt(bound?.projectId);
+  const updatedOn =
+    typeof raw.updatedOn === 'string' && raw.updatedOn
+      ? raw.updatedOn
+      : typeof bound?.updatedOnUtc === 'string' && bound.updatedOnUtc
+        ? bound.updatedOnUtc
+        : null;
+
+  return {
+    ...raw,
+    schemaVersion: Number(raw.schemaVersion || REDMINE_SESSION_SCHEMA_VERSION),
+    contractStability: String(raw.contractStability || REDMINE_SESSION_CONTRACT_STABILITY),
+    instanceBaseUrl: typeof raw.instanceBaseUrl === 'string' ? raw.instanceBaseUrl : '',
+    projectId,
+    issueId,
+    updatedOn,
+  };
+}
+
 /**
  * Converts accumulated timer seconds into staged hours (`INV-6` §7.2):
  * - Zero-duration early exit: `<= 0` returns `{ shouldStage: false, hours: 0 }`.
@@ -65,8 +212,14 @@ export class RedmineProjectionService {
       record = {
         workspaceRoot: workspaceRoot || null,
         projection: {
+          schemaVersion: REDMINE_SESSION_SCHEMA_VERSION,
+          contractStability: REDMINE_SESSION_CONTRACT_STABILITY,
           rev: 1,
           hasWorkspace: Boolean(workspaceRoot),
+          instanceBaseUrl: String(this.guardrails?.client?.baseUrl || ''),
+          projectId: null,
+          issueId: null,
+          updatedOn: null,
           boundIssue: null,
           linkedTaskGroup: [],
           timer: {
@@ -120,8 +273,8 @@ export class RedmineProjectionService {
       return null;
     }
     const definition = {
-      key: 'redmineSession',
-      stateVersion: 1,
+      key: REDMINE_SESSION_PROJECTION_KEY,
+      stateVersion: REDMINE_SESSION_SCHEMA_VERSION,
       stateSchema: REDMINE_PROJECTION_STATE_SCHEMA,
       init: (header) => {
         const sid = String(header?.id || header?.sessionId || 'default');
@@ -136,10 +289,34 @@ export class RedmineProjectionService {
   }
 
   _snapshotProjection(proj) {
+    const bound = proj.boundIssue ? { ...proj.boundIssue } : null;
+    // Preserve the instanceBaseUrl recorded when the issue was bound so volatile baseUrl switches
+    // never corrupt an already-bound issue's `(instanceBaseUrl, projectId, issueId)` locator.
+    const effectiveBaseUrl = bound
+      ? String(proj.instanceBaseUrl || this.guardrails?.client?.baseUrl || '')
+      : String(this.guardrails?.client?.baseUrl || proj.instanceBaseUrl || '');
+    const boundProjectId =
+      bound && typeof bound.projectId !== 'boolean' && Number.isInteger(Number(bound.projectId)) && Number(bound.projectId) > 0
+        ? Number(bound.projectId)
+        : null;
+    const boundIssueId =
+      bound && typeof bound.id !== 'boolean' && Number.isInteger(Number(bound.id)) && Number(bound.id) > 0
+        ? Number(bound.id)
+        : null;
+    const boundUpdatedOn =
+      bound && typeof bound.updatedOnUtc === 'string' && bound.updatedOnUtc
+        ? bound.updatedOnUtc
+        : proj.updatedOn || null;
     return {
+      schemaVersion: REDMINE_SESSION_SCHEMA_VERSION,
+      contractStability: REDMINE_SESSION_CONTRACT_STABILITY,
       rev: proj.rev,
       hasWorkspace: proj.hasWorkspace,
-      boundIssue: proj.boundIssue ? { ...proj.boundIssue } : null,
+      instanceBaseUrl: effectiveBaseUrl,
+      projectId: boundProjectId,
+      issueId: boundIssueId,
+      updatedOn: boundUpdatedOn,
+      boundIssue: bound,
       linkedTaskGroup: proj.linkedTaskGroup.map((x) => ({ ...x })),
       timer: {
         ...proj.timer,
@@ -220,6 +397,7 @@ export class RedmineProjectionService {
     const nextTimer = { ...proj.timer };
     let nextBoundIssue = proj.boundIssue ? { ...proj.boundIssue } : null;
     let nextLinkedTaskGroup = proj.linkedTaskGroup.map((x) => ({ ...x }));
+    let fetchedBaseUrl = null;
 
     // 1. Validate `reset` guard on shadow state BEFORE any network await
     if (timerAction === 'reset') {
@@ -269,6 +447,7 @@ export class RedmineProjectionService {
         nextBoundIssue = null;
         nextLinkedTaskGroup = [];
       } else {
+        fetchedBaseUrl = String(this.guardrails?.client?.baseUrl || '');
         const { issue, subtree } = await this.guardrails.getIssueDetail(nextId, {
           includeSubtree: Boolean(includeSubtree),
           workspaceRoot: rec.workspaceRoot,
@@ -342,6 +521,9 @@ export class RedmineProjectionService {
 
         nextBoundIssue = {
           id: issue.id,
+          projectId: Number(issue.projectId || 0) || null,
+          ...(issue.projectName ? { projectName: issue.projectName } : {}),
+          timeTracking: issue.projectCapabilities ? Boolean(issue.projectCapabilities.timeTracking) : true,
           trackerName: issue.tracker.name,
           subject: issue.subject,
           statusId: issue.status.id,
@@ -349,6 +531,7 @@ export class RedmineProjectionService {
           statusLabelZh: issue.status.displayLabelZh,
           branch: issue.customFields?.branch || '',
           readiness: issue.triageNote.readiness,
+          updatedOnUtc: issue.updatedOnUtc || '',
           ...(parentSummary ? { parentSummary } : {}),
         };
         nextLinkedTaskGroup = linkedTaskGroup;
@@ -373,7 +556,15 @@ export class RedmineProjectionService {
     }
 
     // 3. Atomic synchronous commit + monotonic `rev` increment
+    if (fetchedBaseUrl !== null) {
+      proj.instanceBaseUrl = fetchedBaseUrl;
+    } else if (!nextBoundIssue) {
+      proj.instanceBaseUrl = String(this.guardrails?.client?.baseUrl || proj.instanceBaseUrl || '');
+    }
     proj.boundIssue = nextBoundIssue;
+    proj.projectId = nextBoundIssue?.projectId ?? null;
+    proj.issueId = nextBoundIssue?.id ?? null;
+    proj.updatedOn = nextBoundIssue?.updatedOnUtc || null;
     proj.linkedTaskGroup = nextLinkedTaskGroup;
     proj.timer = nextTimer;
     proj.rev += 1;

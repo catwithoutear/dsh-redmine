@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import { normalizeRedmineBaseUrl } from '../config.js';
 import {
   DEFAULT_STANDARD_STATUS_CATALOG,
   customFieldKey,
@@ -63,18 +64,52 @@ export class RedmineClient {
     this.nowFn = deps.nowFn || (() => Date.now());
 
     this._cachedCurrentUser = null;
-    this._cachedVersions = null;
+    this._versionsCache = new Map(); // `${baseUrl}::${projectKey}` -> { expiresAt, value }
     this._cachedStatuses = null; // { expiresAt, value: StatusDto[], byId: Map<number, StatusDto> }
-    this._cachedProjectMeta = null; // { expiresAt, value }
+    this._projectMetaCache = new Map(); // `${baseUrl}::${projectKey}` -> { expiresAt, value }
     this._cachedProjectsList = null; // { expiresAt, value }
     this._cachedGlobalActivities = null; // { expiresAt, value }
-    this._sprintPoolCache = new Map(); // cacheKey -> { expiresAt, value }
-    this._inFlightPools = new Map(); // cacheKey -> Promise
-    this._issueByIdCache = new Map(); // numericIssueId -> { expiresAt, raw }
+    this._sprintPoolCache = new Map(); // `${baseUrl}::${projectKey}:...` -> { expiresAt, value }
+    this._inFlightPools = new Map(); // `${baseUrl}::${projectKey}:...` -> Promise
+    this._issueByIdCache = new Map(); // `${baseUrl}::${numericIssueId}` -> { expiresAt, raw }
     this._cacheEpoch = 0;
+    this._instanceCacheBaseUrl = this.baseUrl;
     this._knownUserNames = new Map(); // numericUserId -> displayName
     this._observedCustomFields = new Map(); // numericFieldId -> trimmed raw name
     this._resolvedProjectNumericId = Number(config.defaultProjectId) > 0 ? Number(config.defaultProjectId) : 0;
+  }
+
+  _ensureInstanceCacheBucket() {
+    if (this._instanceCacheBaseUrl !== this.baseUrl) {
+      this._instanceCacheBaseUrl = this.baseUrl;
+      this.invalidateCaches({ includeMetadata: true });
+      this._cachedCurrentUser = null;
+      this._knownUserNames.clear();
+      this._observedCustomFields.clear();
+      this._resolvedProjectNumericId = Number(this.config?.defaultProjectId) > 0 ? Number(this.config.defaultProjectId) : 0;
+    }
+  }
+
+  updateBaseUrl(nextBaseUrl) {
+    let normalized;
+    try {
+      normalized = normalizeRedmineBaseUrl(nextBaseUrl, { allowEmpty: false });
+    } catch (err) {
+      throw new RedmineHttpError(err?.message || '非法的 Redmine 服务地址', {
+        statusCode: 400,
+        code: 'INVALID_PARAMS',
+      });
+    }
+    if (normalized !== this.baseUrl) {
+      this.baseUrl = normalized;
+      this.baseParsed = new URL(normalized);
+      this._ensureInstanceCacheBucket();
+    }
+  }
+
+  _projectCacheKey(projectRef) {
+    const norm = String(projectRef ?? '').trim();
+    return `${this.baseUrl}::${norm}`;
   }
 
   invalidateCaches({ includeMetadata = false } = {}) {
@@ -82,10 +117,10 @@ export class RedmineClient {
     this._sprintPoolCache.clear();
     this._inFlightPools.clear();
     this._issueByIdCache.clear();
-    this._cachedVersions = null;
+    this._versionsCache.clear();
     if (includeMetadata) {
       this._cachedStatuses = null;
-      this._cachedProjectMeta = null;
+      this._projectMetaCache.clear();
       this._cachedProjectsList = null;
       this._cachedGlobalActivities = null;
     }
@@ -123,12 +158,105 @@ export class RedmineClient {
   _requireProjectRef() {
     const id = Number(this._resolvedProjectNumericId || this.config.defaultProjectId || 0);
     const key = String(this.config.defaultProjectKey || '').trim();
-    if (id > 0) return { id, ref: key || String(id) };
-    if (key) return { id: 0, ref: key };
+    if (id > 0) return { id, ref: key || String(id), identifier: key, isDefault: true };
+    if (key) return { id: 0, ref: key, identifier: key, isDefault: true };
     throw new RedmineHttpError('尚未选定默认 Redmine 项目，请先在工作台首屏或设置页选择项目。', {
       statusCode: 400,
       code: 'PROJECT_NOT_CONFIGURED',
     });
+  }
+
+  /**
+   * Resolves an optional explicit `project` (numeric ID or string identifier) against the current
+   * instance's project catalog into a normalized `{ id, ref, identifier, isDefault }` without mutating
+   * shared default-project state.
+   */
+  async resolveProjectRef(explicitProject = null, { fallbackProjectId = 0, fallbackProjectKey = '' } = {}) {
+    this._ensureInstanceCacheBucket();
+    const now = this.nowFn();
+    const hasExplicit =
+      explicitProject !== undefined &&
+      explicitProject !== null &&
+      (typeof explicitProject !== 'string' || explicitProject.trim() !== '');
+
+    if (hasExplicit) {
+      if (typeof explicitProject === 'boolean' || (typeof explicitProject !== 'number' && typeof explicitProject !== 'string')) {
+        throw new RedmineHttpError(`非法的项目标识参数: ${String(explicitProject)}`, {
+          statusCode: 400,
+          code: 'INVALID_PARAMS',
+        });
+      }
+      if (typeof explicitProject === 'number' && (!Number.isInteger(explicitProject) || explicitProject <= 0)) {
+        throw new RedmineHttpError(`非法的项目 ID: ${String(explicitProject)}`, {
+          statusCode: 400,
+          code: 'INVALID_PARAMS',
+        });
+      }
+      const rawStr = String(explicitProject).trim();
+      const freshCatalog =
+        this._cachedProjectsList && this._cachedProjectsList.expiresAt > now ? this._cachedProjectsList.value : null;
+
+      if (/^\d+$/.test(rawStr)) {
+        const num = Number(rawStr);
+        if (!Number.isInteger(num) || num <= 0) {
+          throw new RedmineHttpError(`非法的项目 ID: ${rawStr}`, {
+            statusCode: 400,
+            code: 'INVALID_PARAMS',
+          });
+        }
+        const defaultId = Number(this._resolvedProjectNumericId || this.config.defaultProjectId || 0);
+        const defaultKey = String(this.config.defaultProjectKey || '').trim();
+        if (defaultId === num && defaultKey) {
+          return { id: num, ref: defaultKey, identifier: defaultKey, isDefault: true };
+        }
+        const cachedMatch = (freshCatalog || []).find((p) => Number(p.id) === num);
+        const ident = cachedMatch?.identifier || '';
+        return { id: num, ref: ident || String(num), identifier: ident, isDefault: defaultId === num };
+      }
+      if (
+        rawStr === '.' ||
+        rawStr === '..' ||
+        rawStr.includes('..') ||
+        rawStr.startsWith('-') ||
+        !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(rawStr)
+      ) {
+        throw new RedmineHttpError(`非法的项目标识格式: ${rawStr}`, {
+          statusCode: 400,
+          code: 'INVALID_PARAMS',
+        });
+      }
+      const defaultKey = String(this.config.defaultProjectKey || '').trim();
+      const defaultId = Number(this._resolvedProjectNumericId || this.config.defaultProjectId || 0);
+      if (defaultKey && defaultKey.toLowerCase() === rawStr.toLowerCase()) {
+        return { id: defaultId, ref: defaultKey, identifier: defaultKey, isDefault: true };
+      }
+      let catalog = freshCatalog;
+      if (!catalog) {
+        catalog = await this.listProjects().catch(() => []);
+      }
+      const matched = catalog.find(
+        (p) => String(p.identifier || '').toLowerCase() === rawStr.toLowerCase()
+      );
+      if (matched) {
+        return {
+          id: Number(matched.id),
+          ref: matched.identifier || String(matched.id),
+          identifier: matched.identifier || '',
+          isDefault: defaultId > 0 && Number(matched.id) === defaultId,
+        };
+      }
+      return { id: 0, ref: rawStr, identifier: rawStr, isDefault: false };
+    }
+
+    const fbId = Number(fallbackProjectId || 0);
+    const fbKey = String(fallbackProjectKey || '').trim();
+    if (Number.isInteger(fbId) && fbId > 0) {
+      return await this.resolveProjectRef(fbId);
+    }
+    if (fbKey) {
+      return await this.resolveProjectRef(fbKey);
+    }
+    return this._requireProjectRef();
   }
 
   /**
@@ -137,8 +265,8 @@ export class RedmineClient {
   buildUrl(relativePathAndQuery) {
     const rawRel = String(relativePathAndQuery || '');
     const pathPartOnly = rawRel.split('?')[0];
-    if (/%2f|%5c|%2e%2e/i.test(pathPartOnly)) {
-      throw new RedmineHttpError('Upstream Redmine path contains encoded traversal sequence', {
+    if (/%2f|%5c|%2e%2e/i.test(pathPartOnly) || /(?:^|\/)\.\.?(?:\/|$)/.test(pathPartOnly)) {
+      throw new RedmineHttpError('Upstream Redmine path contains traversal sequence', {
         statusCode: 400,
         code: 'SUB_URI_VIOLATION',
       });
@@ -372,9 +500,11 @@ export class RedmineClient {
    * Fetches and caches current authenticated Redmine user, immediately stripping `user.api_key`.
    */
   async getCurrentUser({ forceRefresh = false } = {}) {
+    this._ensureInstanceCacheBucket();
     if (this._cachedCurrentUser && !forceRefresh) {
       return this._cachedCurrentUser;
     }
+    const startEpoch = this._cacheEpoch;
     const { data } = await this.requestJson('users/current.json');
     const u = data?.user;
     if (!u || typeof u.id !== 'number') {
@@ -389,8 +519,10 @@ export class RedmineClient {
       login: String(u.login || ''),
       name: fullName,
     });
-    this._cachedCurrentUser = sanitized;
-    this._knownUserNames.set(sanitized.id, sanitized.name);
+    if (this._cacheEpoch === startEpoch) {
+      this._cachedCurrentUser = sanitized;
+      this._knownUserNames.set(sanitized.id, sanitized.name);
+    }
     return sanitized;
   }
 
@@ -522,13 +654,15 @@ export class RedmineClient {
   }
 
   /**
-   * Lists accessible projects via `GET projects.json` for first-run project selection.
+   * Lists accessible projects via `GET projects.json` for project switching and first-run selection.
    */
   async listProjects({ forceRefresh = false } = {}) {
+    this._ensureInstanceCacheBucket();
     const now = this.nowFn();
     if (this._cachedProjectsList && this._cachedProjectsList.expiresAt > now && !forceRefresh) {
       return this._cachedProjectsList.value;
     }
+    const startEpoch = this._cacheEpoch;
     const { items } = await this.paginateAll('projects.json', 'projects', { pageSize: 100, maxPages: 5 });
     const normalized = items
       .filter((p) => p && typeof p.id === 'number' && (p.status === undefined || Number(p.status) === 1))
@@ -538,48 +672,57 @@ export class RedmineClient {
         name: String(p.name || p.identifier || `#${p.id}`),
         description: typeof p.description === 'string' ? p.description : '',
       }));
-    this._cachedProjectsList = {
-      expiresAt: this.nowFn() + this.config.cacheTtlMs,
-      value: normalized,
-    };
+    if (this._cacheEpoch === startEpoch) {
+      this._cachedProjectsList = {
+        expiresAt: this.nowFn() + this.config.cacheTtlMs,
+        value: normalized,
+      };
+    }
     return normalized;
   }
 
   /**
    * Dynamically discovers project-scoped metadata (`trackers`, `time_entry_activities`, `enabled_modules`,
-   * `issue_custom_fields`) via `GET /projects/:id.json?include=...`.
+   * `issue_custom_fields`) via `GET /projects/:id.json?include=...`, strictly keyed by `(instanceBaseUrl, projectId)`.
    * Falls back to `enumerations/time_entry_activities.json` if `time_entry_activities` is omitted.
    */
-  async getProjectMetadata({ forceRefresh = false } = {}) {
+  async getProjectMetadata({ project = null, forceRefresh = false } = {}) {
+    this._ensureInstanceCacheBucket();
     const now = this.nowFn();
-    if (this._cachedProjectMeta && this._cachedProjectMeta.expiresAt > now && !forceRefresh) {
-      return this._cachedProjectMeta.value;
+    const resolved = await this.resolveProjectRef(project);
+    const cacheId = resolved.id > 0 ? String(resolved.id) : resolved.ref;
+    const cacheKey = this._projectCacheKey(cacheId);
+    if (!forceRefresh) {
+      const hit = this._projectMetaCache.get(cacheKey);
+      if (hit && hit.expiresAt > now) {
+        return hit.value;
+      }
     }
-    const { id: configuredId, ref } = this._requireProjectRef();
-    let project = null;
+    const startEpoch = this._cacheEpoch;
+    let upstreamProject = null;
     try {
-      const encodedRef = encodeURIComponent(ref);
+      const encodedRef = encodeURIComponent(resolved.ref);
       const { data } = await this.requestJson(
         `projects/${encodedRef}.json?include=trackers,time_entry_activities,enabled_modules,issue_custom_fields`
       );
-      project = data?.project || null;
+      upstreamProject = data?.project || null;
     } catch {
-      project = null;
+      upstreamProject = null;
     }
 
-    const numericId = Number(project?.id || configuredId || 0);
-    if (numericId > 0) {
+    const numericId = Number(upstreamProject?.id || resolved.id || 0);
+    if (numericId > 0 && resolved.isDefault) {
       this._resolvedProjectNumericId = numericId;
     }
 
-    const trackers = Array.isArray(project?.trackers)
-      ? project.trackers
+    const trackers = Array.isArray(upstreamProject?.trackers)
+      ? upstreamProject.trackers
           .map((t) => ({ id: Number(t?.id), name: String(t?.name || '') }))
           .filter((t) => Number.isInteger(t.id) && t.id > 0)
       : [];
 
-    let activities = Array.isArray(project?.time_entry_activities)
-      ? project.time_entry_activities
+    let activities = Array.isArray(upstreamProject?.time_entry_activities)
+      ? upstreamProject.time_entry_activities
           .filter((a) => a && a.active !== false)
           .map((a) => ({ id: Number(a.id), name: String(a.name || '') }))
           .filter((a) => Number.isInteger(a.id) && a.id > 0)
@@ -589,16 +732,16 @@ export class RedmineClient {
       activities = await this.getGlobalTimeEntryActivities({ forceRefresh });
     }
 
-    const hasEnabledModulesField = Array.isArray(project?.enabled_modules);
+    const hasEnabledModulesField = Array.isArray(upstreamProject?.enabled_modules);
     const enabledModules = hasEnabledModulesField
-      ? project.enabled_modules
+      ? upstreamProject.enabled_modules
           .map((m) => (typeof m === 'string' ? m : String(m?.name || '')))
           .filter(Boolean)
       : null;
     const hasTimeTracking = enabledModules ? enabledModules.includes('time_tracking') : true;
 
-    const issueCustomFields = Array.isArray(project?.issue_custom_fields)
-      ? project.issue_custom_fields
+    const issueCustomFields = Array.isArray(upstreamProject?.issue_custom_fields)
+      ? upstreamProject.issue_custom_fields
           .map((cf) => ({ id: Number(cf?.id), name: String(cf?.name || '').trim() }))
           .filter((cf) => Number.isInteger(cf.id) && cf.id > 0)
       : [];
@@ -606,8 +749,13 @@ export class RedmineClient {
 
     const meta = {
       id: numericId,
-      identifier: String(project?.identifier || this.config.defaultProjectKey || ''),
-      name: String(project?.name || project?.identifier || this.config.defaultProjectKey || (numericId ? `#${numericId}` : '')),
+      identifier: String(upstreamProject?.identifier || resolved.identifier || ''),
+      name: String(
+        upstreamProject?.name ||
+          upstreamProject?.identifier ||
+          resolved.identifier ||
+          (numericId ? `#${numericId}` : '')
+      ),
       trackers,
       activities,
       enabledModules,
@@ -615,18 +763,29 @@ export class RedmineClient {
       issueCustomFields,
     };
 
-    this._cachedProjectMeta = {
-      expiresAt: this.nowFn() + this.config.cacheTtlMs,
-      value: meta,
-    };
+    if (this._cacheEpoch === startEpoch) {
+      const entry = {
+        expiresAt: this.nowFn() + this.config.cacheTtlMs,
+        value: meta,
+      };
+      this._projectMetaCache.set(cacheKey, entry);
+      if (numericId > 0) {
+        this._projectMetaCache.set(this._projectCacheKey(numericId), entry);
+      }
+      if (meta.identifier) {
+        this._projectMetaCache.set(this._projectCacheKey(meta.identifier), entry);
+      }
+    }
     return meta;
   }
 
   async getGlobalTimeEntryActivities({ forceRefresh = false } = {}) {
+    this._ensureInstanceCacheBucket();
     const now = this.nowFn();
     if (this._cachedGlobalActivities && this._cachedGlobalActivities.expiresAt > now && !forceRefresh) {
       return this._cachedGlobalActivities.value;
     }
+    const startEpoch = this._cacheEpoch;
     try {
       const { data } = await this.requestJson('enumerations/time_entry_activities.json');
       const raw = Array.isArray(data?.time_entry_activities) ? data.time_entry_activities : [];
@@ -634,10 +793,12 @@ export class RedmineClient {
         .filter((a) => a && a.active !== false)
         .map((a) => ({ id: Number(a.id), name: String(a.name || '') }))
         .filter((a) => Number.isInteger(a.id) && a.id > 0);
-      this._cachedGlobalActivities = {
-        expiresAt: this.nowFn() + this.config.cacheTtlMs,
-        value: normalized,
-      };
+      if (this._cacheEpoch === startEpoch) {
+        this._cachedGlobalActivities = {
+          expiresAt: this.nowFn() + this.config.cacheTtlMs,
+          value: normalized,
+        };
+      }
       return normalized;
     } catch {
       return [];
@@ -645,15 +806,22 @@ export class RedmineClient {
   }
 
   /**
-   * Fetches project versions and separates `open` from `closed`/`locked`.
+   * Fetches project versions and separates `open` from `closed`/`locked`, keyed by `(instanceBaseUrl, projectId)`.
    */
-  async getProjectVersions({ forceRefresh = false } = {}) {
+  async getProjectVersions({ project = null, forceRefresh = false } = {}) {
+    this._ensureInstanceCacheBucket();
     const now = this.nowFn();
-    if (this._cachedVersions && this._cachedVersions.expiresAt > now && !forceRefresh) {
-      return this._cachedVersions.value;
+    const resolved = await this.resolveProjectRef(project);
+    const cacheId = resolved.id > 0 ? String(resolved.id) : resolved.ref;
+    const cacheKey = this._projectCacheKey(cacheId);
+    if (!forceRefresh) {
+      const hit = this._versionsCache.get(cacheKey);
+      if (hit && hit.expiresAt > now) {
+        return hit.value;
+      }
     }
-    const { id, ref } = this._requireProjectRef();
-    const projectSegment = encodeURIComponent(id > 0 ? String(id) : ref);
+    const startEpoch = this._cacheEpoch;
+    const projectSegment = encodeURIComponent(resolved.id > 0 ? String(resolved.id) : resolved.ref);
     const { data } = await this.requestJson(`projects/${projectSegment}/versions.json`);
     const rawList = Array.isArray(data?.versions) ? data.versions : [];
     const normalized = rawList.map((v) => ({
@@ -671,15 +839,24 @@ export class RedmineClient {
       archivedVersionsCount,
       allVersions: normalized,
     };
-    this._cachedVersions = {
-      expiresAt: now + this.config.cacheTtlMs,
-      value: result,
-    };
+    if (this._cacheEpoch === startEpoch) {
+      const entry = {
+        expiresAt: this.nowFn() + this.config.cacheTtlMs,
+        value: result,
+      };
+      this._versionsCache.set(cacheKey, entry);
+      if (resolved.id > 0) {
+        this._versionsCache.set(this._projectCacheKey(resolved.id), entry);
+      }
+      if (resolved.identifier) {
+        this._versionsCache.set(this._projectCacheKey(resolved.identifier), entry);
+      }
+    }
     return result;
   }
 
-  async getProjectTrackers() {
-    const meta = await this.getProjectMetadata();
+  async getProjectTrackers({ project = null } = {}) {
+    const meta = await this.getProjectMetadata({ project });
     return [...meta.trackers];
   }
 
@@ -689,10 +866,12 @@ export class RedmineClient {
    * statuses only if upstream returns 403/404 or fails.
    */
   async getIssueStatuses({ forceRefresh = false } = {}) {
+    this._ensureInstanceCacheBucket();
     const now = this.nowFn();
     if (this._cachedStatuses && this._cachedStatuses.expiresAt > now && !forceRefresh) {
       return this._cachedStatuses.value;
     }
+    const startEpoch = this._cacheEpoch;
     try {
       const { data } = await this.requestJson('issue_statuses.json');
       const rawStatuses = Array.isArray(data?.issue_statuses) ? data.issue_statuses : null;
@@ -713,11 +892,13 @@ export class RedmineClient {
           byId.set(sid, dto);
         }
         if (normalized.length > 0) {
-          this._cachedStatuses = {
-            expiresAt: this.nowFn() + this.config.cacheTtlMs,
-            value: normalized,
-            byId,
-          };
+          if (this._cacheEpoch === startEpoch) {
+            this._cachedStatuses = {
+              expiresAt: this.nowFn() + this.config.cacheTtlMs,
+              value: normalized,
+              byId,
+            };
+          }
           return normalized;
         }
       }
@@ -725,11 +906,13 @@ export class RedmineClient {
       // Graceful fallback to standard Redmine default status catalog
     }
     const fallback = DEFAULT_STANDARD_STATUS_CATALOG.map(toPublicStatusDto);
-    this._cachedStatuses = {
-      expiresAt: this.nowFn() + this.config.cacheTtlMs,
-      value: fallback,
-      byId: new Map(fallback.map((dto) => [dto.id, dto])),
-    };
+    if (this._cacheEpoch === startEpoch) {
+      this._cachedStatuses = {
+        expiresAt: this.nowFn() + this.config.cacheTtlMs,
+        value: fallback,
+        byId: new Map(fallback.map((dto) => [dto.id, dto])),
+      };
+    }
     return fallback;
   }
 
@@ -875,6 +1058,7 @@ export class RedmineClient {
       id: Number(rawIssue.id),
       isAccessible: true,
       projectId: Number(rawIssue.project?.id ?? this._resolvedProjectNumericId ?? this.config.defaultProjectId ?? 0),
+      ...(rawIssue.project?.name ? { projectName: String(rawIssue.project.name) } : {}),
       tracker: {
         id: Number(rawIssue.tracker?.id ?? 0),
         name: String(rawIssue.tracker?.name ?? 'Task'),
@@ -912,16 +1096,18 @@ export class RedmineClient {
   }
 
   async fetchSprintIssuePool({
+    project = null,
     versionId = 'all',
     scope = 'sole',
     includeClosed = true,
     includeRelations = false,
     forceRefresh = false,
   } = {}) {
-    const { id: projectId, ref: projectRef } = this._requireProjectRef();
-    const projectParam = projectId > 0 ? String(projectId) : projectRef;
+    this._ensureInstanceCacheBucket();
+    const resolved = await this.resolveProjectRef(project);
+    const projectParam = resolved.id > 0 ? String(resolved.id) : resolved.ref;
     const statusMode = includeClosed ? 'all' : 'open';
-    const baseKey = `${projectParam}:${versionId}:${scope}:${statusMode}`;
+    const baseKey = `${this._projectCacheKey(projectParam)}:${versionId}:${scope}:${statusMode}`;
     const cacheKey = `${baseKey}:${includeRelations ? 'rel' : 'lite'}`;
     const relCacheKey = `${baseKey}:rel`;
     const now = this.nowFn();
@@ -1005,10 +1191,11 @@ export class RedmineClient {
     }
   }
 
-  async fetchRecentUpdatedIssues({ sinceYmd = '', roleParam = 'assigned_to_id', limit = 30 } = {}) {
-    const { id: projectId, ref: projectRef } = this._requireProjectRef();
+  async fetchRecentUpdatedIssues({ project = null, sinceYmd = '', roleParam = 'assigned_to_id', limit = 30 } = {}) {
+    this._ensureInstanceCacheBucket();
+    const resolved = await this.resolveProjectRef(project);
     const params = new URLSearchParams();
-    params.set('project_id', projectId > 0 ? String(projectId) : projectRef);
+    params.set('project_id', resolved.id > 0 ? String(resolved.id) : resolved.ref);
     params.set('status_id', '*');
     params.set('sort', 'updated_on:desc');
     params.set('limit', String(Math.min(50, Math.max(1, Number(limit) || 30))));
@@ -1023,6 +1210,7 @@ export class RedmineClient {
   }
 
   async fetchIssuesByIds(issueIds) {
+    this._ensureInstanceCacheBucket();
     const uniqueIds = [...new Set(issueIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))];
     if (uniqueIds.length === 0) return [];
 
@@ -1032,11 +1220,12 @@ export class RedmineClient {
     const missingIds = [];
 
     for (const id of uniqueIds) {
-      const cached = this._issueByIdCache.get(id);
+      const ck = `${this.baseUrl}::${id}`;
+      const cached = this._issueByIdCache.get(ck);
       if (cached && cached.expiresAt > now) {
         results.push(cached.raw);
       } else {
-        if (cached) this._issueByIdCache.delete(id);
+        if (cached) this._issueByIdCache.delete(ck);
         missingIds.push(id);
       }
     }
@@ -1086,7 +1275,7 @@ export class RedmineClient {
         if (Array.isArray(raw.custom_fields)) this.rememberCustomFieldMeta(raw.custom_fields);
         const rid = Number(raw.id);
         if (this._cacheEpoch === startEpoch && Number.isInteger(rid) && rid > 0) {
-          this._issueByIdCache.set(rid, { expiresAt, raw });
+          this._issueByIdCache.set(`${this.baseUrl}::${rid}`, { expiresAt, raw });
           while (this._issueByIdCache.size > maxCacheEntries) {
             const oldestKey = this._issueByIdCache.keys().next().value;
             if (oldestKey === undefined) break;
@@ -1138,8 +1327,9 @@ export class RedmineClient {
   async getWikiPage(pageTitle, projectKey = '') {
     const cleanTitle = String(pageTitle || '').trim();
     if (!cleanTitle) return null;
+    const explicit = projectKey !== undefined && projectKey !== null ? String(projectKey).trim() : '';
     const effectiveProject =
-      String(projectKey || '').trim() ||
+      explicit ||
       String(this.config.defaultProjectKey || '').trim() ||
       (this._resolvedProjectNumericId > 0 ? String(this._resolvedProjectNumericId) : '');
     if (!effectiveProject) return null;
@@ -1195,7 +1385,8 @@ export class RedmineClient {
     }
   }
 
-  async listMyTimeEntries(fromYmd, toYmd) {
+  async listMyTimeEntries(fromYmd, toYmd, { project = null } = {}) {
+    this._ensureInstanceCacheBucket();
     const currentUser = await this.getCurrentUser();
     const params = new URLSearchParams({
       from: fromYmd,
@@ -1213,7 +1404,19 @@ export class RedmineClient {
       });
     }
 
-    const activityCatalog = this._cachedProjectMeta?.value?.activities || this._cachedGlobalActivities?.value || [];
+    let projectActivities = [];
+    if (project !== null && project !== undefined && String(project).trim() !== '') {
+      projectActivities = this._projectMetaCache.get(this._projectCacheKey(project))?.value?.activities || [];
+    }
+    if (projectActivities.length === 0) {
+      const defaultKey = this._resolvedProjectNumericId > 0
+        ? this._projectCacheKey(this._resolvedProjectNumericId)
+        : this.config.defaultProjectKey
+          ? this._projectCacheKey(this.config.defaultProjectKey)
+          : '';
+      projectActivities = (defaultKey && this._projectMetaCache.get(defaultKey)?.value?.activities) || [];
+    }
+    const activityCatalog = projectActivities.length > 0 ? projectActivities : this._cachedGlobalActivities?.value || [];
     return items
       .filter((entry) => entry?.user?.id === currentUser.id)
       .map((entry) => ({

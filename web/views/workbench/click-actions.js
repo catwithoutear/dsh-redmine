@@ -39,6 +39,74 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
       toggleDropdownMenu(wb, targetEl.getAttribute('data-menu'), targetEl);
       return;
 
+    case 'pick-project': {
+      const nextProjectId = Number(targetEl.getAttribute('data-project-id') || 0);
+      const nextProjectKey = targetEl.getAttribute('data-project-key') || '';
+      if (!Number.isInteger(nextProjectId) || nextProjectId <= 0) return;
+      closeOpenMenu(wb, { restoreFocus: true });
+
+      const curId = Number(wb.state.activeProjectId || wb.state.bootstrap?.project?.id || 0);
+      if (curId === nextProjectId) return;
+
+      // Monotonic selectionEpoch + immediate AbortController cancellation prevent cross-project race conditions
+      wb.state.selectionEpoch += 1;
+      wb._archivedVersionsSeq += 1;
+      if (wb._searchDebounceTimer) {
+        clearTimeout(wb._searchDebounceTimer);
+        wb._searchDebounceTimer = null;
+      }
+      if (wb._bootstrapAbortController) {
+        try {
+          wb._bootstrapAbortController.abort();
+        } catch {
+          // ignore
+        }
+        wb._bootstrapAbortController = null;
+      }
+      if (wb._archivedVersionsAbortController) {
+        try {
+          wb._archivedVersionsAbortController.abort();
+        } catch {
+          // ignore
+        }
+        wb._archivedVersionsAbortController = null;
+      }
+      if (wb._listAbortController) {
+        try {
+          wb._listAbortController.abort();
+        } catch {
+          // ignore
+        }
+        wb._listAbortController = null;
+      }
+      wb.state.activeProjectId = nextProjectId;
+      wb.state.activeProjectKey = nextProjectKey;
+      wb.state.versionId = 'all';
+      wb.state.showArchivedVersions = false;
+      wb.state.trackerFilter = 0;
+      wb.state.serverSearchQuery = '';
+      wb.state.loadedHierarchyKey = null;
+      wb.state.hierarchyRoots = [];
+      wb.state.issues = [];
+      wb.state.columnLimits = createDefaultColumnLimits();
+      wb.state.listLimit = LIST_PAGE_SIZE;
+      wb.state.bannerMessage = '';
+      wb.state.loadErrorMessage = '';
+
+      try {
+        await wb.loadBootstrapAndIssues();
+        if (wb.state.activeDetail) {
+          wb._renderDetailRegion();
+        }
+      } catch (err) {
+        wb.state.isLoadingIssues = false;
+        wb.state.loadErrorMessage = err?.message || '切换项目失败';
+        syncWorkbenchToolbarAndBannerDom(wb);
+        renderMainStageDom(wb);
+      }
+      return;
+    }
+
     case 'pick-version': {
       const nextVersionId = targetEl.getAttribute('data-version-id') || 'all';
       const prevVersionId = wb.state.versionId;
@@ -446,7 +514,8 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
     case 'stage-issue-hour': {
       const d = wb.state.activeDetail;
       if (!d) return;
-      const defaultActId = wb.state.bootstrap?.activities?.[0]?.id || 1;
+      const defaultActId =
+        d.projectActivities?.[0]?.id || wb.state.bootstrap?.activities?.[0]?.id || 1;
       wb.stageTimesheetEntry({
         issueId: d.id,
         subject: d.subject,

@@ -746,8 +746,43 @@ export function findFieldMetaByNameOrKey(profile, rawToken, observedFieldsById =
   return null;
 }
 
-export function getMatchingTransitionRequiredFieldIds(profile, { trackerId = null, fromStatusId = null, toStatusId = null } = {}) {
-  const rules = profile?.transitionRequiredFields || [];
+/**
+ * Resolves effective Profile rules for a specific numeric `projectId` using `projectOverrides[]`:
+ * - Omitted override arrays (`undefined`) inherit top-level Profile rules.
+ * - Explicit empty arrays (`[]`) disable those rules for the matched project.
+ */
+export function resolveProfileForProject(profile, projectId = null) {
+  if (!profile || typeof profile !== 'object') return DEFAULT_STANDARD_PROFILE;
+  const pid = Number(projectId || 0);
+  if (!Number.isInteger(pid) || pid <= 0) return profile;
+  const overrides = Array.isArray(profile.projectOverrides) ? profile.projectOverrides : [];
+  const matched = overrides.find((po) => po && Number(po.projectId) === pid);
+  if (!matched) return profile;
+
+  const hasTransitionOverride =
+    Object.prototype.hasOwnProperty.call(matched, 'transitionRequiredFields') &&
+    matched.transitionRequiredFields !== undefined;
+  const hasTemplateOverride =
+    Object.prototype.hasOwnProperty.call(matched, 'subissueTemplates') &&
+    matched.subissueTemplates !== undefined;
+
+  return {
+    ...profile,
+    transitionRequiredFields: hasTransitionOverride
+      ? matched.transitionRequiredFields
+      : profile.transitionRequiredFields,
+    subissueTemplates: hasTemplateOverride
+      ? matched.subissueTemplates
+      : profile.subissueTemplates,
+  };
+}
+
+export function getMatchingTransitionRequiredFieldIds(
+  profile,
+  { projectId = null, trackerId = null, fromStatusId = null, toStatusId = null } = {}
+) {
+  const effectiveProfile = resolveProfileForProject(profile, projectId);
+  const rules = effectiveProfile?.transitionRequiredFields || [];
   const required = [];
   const seen = new Set();
   for (const rule of rules) {
@@ -770,8 +805,9 @@ export function getMatchingTransitionRequiredFieldIds(profile, { trackerId = nul
   return required;
 }
 
-export function findSubissueTemplate(profile, key) {
-  const list = profile?.subissueTemplates || [];
+export function findSubissueTemplate(profile, key, { projectId = null } = {}) {
+  const effectiveProfile = resolveProfileForProject(profile, projectId);
+  const list = effectiveProfile?.subissueTemplates || [];
   if (!key) return list[0] || null;
   const trimmed = String(key).trim().toLowerCase();
   return list.find((t) => String(t.key).toLowerCase() === trimmed) || null;

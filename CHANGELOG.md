@@ -2,6 +2,31 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.2.4] - 2026-12-24
+
+### New features
+- **Multi-project switching with strict `(instanceBaseUrl, projectId)` cache isolation**:
+  - Upgraded all project-scoped caches in `RedmineClient` (`_projectMetaCache`, `_versionsCache`, `_sprintPoolCache`, `_inFlightPools`, `_issueByIdCache`) and activity digests to `(instanceBaseUrl, projectId)` composite keys, automatically wiping old instance buckets whenever normalized `baseUrl` changes.
+  - Added `resolveProjectRef()` accepting numeric project IDs or string identifiers (normalized via `/projects.json`) without mutating shared default-project state.
+  - Activated Profile `projectOverrides[]` resolution (`resolveProfileForProject` in `src/profile.js`): omitted `transitionRequiredFields` / `subissueTemplates` inherit top-level Profile rules while explicit `[]` disables them per project, applied strictly to each issue's own `issue.project.id` and per-project `bootstrap.capabilities`.
+  - Added WAI-ARIA `project` listbox switcher (`data-action="pick-project"`) to the Workbench filter bar bound to `_bootstrapAbortController` + `_listAbortController` + monotonic `selectionEpoch`, dynamically showing/hiding timesheet UI and write access according to each project's `enabled_modules`.
+- **Decoupled workbench view state & session-scoped context isolation**:
+  - Extended `GET /api/redmine/bootstrap`, `GET /api/redmine/issues`, `GET /api/redmine/timesheet`, `GET /api/redmine/activity-digest`, and `POST /api/redmine/timesheet/commit` with optional `?project=` / `project` (keeping 100% backwards compatibility on all 22 routes when omitted).
+  - Decoupled frontend workbench project viewing from backend session state: session-scoped calls and Agent tools (`redmine_log_time`) accept optional `project` and default to the current session's bound issue `projectId` before falling back to plugin defaults, while `issueId`-based operations (detail drawer, wiki lookup, right-sidebar drawer, transitions, subissues) always resolve metadata strictly from the target issue's own `issue.project.id`.
+- **`redmineSession` `v1-provisional` session projection contract**:
+  - Added additive-only locator fields (`schemaVersion: 1`, `contractStability: 'v1-provisional'`, `instanceBaseUrl`, `projectId`, `issueId`, `updatedOn`, and `boundIssue.projectId` / `projectName` / `updatedOnUtc`) while preserving all existing fields.
+  - Exported dual-host reader `readRedmineSessionProjection(hostOrRegistry, sessionId)` supporting DSH `0.2.3+` / `0.3.0-rc.1` (`getProjections()`, async handle `get()`) and legacy `stateOf()` / `getState()`, and documented the contract in `docs/redmine-session-contract.md`.
+
+### Fixed bugs
+- **Cross-project issue detail wiki lookup & capability mismatch**:
+  - **Symptom**: Opening a cross-project issue whose `issue.project.id` differed from the default project looked up linked Wiki pages under the default project and inherited the default project's `time_tracking` capability.
+  - **Fix**: `DomainGuardrailService._hydrateRawDetail()` now resolves project metadata, Wiki project reference, and `projectCapabilities` (`timeTracking`, `hasTestSubissueTemplate`) strictly from `rawIssue.project.id`, and both the Workbench detail drawer and Right-Sidebar Drawer respect the issue's own project capabilities and display a cross-project badge.
+
+### Other changes and upgrade steps
+- Rebuilt zero-dependency DSH client bundle (`client.js`, `"dependencies": {}` preserved); added `test/v024-multi-project.test.js` (`V24-01`–`V24-07`, 56/56 total unit tests passing) and extended `test/browser/workbench-e2e.mjs` with multi-project switching & dynamic `time_tracking` UI toggling (`47/47` declared actions, `0` missing, `0` browser errors, `0` unexpected 5xx).
+- Concrete upgrade command:
+  已在 DSH 发现页接入 `https://raw.githubusercontent.com/catwithoutear/dsh-plugins/main/index.json` 的用户可直接在插件设置页点击「检查更新 → 立即升级」；本地包用户可执行 `dsh plugin --profile web add ./dsh-redmine-0.2.4.tgz`（或通过 DSH 桌面端插件管理界面安装）。
+
 ## [0.2.3] - 2026-12-24
 
 ### New features

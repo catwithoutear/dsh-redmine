@@ -93,9 +93,9 @@ export class TimesheetLedger {
    * and generates evidence-based gap backfill suggestions using Profile `containerIssues` (if configured)
    * and discovered project activities.
    */
-  async getTimesheetRange(fromYmd, toYmd, { candidateIssues = [], activities = [] } = {}) {
+  async getTimesheetRange(fromYmd, toYmd, { candidateIssues = [], activities = [], project = null } = {}) {
     const dates = enumerateDateRangeInclusive(fromYmd, toYmd, 31);
-    const myEntries = await this.client.listMyTimeEntries(fromYmd, toYmd);
+    const myEntries = await this.client.listMyTimeEntries(fromYmd, toYmd, { project });
 
     const subjectByIssueId = new Map();
     for (const iss of candidateIssues) {

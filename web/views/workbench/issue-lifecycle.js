@@ -385,6 +385,7 @@ export async function commitStagedTimesheetFlow(wb, { allowOverQuota = false } =
   const batchKey = wb.state.activeModal?.batchIdempotencyKey || `batch-${Date.now()}`;
 
   try {
+    // Omit workbench view `project` so backend enforces each staged entry's own `issue.project.id`
     const res = await wb.api.commitTimesheet({
       batchIdempotencyKey: batchKey,
       allowOverQuota,
