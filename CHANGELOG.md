@@ -2,6 +2,27 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.2.7] - 2026-12-24
+
+### New features
+- **Strictly Read-Only Period Timesheet Reconciliation (`src/domain/period-reconcile.js`, `src/adapters/redmine-client.js`)**:
+  - Added `GET /api/redmine/timesheet/reconcile` completely decoupled from `v0.2.6` write paths: resolves the authenticated numeric `user_id` via `GET /users/current.json`, passes explicit `user_id=<id>` to `/time_entries.json` (plus client-side user-ID defense-in-depth filtering), and auto-paginates beyond 100 entries (up to 2,000 entries, fail-closed `502 UPSTREAM_PAGINATION_OVERFLOW` on truncation).
+  - Enforces strict calendar-date semantics (`shiftCalendarDate` / `computeWeekCalendarRange` in `src/constants.js`): uses configured IANA timezone only to determine "today" and pure Gregorian week boundaries (immune to DST `±86400_000ms` drift), and buckets Redmine `time_entry.spent_on` strictly by verbatim `YYYY-MM-DD` string with zero UTC-midnight timezone shift across `UTC-8` / `UTC+8`.
+  - Supports configurable `dailyQuota.weekStartDay` (default Monday `1`, supports Sunday `0`..`6` in Config v2 & per-query override), configurable daily baseline hours, and multi-project mixed-hours aggregation by day (`days`), project (`byProject`), and issue (`byIssue`), automatically highlighting missing workdays (`漏填日`), under-quota days, overtime/weekend entries, excessive single entries (`> 12h`), and unlinked entries.
+- **Read-Only Weekly Report Draft Export & Workbench Modal (`web/views/workbench/reconcile-modal.js`)**:
+  - Added `GET /api/redmine/timesheet/report` supporting **Markdown**, **CSV** (RFC-4180 compliant with spreadsheet formula-injection neutralization), and **JSON** read-only drafts (with `?download=1` attachment delivery, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`). Never mutates existing time entries or sends external reports.
+  - Added the read-only **「周期对账」** modal in the Workbench toolbar with preset/custom date selection, Monday/Sunday week-start toggle, baseline override, anomaly banner, per-day/project/issue/draft tabs, clipboard copy, and local file download.
+
+### Fixed bugs
+- **Eliminated timezone off-by-one and DST boundary drift on `spent_on` period bucketing**:
+  - **Symptom**: Parsing timezone-less Redmine `spent_on` strings as UTC midnight and converting to negative-offset timezones (e.g., `UTC-8`) or shifting dates by `86400_000ms` across DST boundaries could misalign weekly buckets by one day.
+  - **Fix**: Implemented pure Gregorian UTC calendar date arithmetic (`shiftCalendarDate` / `computeWeekCalendarRange`) and verbatim `spent_on` string bucketing verified across `UTC-8`, `UTC+8`, and spring/fall DST transitions.
+
+### Other changes and upgrade steps
+- Rebuilt zero-dependency DSH client bundle (`client.js`, `"dependencies": {}` preserved); added `test/v027-period-reconcile-report.test.js` (`V27-01`–`V27-06`) and extended `test/browser/workbench-e2e.mjs` to exercise all period reconciliation & report draft export controls.
+- Concrete upgrade command:
+  已在 DSH 发现页接入 `https://raw.githubusercontent.com/catwithoutear/dsh-plugins/main/index.json` 的用户可直接在插件设置页点击「检查更新 → 立即升级」；本地包用户可执行 `dsh plugin --profile web add ./dsh-redmine-0.2.7.tgz`（或通过 DSH 桌面端插件管理界面安装）。
+
 ## [0.2.6] - 2026-12-24
 
 ### New features

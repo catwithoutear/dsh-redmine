@@ -304,4 +304,50 @@ export class RedmineWorkbenchApiClient {
     const qs = sp.toString();
     return this._request(`/closeout/ledger${qs ? `?${qs}` : ''}`, { method: 'DELETE' });
   }
+
+  _buildReconcileQuery({
+    preset = 'this_week',
+    from = '',
+    to = '',
+    weekStartDay = undefined,
+    dailyBaselineHours = undefined,
+    project = null,
+    format = '',
+    download = false,
+  } = {}) {
+    const sp = new URLSearchParams();
+    if (preset) sp.set('preset', String(preset));
+    if (from) sp.set('from', String(from));
+    if (to) sp.set('to', String(to));
+    if (weekStartDay !== undefined && weekStartDay !== null && String(weekStartDay) !== '') {
+      sp.set('weekStartDay', String(weekStartDay));
+    }
+    if (dailyBaselineHours !== undefined && dailyBaselineHours !== null && String(dailyBaselineHours).trim() !== '') {
+      sp.set('dailyBaselineHours', String(dailyBaselineHours).trim());
+    }
+    if (project !== null && project !== undefined && String(project).trim() !== '') {
+      sp.set('project', String(project).trim());
+    }
+    if (format) sp.set('format', String(format));
+    if (download) sp.set('download', '1');
+    const qs = sp.toString();
+    return qs ? `?${qs}` : '';
+  }
+
+  reconcileTimesheetPeriod(opts = {}) {
+    const { signal = undefined, ...params } = opts || {};
+    const qs = this._buildReconcileQuery(params);
+    return this._request(`/timesheet/reconcile${qs}`, { signal });
+  }
+
+  exportTimesheetReport(opts = {}) {
+    const { signal = undefined, ...params } = opts || {};
+    const qs = this._buildReconcileQuery(params);
+    return this._request(`/timesheet/report${qs}`, { signal });
+  }
+
+  buildTimesheetReportDownloadUrl(opts = {}) {
+    const qs = this._buildReconcileQuery({ ...(opts || {}), download: true });
+    return `${this.basePrefix}/timesheet/report${qs}`;
+  }
 }

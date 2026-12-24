@@ -257,6 +257,9 @@ export function renderToolbarStatsDom(wb, metrics = null) {
         timeTrackingEnabled
           ? `<button type="button" class="rm-btn" data-action="open-timesheet-modal">
         待提交工时 (${wb.state.stagedTimesheet.length})
+      </button>
+      <button type="button" class="rm-btn" data-action="open-reconcile-modal">
+        周期对账
       </button>`
           : ''
       }

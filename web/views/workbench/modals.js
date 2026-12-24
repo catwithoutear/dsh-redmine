@@ -1,8 +1,13 @@
 import { escapeHtml } from './helpers.js';
+import { renderReconcileModalMarkup } from './reconcile-modal.js';
 
 export function renderWorkbenchModalMarkup(state) {
   const m = state.activeModal;
   if (!m) return '';
+
+  if (m.type === 'reconcile') {
+    return renderReconcileModalMarkup(m);
+  }
 
   if (m.type === 'missing_fields') {
     return `

@@ -1,4 +1,4 @@
-// TypeScript contract definitions for dsh-redmine (v0.2.6 branch auto-recommend + persistent 2-step safe closeout)
+// TypeScript contract definitions for dsh-redmine (v0.2.7 period timesheet reconcile + weekly report draft export)
 
 export type WorkbenchThemeMode = 'auto' | 'light' | 'dark';
 export type AutoRefreshMinutes = 0 | 1 | 5 | 10 | 15;
@@ -85,6 +85,7 @@ export interface RedminePluginConfig {
     monToThuHours: number;
     fridayHours: number;
     weekendHours: number;
+    weekStartDay?: number;
     quotaOverrides?: Record<string, number>;
   };
 }
@@ -746,6 +747,106 @@ export interface CloseoutLedgerRecordDto {
     error: string | null;
   };
 }
+
+export interface PeriodReconcileResponseDto {
+  summary: {
+    preset: 'this_week' | 'last_week' | 'custom';
+    from: string;
+    to: string;
+    spanDays: number;
+    timezone: string;
+    todayYmd: string;
+    weekStartDay: number;
+    dailyBaselineHours: number | null;
+    userId: number;
+    userName: string;
+    projectFilter: { id: number; ref: string; identifier: string } | null;
+    totalLoggedHours: number;
+    totalQuotaHours: number;
+    totalGapHours: number;
+    totalOvertimeHours: number;
+    entryCount: number;
+    projectCount: number;
+    issueCount: number;
+    missingDaysCount: number;
+    underQuotaDaysCount: number;
+    overQuotaDaysCount: number;
+    anomalyCount: number;
+    pagesFetched: number;
+    readOnly: true;
+  };
+  days: Array<{
+    spentOn: string;
+    weekdayIndex: number;
+    weekdayLabel: string;
+    quotaHours: number;
+    loggedHours: number;
+    gapHours: number;
+    overtimeHours: number;
+    status: 'ok' | 'missing' | 'under' | 'over' | 'off';
+    statusLabelZh: string;
+    anomalies: Array<{ kind: string; severity: string; spentOn: string; message: string }>;
+    entries: Array<{
+      id: number;
+      spentOn: string;
+      projectId: number;
+      projectName: string;
+      issueId: number;
+      issueSubject: string;
+      activityId: number;
+      activityName: string;
+      hours: number;
+      comments: string;
+    }>;
+  }>;
+  byProject: Array<{
+    projectId: number;
+    projectName: string;
+    totalHours: number;
+    entryCount: number;
+    issueCount: number;
+    sharePercent: number;
+  }>;
+  byIssue: Array<{
+    issueId: number;
+    issueSubject: string;
+    projectId: number;
+    projectName: string;
+    statusName: string;
+    statusLabelZh: string;
+    totalHours: number;
+    entryCount: number;
+    activities: string[];
+    dates: string[];
+    commentsSummary: string[];
+  }>;
+  anomalies: Array<{
+    kind: string;
+    severity: string;
+    spentOn: string;
+    message: string;
+  }>;
+}
+
+export interface PeriodReportDraftDto {
+  format: 'markdown' | 'csv' | 'json';
+  filename: string;
+  mimeType: string;
+  content: string;
+  summary: PeriodReconcileResponseDto['summary'];
+}
+
+export declare function shiftCalendarDate(ymd: string, deltaDays: number): string;
+export declare function computeWeekCalendarRange(opts?: {
+  anchorYmd: string;
+  weekStartDay?: number;
+}): { from: string; to: string; weekStartDay: number };
+export declare function escapeCsvCell(val: unknown): string;
+export declare function renderPeriodReportDraft(
+  reconciliation: PeriodReconcileResponseDto,
+  format?: 'markdown' | 'csv' | 'json',
+  options?: { nowIso?: string }
+): PeriodReportDraftDto;
 
 export declare const name: 'dsh-redmine';
 export declare const inject: string[];

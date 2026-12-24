@@ -21,6 +21,12 @@ import {
   toggleDropdownMenu,
   stopDetailResize,
 } from './issue-lifecycle.js';
+import {
+  fetchReconcileDataFlow,
+  fetchReportDraftFlow,
+  copyReportDraftFlow,
+  downloadReportDraftFlow,
+} from './reconcile-modal.js';
 
 export async function handleWorkbenchDelegatedClick(wb, event) {
   const targetEl = event.target?.closest ? event.target.closest('[data-action]') : null;
@@ -509,6 +515,66 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
 
     case 'open-timesheet-modal':
       wb.openTimesheetModal(targetEl);
+      return;
+
+    case 'open-reconcile-modal':
+      wb.openReconcileModal(targetEl);
+      return;
+
+    case 'reconcile-preset': {
+      const m = wb.state.activeModal;
+      if (!m || m.type !== 'reconcile') return;
+      const nextPreset = targetEl.getAttribute('data-preset') || 'this_week';
+      m.preset = nextPreset;
+      if (nextPreset === 'custom') {
+        wb._renderModalRegion();
+        return;
+      }
+      await fetchReconcileDataFlow(wb);
+      return;
+    }
+
+    case 'reconcile-week-start': {
+      const m = wb.state.activeModal;
+      if (!m || m.type !== 'reconcile') return;
+      const ws = Number(targetEl.getAttribute('data-week-start'));
+      if (!Number.isInteger(ws) || ws < 0 || ws > 6) return;
+      m.weekStartDay = ws;
+      await fetchReconcileDataFlow(wb);
+      return;
+    }
+
+    case 'reconcile-apply-query': {
+      await fetchReconcileDataFlow(wb);
+      return;
+    }
+
+    case 'reconcile-tab': {
+      const m = wb.state.activeModal;
+      if (!m || m.type !== 'reconcile') return;
+      const nextTab = targetEl.getAttribute('data-tab') || 'days';
+      m.tab = nextTab;
+      wb._renderModalRegion();
+      if (nextTab === 'draft' && !m.reportDraft && !m.loading && !m.error) {
+        await fetchReportDraftFlow(wb, m.format || 'markdown');
+      }
+      return;
+    }
+
+    case 'reconcile-format': {
+      const m = wb.state.activeModal;
+      if (!m || m.type !== 'reconcile') return;
+      const fmt = targetEl.getAttribute('data-format') || 'markdown';
+      await fetchReportDraftFlow(wb, fmt);
+      return;
+    }
+
+    case 'copy-report-draft':
+      await copyReportDraftFlow(wb);
+      return;
+
+    case 'download-report-draft':
+      downloadReportDraftFlow(wb);
       return;
 
     case 'stage-issue-hour': {
