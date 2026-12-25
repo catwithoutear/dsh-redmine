@@ -72,14 +72,14 @@ export function createSessionIssueStore() {
       });
     try {
       const res = await attempt(curProj?.rev);
-      if (res?.projection) applyProjection(sessionId, res.projection);
+      if (res?.projection) applyProjection(sessionId, res.projection, { force: true });
       return res;
     } catch (err) {
       if (err?.status === 409 && err?.payload?.projection) {
-        applyProjection(sessionId, err.payload.projection);
+        applyProjection(sessionId, err.payload.projection, { force: true });
         if (retryOnConflict) {
           const retryRes = await attempt(err.payload.projection.rev);
-          if (retryRes?.projection) applyProjection(sessionId, retryRes.projection);
+          if (retryRes?.projection) applyProjection(sessionId, retryRes.projection, { force: true });
           return retryRes;
         }
       }

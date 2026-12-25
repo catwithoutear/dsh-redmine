@@ -10,6 +10,7 @@ import { TextileMacroCodec } from './adapters/textile-macro-codec.js';
 import {
   buildSchemasteryConfig,
   isValidApiKeyFormat,
+  migrateConfigV1ToV2,
   normalizePluginConfig,
   resolveHostSchemastery,
   tryReadLiveConfig,
@@ -995,7 +996,8 @@ export async function apply(ctx, rawConfig = {}) {
           typeof scope?.settings?.installSection === 'function' &&
           typeof Config?.toJSON === 'function'
         ) {
-          scope.settings.installSection(ctx.fiber || ctx, name, Config, rawConfig, {
+          const plainBaseEntry = migrateConfigV1ToV2(rawConfig).config;
+          scope.settings.installSection(ctx, name, Config, plainBaseEntry, {
             setSource: (nextGetter) => {
               getRawConfig = typeof nextGetter === 'function' ? nextGetter : () => rawConfig;
             },

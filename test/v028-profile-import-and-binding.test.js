@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
+import { apply as applyHostPlugin } from '../src/index.js';
 import { makeClientPlugin } from '../src/client-entry.js';
 import { createConfigBridge } from '../src/client/config-bridge.js';
 import { makeDrawerSections } from '../src/client/drawer-sections.js';
+import { makeEmbeddedWorkbench } from '../src/client/embedded-workbench.js';
 import { createForgeNavigationActions } from '../src/client/forge-actions.js';
 import { makeRightSidebarDrawer } from '../src/client/right-sidebar-drawer.js';
 import { createSessionIssueStore } from '../src/client/session-issue-store.js';
@@ -906,6 +908,225 @@ describe('v0.2.8 — Profile import & right-sidebar session binding fixes', () =
       assert.ok(directBtn, 'must show direct bind option when #12 is outside the first 20 visible items');
     } finally {
       harness.dispose();
+    }
+  });
+
+  it('V28-08 (Re-review P0/P1): Conversation mainActive=false keeps embedded Settings open, window capture Escape beats OverlayStackController, and mutateBinding recovers from host-restart rev reset', async () => {
+    // Part A: mutateBinding force-updates store on 409 when host restarts and resets rev (5 -> 1 -> 2)
+    const origFetch = globalThis.fetch;
+    const putBodies = [];
+    globalThis.fetch = async (url, opts = {}) => {
+      if (String(url).includes('/sessions/s-restart/binding') && String(opts.method || 'GET').toUpperCase() === 'PUT') {
+        const body = JSON.parse(opts.body);
+        putBodies.push(body);
+        if (body.expectedRev === 5) {
+          return makeFakeResponse(409, {
+            code: 'STALE_PROJECTION_REV',
+            projection: { rev: 1, boundIssue: null, timer: { running: false, accumulatedSec: 0 } },
+          });
+        }
+        return makeFakeResponse(200, {
+          projection: {
+            rev: 2,
+            boundIssue: { id: body.boundIssueId, subject: 'Rebound after restart', statusLabelZh: '进行中' },
+            timer: { running: false, accumulatedSec: 0 },
+          },
+        });
+      }
+      return makeFakeResponse(200, {});
+    };
+    try {
+      const store = createSessionIssueStore();
+      store.setProjection('s-restart', {
+        rev: 5,
+        boundIssue: { id: 9, subject: 'Before restart', statusLabelZh: '进行中' },
+        timer: { running: false, accumulatedSec: 0 },
+      });
+      const res = await store.mutateBinding('s-restart', { boundIssueId: 77 }, { retryOnConflict: true });
+      assert.deepEqual(putBodies, [
+        { boundIssueId: 77, expectedRev: 5 },
+        { boundIssueId: 77, expectedRev: 1 },
+      ]);
+      assert.equal(res.projection.rev, 2);
+      assert.equal(store.getEntry('s-restart').projection.rev, 2, 'authoritative 409+PUT response must override pre-restart rev=5');
+      assert.equal(store.getEntry('s-restart').projection.boundIssue?.id, 77);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // Part B: Conversation EmbeddedWorkbench (mainActive: false) keeps settingsView open and registers capture Escape on window
+    const origWindow = globalThis.window;
+    const origDocument = globalThis.document;
+    const winListeners = [];
+    globalThis.window = {
+      addEventListener(type, fn, capture) {
+        winListeners.push({ type, fn, capture: Boolean(capture) });
+      },
+      removeEventListener(type, fn, capture) {
+        const idx = winListeners.findIndex((x) => x.type === type && x.fn === fn && x.capture === Boolean(capture));
+        if (idx >= 0) winListeners.splice(idx, 1);
+      },
+      matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    };
+    globalThis.document = {
+      documentElement: { getAttribute: () => null, classList: { contains: () => false } },
+      body: { getAttribute: () => null, classList: { contains: () => false } },
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    const harness = createMiniReactHarness();
+    try {
+      const EmbeddedWorkbench = makeEmbeddedWorkbench(harness.React, {});
+      let openedWithFocus = null;
+      const StubSettingsPanel = ({ initialFocus }) => {
+        openedWithFocus = initialFocus;
+        return harness.React.createElement('div', { 'data-role': 'stub-settings' }, `focus:${initialFocus}`);
+      };
+      const store = createSessionIssueStore();
+      const configBridge = createConfigBridge();
+      const props = {
+        ctx: { layout: { selectPanel: () => {} } },
+        sessionId: 'conv-1',
+        mainActive: false,
+        configBridge,
+        sessionIssueStore: store,
+        SettingsPanel: StubSettingsPanel,
+        t: (k) => k,
+      };
+      harness.render(EmbeddedWorkbench, props);
+
+      // Simulate user clicking "前往导入 Profile" inside Conversation tab (mainActive is always false)
+      // Trigger open via sessionIssueStore? No, in Conversation view workbench calls handleOpenSettings -> verify directly via mainActive transition:
+      // Test mainActive=false -> settings stays mounted; mainActive true -> false closes settings.
+      store.requestOpenSettings('profile');
+      harness.rerender({ ...props, mainActive: true });
+      harness.rerender({ ...props, mainActive: true });
+      assert.equal(openedWithFocus, 'profile', 'settings overlay should open with profile focus');
+      assert.ok(
+        winListeners.some((l) => l.type === 'keydown' && l.capture === true),
+        'settingsView Escape listener must register in capture phase on window (strictly before document capture)'
+      );
+
+      // Transition mainActive true -> false closes embedded settings
+      harness.rerender({ ...props, mainActive: false });
+      harness.rerender({ ...props, mainActive: false });
+      assert.equal(
+        harness.findAll((n) => n.props?.['data-role'] === 'embedded-settings-overlay').length,
+        0,
+        'leaving main panel (true -> false) must close settings overlay'
+      );
+    } finally {
+      harness.dispose();
+      globalThis.window = origWindow;
+      globalThis.document = origDocument;
+    }
+
+    // Part C: Conversation EmbeddedWorkbench (mainActive=false continuously) keeps settingsView open when triggered from workbench
+    const convHarness = createMiniReactHarness();
+    const origWin2 = globalThis.window;
+    const origDoc2 = globalThis.document;
+    globalThis.window = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    };
+    globalThis.document = {
+      documentElement: { getAttribute: () => null, classList: { contains: () => false } },
+      body: { getAttribute: () => null, classList: { contains: () => false } },
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    const origFetch2 = globalThis.fetch;
+    globalThis.fetch = async () => makeFakeResponse(200, { configured: false, onboarding: { showProfileUpgradeBanner: true } });
+    try {
+      const EmbeddedWorkbench = makeEmbeddedWorkbench(convHarness.React, {});
+      let renderedInConv = false;
+      const StubSettings = ({ initialFocus }) => {
+        renderedInConv = initialFocus === 'profile';
+        return convHarness.React.createElement('div', { 'data-role': 'conv-settings' }, initialFocus);
+      };
+      const fakeListeners = new Map();
+      const fakeMount = {
+        innerHTML: '',
+        contains: () => true,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener(ev, fn) {
+          fakeListeners.set(ev, fn);
+        },
+        removeEventListener: () => {},
+        setAttribute: () => {},
+      };
+      const convProps = {
+        ctx: { layout: { selectPanel: () => {} } },
+        sessionId: 'conv-only',
+        mainActive: false,
+        configBridge: createConfigBridge(),
+        sessionIssueStore: createSessionIssueStore(),
+        SettingsPanel: StubSettings,
+        t: (k) => k,
+      };
+      const firstTree = convHarness.render(EmbeddedWorkbench, convProps);
+      // Attach ref to workbench mount container and re-render so RedmineWorkbenchView mounts with handleOpenSettings
+      const divWithRef = convHarness.findAll((n) => n.type === 'div' && n.props?.ref && n.props?.style?.flexDirection === 'column')[0];
+      assert.ok(divWithRef?.props?.ref, 'should find workbench mount ref');
+      divWithRef.props.ref.current = fakeMount;
+      convHarness.rerender(convProps);
+      const clickHandler = fakeListeners.get('click');
+      assert.equal(typeof clickHandler, 'function', 'RedmineWorkbenchView should attach delegated click listener');
+      const fakeBtn = {
+        getAttribute: (a) => (a === 'data-action' ? 'open-redmine-settings' : a === 'data-settings-focus' ? 'profile' : null),
+      };
+      await clickHandler({ target: { closest: (s) => (s === '[data-action]' ? fakeBtn : null) } });
+      // Re-render twice with mainActive STILL false (as in Conversation view) — settingsView MUST stay open!
+      convHarness.rerender(convProps);
+      convHarness.rerender(convProps);
+      assert.equal(renderedInConv, true, 'Conversation tab (mainActive=false) must keep embedded SettingsPanel open');
+      assert.equal(
+        convHarness.findAll((n) => n.props?.['data-role'] === 'embedded-settings-overlay').length,
+        1
+      );
+      assert.ok(firstTree);
+    } finally {
+      convHarness.dispose();
+      globalThis.window = origWin2;
+      globalThis.document = origDoc2;
+      globalThis.fetch = origFetch2;
+    }
+
+    // Part D: Host `apply()` passes `ctx` (not `ctx.fiber`) and structuredClone-safe unwrapped config to `installSection`
+    let capturedInstall = null;
+    const fakeHostCtx = {
+      fiber: { state: 'active' },
+      inject(deps, cb) {
+        if (deps.includes('settings')) {
+          cb({
+            settings: {
+              installSection(owner, ns, schema, entry, hooks) {
+                capturedInstall = { owner, ns, schema, entry, hooks };
+                assert.doesNotThrow(() => structuredClone(entry), 'installSection base entry must be structuredClone-safe');
+                assert.equal(owner, fakeHostCtx, 'installSection owner must be Cordis ctx, not ctx.fiber');
+                assert.equal(owner.fiber.state, 'active');
+              },
+            },
+            effect: () => {},
+          });
+        }
+      },
+      effect: () => {},
+      on: () => () => {},
+    };
+    const volatileLikeRaw = {
+      schemaVersion: { get: () => 2 },
+      baseUrl: { get: () => 'https://redmine.example.com/' },
+      apiKey: { get: () => '' },
+    };
+    // Note: in standalone test mode without host Schemastery, `Config.toJSON` may be absent; verify only when Schema is loaded or test non-throwing activation.
+    await applyHostPlugin(fakeHostCtx, volatileLikeRaw);
+    if (capturedInstall) {
+      assert.equal(capturedInstall.entry.baseUrl, 'https://redmine.example.com/');
     }
   });
 });

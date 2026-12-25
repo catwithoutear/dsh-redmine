@@ -82,11 +82,9 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
 
     const configVersionKey = React.useMemo(() => {
       const v = configSnap?.value;
-      const rev = configSnap?.revision ?? '';
-      if (!v || typeof v !== 'object') return `rev:${saveRevision}:${rev}`;
+      if (!v || typeof v !== 'object') return `rev:${saveRevision}`;
       return JSON.stringify([
         saveRevision,
-        rev,
         v.baseUrl || '',
         Boolean(v.apiKey),
         v.defaultProjectId || 0,
@@ -223,11 +221,14 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
       }
     }, [mainActive, pendingSettingsRequest, SettingsPanel, sessionIssueStore]);
 
-    // Dismiss embedded settings overlay when leaving the main panel so it never intercepts background keys
+    // Dismiss embedded settings overlay only on a true -> false mainActive transition
+    // (never in Conversation view where mainActive is always false).
+    const prevMainActiveRef = React.useRef(mainActive);
     React.useEffect(() => {
-      if (mainActive === false && settingsView) {
+      if (prevMainActiveRef.current === true && mainActive === false && settingsView) {
         setSettingsView(null);
       }
+      prevMainActiveRef.current = mainActive;
     }, [mainActive, settingsView]);
 
     const workbenchTargetIssue = React.useSyncExternalStore(
@@ -305,6 +306,7 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
         if (!isFrameVisible() || hasExternalModal()) return;
         if (settingsView) {
           event.preventDefault();
+          if (typeof event.stopPropagation === 'function') event.stopPropagation();
           if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
           setSettingsView(null);
           return;
@@ -317,10 +319,11 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
           ctx.layout.selectPanel(null);
         }
       };
-      // Capture on document while settingsView is open so it fires before hidden OverlayStackController capture listener
-      if (settingsView && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-        document.addEventListener('keydown', onKey, true);
-        return () => document.removeEventListener('keydown', onKey, true);
+      // Capture on `window` while settingsView is open so it executes strictly before `document` capture
+      // listeners like hidden OverlayStackController regardless of registration order.
+      if (settingsView) {
+        window.addEventListener('keydown', onKey, true);
+        return () => window.removeEventListener('keydown', onKey, true);
       }
       window.addEventListener('keydown', onKey);
       return () => window.removeEventListener('keydown', onKey);
