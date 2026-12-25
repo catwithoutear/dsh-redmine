@@ -404,6 +404,20 @@ export class RedmineProjectionService {
       this._throwStaleRev(proj);
     }
 
+    if (boundIssueId === undefined && timerAction === undefined) {
+      throw new DomainValidationError('更新会话绑定必须指定 boundIssueId 或 timerAction', {
+        statusCode: 400,
+        code: 'INVALID_PARAMS',
+      });
+    }
+
+    if (timerAction !== undefined && timerAction !== 'start' && timerAction !== 'pause' && timerAction !== 'reset') {
+      throw new DomainValidationError(`非法计时器动作: ${String(timerAction)}`, {
+        statusCode: 400,
+        code: 'INVALID_PARAMS',
+      });
+    }
+
     const nowMs = this.nowFn();
     const nextTimer = { ...proj.timer };
     let nextBoundIssue = proj.boundIssue ? { ...proj.boundIssue } : null;

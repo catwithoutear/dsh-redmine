@@ -2,6 +2,27 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.2.8] - 2026-12-25
+
+### New features
+- **Embedded In-Panel Settings & Direct JSON File Import (`src/client/embedded-workbench.js`, `src/client/settings-profile-card.js`)**:
+  - Clicking **「前往导入 Profile」**, **「检查 Profile 设置」**, or **「配置 Profile」** from the Workbench banner or right-sidebar drawer now opens the plugin Settings panel inline inside the Redmine workbench with `"profile"` focus, auto-expanding and scrolling directly to the Profile import card (with Escape and **「返回 Redmine 工作台」** navigation).
+  - Added local file picker (**「选择 JSON 文件」**) alongside paste import, accepting both bare `schemaVersion: 2` Profile JSON (`--emit-profile`) and full probe reports (`{ suggestedProfile: ... }`).
+  - Added direct numeric issue-ID binding in `DrawerIssuePicker` (`#12345` or `12345`) when the target issue is not in the currently assigned list.
+
+### Fixed bugs
+- **Fixed "前往导入 Profile" click no-op and settings write-rejection handling on DSH `0.3.x` (`src/client-entry.js`, `src/client/config-bridge.js`, `src/client/forge-actions.js`, `src/client/settings-panel.js`, `src/client/settings-profile-card.js`, `src/index.js`)**:
+  - **Symptom**: On DSH `0.3.x` Desktop/Web (`0.3.0-rc.4`), clicking **「前往导入 Profile」** had no visible effect because `SettingsRoot` holds dialog state privately and `ctx.layout.selectPanel('settings')` is a no-op; additionally, `ConfigFormController.mutate()` returns `false` (and `SettingsScopeController.mutate()` resolves after calling `recover()`) without throwing on server validation rejection.
+  - **Fix**: Routed all Settings/Profile triggers into the embedded in-panel `SettingsPanel` (with capture-phase `Escape` handling isolated to the visible frame); added dual-host settings support (`configForms` on DSH `0.3.0-rc.4` + `settingsScope` with `installSection` & `scope.dispose()` cleanup, selecting the best available candidate by `ready > loading > unavailable` without shadowing); batched writes via atomic `configBridge.applyOps()` propagating `false` rejections; and verified post-write field/subset persistence across Profile import/reset, Settings save, Context card, and project selection.
+- **Fixed right-sidebar drawer issue binding, unbinding, and timer toggle silently failing to persist (`src/client/right-sidebar-drawer.js`, `src/client/session-issue-store.js`, `src/projections.js`, `src/client/embedded-workbench.js`, `web/views/companion-bar.js`)**:
+  - **Symptom**: Selecting an issue in the right-sidebar drawer closed the picker and displayed `"已绑定单据 #..."` without actually binding the issue; unbind and timer toggle similarly had no effect. The drawer sent `{ action: 'bind_issue', issueId }` / `{ action: 'unbind_issue' }` / `{ action: 'start_timer' | 'pause_timer' }` while `RedmineProjectionService.updateBinding()` expected `{ boundIssueId, timerAction }` and returned HTTP `200` on empty/unknown mutations.
+  - **Fix**: Updated `RedmineIssueDrawer` + `sessionIssueStore.mutateBinding()` to send canonical `{ boundIssueId, expectedRev }`, `{ boundIssueId: null, expectedRev }`, and `{ timerAction, expectedRev }` payloads (fetching `projection.rev`, single-flight locking, gating local state on active `sessionId`, retrying once on `409` for bind/unbind only, and verifying `res.projection.boundIssue.id === numId`); hardened `RedmineProjectionService.updateBinding()` to reject empty mutations and invalid `timerAction` values with `400 INVALID_PARAMS`; added monotonic `rev` guards to `refresh()`/`setProjection()`; and synced drawer mutations (including status transitions and unbind `timeTracking` restoration) back into `RedmineCompanionBar.syncExternalProjection()`.
+
+### Other changes and upgrade steps
+- Rebuilt zero-dependency DSH client bundle (`client.js`, `"dependencies": {}` preserved) and added `test/v028-profile-import-and-binding.test.js` (`V28-01`–`V28-08`) covering empty/invalid `timerAction` rejection, drawer bind/unbind/timer payloads & cross-session safety, dual `configForms` / `settingsScope` availability fallback & `mutate() === false` propagation, Host `installSection` plain base cloning, same-name Profile overwrite silent-rejection detection, `EmbeddedWorkbench` Conversation tab + window capture Escape isolation, and `CompanionBar.syncExternalProjection` status/rev/timeTracking sync.
+- Concrete upgrade command:
+  已在 DSH 发现页接入 `https://raw.githubusercontent.com/catwithoutear/dsh-plugins/main/index.json` 的用户可直接在插件设置页点击「检查更新 → 立即升级」；本地包用户可执行 `dsh plugin --profile web add ./dsh-redmine-0.2.8.tgz`（或通过 DSH 桌面端插件管理界面安装）。
+
 ## [0.2.7] - 2026-12-24
 
 ### New features

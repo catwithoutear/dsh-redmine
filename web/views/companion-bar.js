@@ -66,6 +66,11 @@ export class RedmineCompanionBar {
 
   async refresh() {
     const { projection } = await this.api.getSessionBinding(this.sessionId);
+    const curRev = Number(this.projection?.rev || 0);
+    const nextRev = Number(projection?.rev || 0);
+    if (nextRev > 0 && curRev > 0 && nextRev < curRev) {
+      return;
+    }
     this._applyProjection(projection);
     if (!projection?.boundIssue && !this._recommendFetched) {
       void this.loadBranchRecommendation();
@@ -128,7 +133,7 @@ export class RedmineCompanionBar {
     }
   }
 
-  _applyProjection(proj) {
+  _applyProjection(proj, { emitChange = true } = {}) {
     const wasBound = Boolean(this.projection?.boundIssue);
     const nowBound = Boolean(proj?.boundIssue);
     this.projection = proj;
@@ -141,7 +146,7 @@ export class RedmineCompanionBar {
       this._dismissedBranch = '';
       void this.loadBranchRecommendation();
     }
-    if (this.onProjectionChange) {
+    if (emitChange && this.onProjectionChange) {
       try {
         this.onProjectionChange(proj);
       } catch {
@@ -149,6 +154,39 @@ export class RedmineCompanionBar {
       }
     }
     this.render();
+  }
+
+  /**
+   * Synchronizes an external projection update (e.g. from the right-sidebar drawer) without re-emitting
+   * `onProjectionChange` to avoid feedback loops.
+   */
+  syncExternalProjection(proj, { fallbackTimeTracking } = {}) {
+    if (this._disposed || !proj || typeof proj !== 'object') return;
+    const curRev = Number(this.projection?.rev || 0);
+    const nextRev = Number(proj.rev || 0);
+    if (nextRev > 0 && curRev > 0 && nextRev < curRev) return;
+
+    const curBound = this.projection?.boundIssue || null;
+    const nextBound = proj.boundIssue || null;
+    const nextTimeTracking =
+      nextBound && typeof nextBound.timeTracking === 'boolean'
+        ? nextBound.timeTracking
+        : !nextBound && typeof fallbackTimeTracking === 'boolean'
+          ? fallbackTimeTracking
+          : this.timeTrackingEnabled;
+
+    const unchanged =
+      nextRev === curRev &&
+      Number(curBound?.id || 0) === Number(nextBound?.id || 0) &&
+      String(curBound?.statusLabelZh || '') === String(nextBound?.statusLabelZh || '') &&
+      String(curBound?.statusName || '') === String(nextBound?.statusName || '') &&
+      Boolean(this.projection?.timer?.running) === Boolean(proj?.timer?.running) &&
+      Number(this.projection?.timer?.accumulatedSec || 0) === Number(proj?.timer?.accumulatedSec || 0) &&
+      this.timeTrackingEnabled === nextTimeTracking;
+    if (unchanged) return;
+
+    this.timeTrackingEnabled = nextTimeTracking;
+    this._applyProjection(proj, { emitChange: false });
   }
 
   _getLiveElapsedSec() {

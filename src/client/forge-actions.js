@@ -9,17 +9,28 @@ import {
 } from './constants.js';
 
 export function createForgeNavigationActions({ ctx, sidebarRightRef, sessionIssueStore }) {
-  const openSettingsSection = () => {
-    if (typeof ctx?.settings?.open === 'function') {
-      ctx.settings.open(SETTINGS_NS);
+  const openSettingsSection = (opts = {}) => {
+    const focus = typeof opts === 'string' && opts ? opts : typeof opts?.focus === 'string' && opts.focus ? opts.focus : 'general';
+    // Safely probe optional `settings` service via `ctx.get('settings')` (never raw `ctx.settings` in Cordis v4)
+    let settingsSvc = null;
+    try {
+      settingsSvc = typeof ctx?.get === 'function' ? ctx.get('settings') : null;
+    } catch {
+      settingsSvc = null;
+    }
+    if (typeof settingsSvc?.open === 'function') {
+      settingsSvc.open(SETTINGS_NS);
       return;
     }
     if (typeof ctx?.layout?.openSettings === 'function') {
       ctx.layout.openSettings(SETTINGS_NS);
       return;
     }
+    // DSH 0.3.x: SettingsRoot dialog state is private to ui-settings-general;
+    // open our embedded SettingsPanel inside the Redmine workbench main panel instead.
+    sessionIssueStore?.requestOpenSettings?.(focus);
     if (typeof ctx?.layout?.selectPanel === 'function') {
-      ctx.layout.selectPanel('settings');
+      ctx.layout.selectPanel('dsh-redmine');
     }
   };
 

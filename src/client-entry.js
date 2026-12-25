@@ -67,8 +67,24 @@ export function makeClientPlugin(React) {
       const sessionIssueStore = createSessionIssueStore();
       const sidebarRightRef = { service: null, tabs: null };
 
+      ctx.inject(['settingsScope'], (child) => {
+        child.effect(() => {
+          const scope = child.settingsScope.bind({
+            namespace: SETTINGS_NS,
+            decode: (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {}),
+          });
+          const disconnect = configBridge.connect(scope, { priority: 2 });
+          return () => {
+            disconnect();
+            if (typeof scope?.dispose === 'function') {
+              void scope.dispose();
+            }
+          };
+        });
+      });
+
       ctx.inject(['configForms'], (child) => {
-        child.effect(() => configBridge.connect(child.configForms.get(SETTINGS_NS)));
+        child.effect(() => configBridge.connect(child.configForms.get(SETTINGS_NS), { priority: 1 }));
       });
 
       ctx.inject(['sidebarRight', 'sidebarRightTabs'], (srChild) => {
@@ -248,6 +264,8 @@ export function makeClientPlugin(React) {
           configBridge,
           activityMonitor,
           sessionIssueStore,
+          SettingsPanel,
+          t,
           onOpenSettings: openSettingsSection,
           onOpenForgeMr: openForgeMr,
         });
@@ -261,6 +279,8 @@ export function makeClientPlugin(React) {
           configBridge,
           activityMonitor,
           sessionIssueStore,
+          SettingsPanel,
+          t,
           onOpenSettings: openSettingsSection,
           onOpenForgeMr: openForgeMr,
         });

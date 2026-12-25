@@ -302,7 +302,7 @@ export function renderBannerDom(wb) {
         }
         ${
           wb.onOpenSettings
-            ? '<button type="button" class="rm-btn" style="margin-left: 8px" data-action="open-redmine-settings">检查 Profile 设置</button>'
+            ? '<button type="button" class="rm-btn" style="margin-left: 8px" data-action="open-redmine-settings" data-settings-focus="profile">检查 Profile 设置</button>'
             : ''
         }
       </div>`
@@ -315,7 +315,7 @@ export function renderBannerDom(wb) {
         <span>当前正以标准 Redmine 模式运行；如需启用团队自定义字段、分支检查或公共工时预设，可运行探针生成并导入自定义 Profile。</span>
         ${
           wb.onOpenSettings
-            ? '<button type="button" class="rm-btn" style="margin-left: 8px" data-action="open-redmine-settings">前往导入 Profile</button>'
+            ? '<button type="button" class="rm-btn" style="margin-left: 8px" data-action="open-redmine-settings" data-settings-focus="profile">前往导入 Profile</button>'
             : ''
         }
         <button type="button" class="rm-btn" style="margin-left: 8px" data-action="dismiss-onboarding-banner">知道了</button>

@@ -102,7 +102,7 @@ npm test
 npm pack --ignore-scripts
 
 # 3. 通过 DSH 插件管理安装至 web profile（不要手工修改 ~/.dsh 配置）
-dsh plugin --profile web add ./dsh-redmine-0.2.7.tgz
+dsh plugin --profile web add ./dsh-redmine-0.2.8.tgz
 ```
 
 ### 配置项（Config `schemaVersion: 2`）

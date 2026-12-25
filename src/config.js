@@ -61,6 +61,22 @@ export function unwrapVolatile(value) {
 }
 
 /**
+ * Extracts a `structuredClone`-safe plain base config object from `rawConfig` (unwrapping Cordis `Volatile` cells
+ * and stripping legacy empty `textFormatting: ""` so Schemastery union defaults apply cleanly in `installSection`).
+ */
+export function extractPlainBaseConfig(rawConfig) {
+  const unwrapped = {};
+  if (rawConfig && typeof rawConfig === 'object') {
+    for (const [k, v] of Object.entries(rawConfig)) {
+      const val = unwrapVolatile(v);
+      if (val !== undefined) unwrapped[k] = val;
+    }
+  }
+  if (unwrapped.textFormatting === '') delete unwrapped.textFormatting;
+  return structuredClone(unwrapped);
+}
+
+/**
  * Pure read-time migrator converting v1 (or unversioned v0.2.0) persisted config objects
  * into canonical v2 shape without clearing existing `baseUrl`, credentials, or quotas.
  */
