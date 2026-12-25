@@ -9,8 +9,8 @@ import { RedmineClient } from './adapters/redmine-client.js';
 import { TextileMacroCodec } from './adapters/textile-macro-codec.js';
 import {
   buildSchemasteryConfig,
+  extractPlainBaseConfig,
   isValidApiKeyFormat,
-  migrateConfigV1ToV2,
   normalizePluginConfig,
   resolveHostSchemastery,
   tryReadLiveConfig,
@@ -996,7 +996,7 @@ export async function apply(ctx, rawConfig = {}) {
           typeof scope?.settings?.installSection === 'function' &&
           typeof Config?.toJSON === 'function'
         ) {
-          const plainBaseEntry = migrateConfigV1ToV2(rawConfig).config;
+          const plainBaseEntry = extractPlainBaseConfig(rawConfig);
           scope.settings.installSection(ctx, name, Config, plainBaseEntry, {
             setSource: (nextGetter) => {
               getRawConfig = typeof nextGetter === 'function' ? nextGetter : () => rawConfig;

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
+import { extractPlainBaseConfig } from '../src/config.js';
 import { apply as applyHostPlugin } from '../src/index.js';
 import { makeClientPlugin } from '../src/client-entry.js';
 import { createConfigBridge } from '../src/client/config-bridge.js';
@@ -1096,7 +1097,20 @@ describe('v0.2.8 — Profile import & right-sidebar session binding fixes', () =
       globalThis.fetch = origFetch2;
     }
 
-    // Part D: Host `apply()` passes `ctx` (not `ctx.fiber`) and structuredClone-safe unwrapped config to `installSection`
+    // Part D: `extractPlainBaseConfig` unwraps Volatile cells, omits empty `textFormatting: ''`, and is structuredClone-safe
+    const volatileLikeRaw = {
+      schemaVersion: { get: () => 2 },
+      baseUrl: { get: () => 'https://redmine.example.com/' },
+      textFormatting: { get: () => '' },
+      apiKey: { get: () => '' },
+    };
+    const plainBase = extractPlainBaseConfig(volatileLikeRaw);
+    assert.doesNotThrow(() => structuredClone(plainBase));
+    assert.equal(plainBase.baseUrl, 'https://redmine.example.com/');
+    assert.equal('textFormatting' in plainBase, false, 'empty textFormatting must be stripped so Schemastery union default applies');
+    assert.deepEqual(extractPlainBaseConfig({}), {});
+
+    // Host `apply()` passes `ctx` (not `ctx.fiber`) and plainBaseEntry to `installSection`
     let capturedInstall = null;
     const fakeHostCtx = {
       fiber: { state: 'active' },
@@ -1109,6 +1123,7 @@ describe('v0.2.8 — Profile import & right-sidebar session binding fixes', () =
                 assert.doesNotThrow(() => structuredClone(entry), 'installSection base entry must be structuredClone-safe');
                 assert.equal(owner, fakeHostCtx, 'installSection owner must be Cordis ctx, not ctx.fiber');
                 assert.equal(owner.fiber.state, 'active');
+                assert.equal('textFormatting' in entry, false);
               },
             },
             effect: () => {},
@@ -1118,12 +1133,6 @@ describe('v0.2.8 — Profile import & right-sidebar session binding fixes', () =
       effect: () => {},
       on: () => () => {},
     };
-    const volatileLikeRaw = {
-      schemaVersion: { get: () => 2 },
-      baseUrl: { get: () => 'https://redmine.example.com/' },
-      apiKey: { get: () => '' },
-    };
-    // Note: in standalone test mode without host Schemastery, `Config.toJSON` may be absent; verify only when Schema is loaded or test non-throwing activation.
     await applyHostPlugin(fakeHostCtx, volatileLikeRaw);
     if (capturedInstall) {
       assert.equal(capturedInstall.entry.baseUrl, 'https://redmine.example.com/');
