@@ -22,10 +22,12 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
     SettingsPanel,
     t,
   }) {
+    const frameRef = React.useRef(null);
     const companionRef = React.useRef(null);
     const companionInstanceRef = React.useRef(null);
     const workbenchRef = React.useRef(null);
     const wbInstanceRef = React.useRef(null);
+    const localFocusNonceRef = React.useRef(0);
     const [settingsView, setSettingsView] = React.useState(null);
     const configSnap = React.useSyncExternalStore(
       configBridge ? configBridge.subscribe : () => () => {},
@@ -43,9 +45,16 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
       sessionIssueStore ? sessionIssueStore.subscribe : () => () => {},
       () => (sessionIssueStore && sessionId ? sessionIssueStore.getEntry(sessionId) : null)
     );
-    const pendingSettingsFocus = React.useSyncExternalStore(
+    const pendingSettingsRequest = React.useSyncExternalStore(
       sessionIssueStore ? sessionIssueStore.subscribe : () => () => {},
-      () => (sessionIssueStore ? sessionIssueStore.getPendingSettingsFocus() : null)
+      () =>
+        sessionIssueStore
+          ? typeof sessionIssueStore.getPendingSettingsRequest === 'function'
+            ? sessionIssueStore.getPendingSettingsRequest()
+            : sessionIssueStore.getPendingSettingsFocus()
+              ? { focus: sessionIssueStore.getPendingSettingsFocus(), nonce: 0 }
+              : null
+          : null
     );
     const configuredTheme = normalizeClientThemeMode(configSnap?.value?.theme);
     const effectiveTheme = resolveEffectiveTheme(configuredTheme);
@@ -55,29 +64,36 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
 
     const handleOpenSettings = React.useCallback(
       (opts = {}) => {
-        const focus = typeof opts === 'string' ? opts : opts?.focus || 'general';
+        const focus =
+          typeof opts === 'string' && opts
+            ? opts
+            : typeof opts?.focus === 'string' && opts.focus
+              ? opts.focus
+              : 'general';
         if (SettingsPanel) {
-          setSettingsView({ focus });
+          localFocusNonceRef.current += 1;
+          setSettingsView({ focus, nonce: localFocusNonceRef.current });
           return;
         }
-        onOpenSettings?.(opts);
+        onOpenSettings?.({ focus });
       },
       [SettingsPanel, onOpenSettings]
     );
 
     const configVersionKey = React.useMemo(() => {
       const v = configSnap?.value;
-      if (!v || typeof v !== 'object') return `rev:${saveRevision}`;
+      const rev = configSnap?.revision ?? '';
+      if (!v || typeof v !== 'object') return `rev:${saveRevision}:${rev}`;
       return JSON.stringify([
         saveRevision,
+        rev,
         v.baseUrl || '',
         Boolean(v.apiKey),
         v.defaultProjectId || 0,
         v.defaultProjectKey || '',
         v.textFormatting || 'auto',
         v.timezone || '',
-        v.profile?.name || '',
-        v.profile?.instanceBaseUrl || '',
+        v.profile ? JSON.stringify(v.profile) : '',
         v.allowInsecureTls || false,
         v.krokiBaseUrl || '',
       ]);
@@ -109,19 +125,29 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
         onSelectProject: async ({ id, identifier }) => {
           const form = configBridge?.getForm?.();
           const curSnap = configBridge?.getSnapshot?.();
-          if (!form || curSnap?.writable === false || curSnap?.status === 'unavailable') {
+          if (
+            !form ||
+            curSnap?.writable === false ||
+            curSnap?.status === 'unavailable' ||
+            curSnap?.status === 'loading'
+          ) {
             throw new Error('当前宿主未提供可写配置表单，请手动在设置页填写项目 ID');
           }
-          await configBridge.applyOps([
+          const applied = await configBridge.applyOps([
             { op: 'set', path: ['schemaVersion'], value: 2 },
             { op: 'set', path: ['defaultProjectId'], value: Number(id) },
             { op: 'set', path: ['defaultProjectKey'], value: String(identifier || '') },
           ]);
-          configBridge.notifySaved();
           const savedVal = configBridge.getSnapshot?.()?.value;
-          if (savedVal && typeof savedVal === 'object' && Number(savedVal.defaultProjectId ?? 0) !== Number(id)) {
+          if (
+            applied === false ||
+            !savedVal ||
+            typeof savedVal !== 'object' ||
+            Number(savedVal.defaultProjectId ?? 0) !== Number(id)
+          ) {
             throw new Error('保存默认项目未生效：宿主配置拒绝了本次写入，请检查权限后重试');
           }
+          configBridge.notifySaved();
         },
         onOpenForgeMr,
         onOwnIssueMutation: (issueId, updatedOnUtc) => activityMonitor?.recordOwnMutation(issueId, updatedOnUtc),
@@ -174,22 +200,35 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
       };
     }, [sessionId, handleOpenSettings, onOpenForgeMr, sessionIssueStore]);
 
-    // Sync external binding/timer mutations (e.g. from right-sidebar drawer) back into CompanionBar
+    // Sync external binding/timer/status mutations (e.g. from right-sidebar drawer) back into CompanionBar
     React.useEffect(() => {
       const proj = sessionStoreEntry?.projection;
       const comp = companionInstanceRef.current;
       if (proj && comp && typeof comp.syncExternalProjection === 'function') {
-        comp.syncExternalProjection(proj);
+        comp.syncExternalProjection(proj, {
+          fallbackTimeTracking: wbInstanceRef.current?.state?.bootstrap?.capabilities?.timeTracking,
+        });
       }
     }, [sessionStoreEntry?.projection]);
 
     // Open embedded SettingsPanel when requested from right-sidebar drawer
     React.useEffect(() => {
-      if (mainActive && pendingSettingsFocus && SettingsPanel) {
-        setSettingsView({ focus: pendingSettingsFocus });
+      if (mainActive && pendingSettingsRequest && SettingsPanel) {
+        localFocusNonceRef.current += 1;
+        setSettingsView({
+          focus: pendingSettingsRequest.focus || 'general',
+          nonce: pendingSettingsRequest.nonce || localFocusNonceRef.current,
+        });
         sessionIssueStore?.clearPendingSettingsFocus?.();
       }
-    }, [mainActive, pendingSettingsFocus, SettingsPanel, sessionIssueStore]);
+    }, [mainActive, pendingSettingsRequest, SettingsPanel, sessionIssueStore]);
+
+    // Dismiss embedded settings overlay when leaving the main panel so it never intercepts background keys
+    React.useEffect(() => {
+      if (mainActive === false && settingsView) {
+        setSettingsView(null);
+      }
+    }, [mainActive, settingsView]);
 
     const workbenchTargetIssue = React.useSyncExternalStore(
       sessionIssueStore ? sessionIssueStore.subscribe : () => () => {},
@@ -245,12 +284,28 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
 
     React.useEffect(() => {
       if (!mainActive && !settingsView) return undefined;
+      const isFrameVisible = () => {
+        const el = frameRef.current;
+        if (!el) return false;
+        if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
+        return true;
+      };
+      const hasExternalModal = () => {
+        if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false;
+        const el = frameRef.current;
+        for (const dlg of document.querySelectorAll('[role="dialog"][aria-modal="true"]')) {
+          if (!el || !el.contains(dlg)) return true;
+        }
+        return false;
+      };
       const onKey = (event) => {
         if (event.key !== 'Escape' || event.defaultPrevented) return;
         const target = event.target;
         if (target?.isContentEditable || ['INPUT', 'TEXTAREA'].includes(target?.tagName)) return;
+        if (!isFrameVisible() || hasExternalModal()) return;
         if (settingsView) {
           event.preventDefault();
+          if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
           setSettingsView(null);
           return;
         }
@@ -262,6 +317,11 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
           ctx.layout.selectPanel(null);
         }
       };
+      // Capture on document while settingsView is open so it fires before hidden OverlayStackController capture listener
+      if (settingsView && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('keydown', onKey, true);
+        return () => document.removeEventListener('keydown', onKey, true);
+      }
       window.addEventListener('keydown', onKey);
       return () => window.removeEventListener('keydown', onKey);
     }, [ctx, mainActive, settingsView]);
@@ -269,6 +329,7 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
     return h(
       'div',
       {
+        ref: frameRef,
         className: 'rm-dsh-host-frame',
         'data-theme': effectiveTheme,
         'data-theme-override': isThemeOverride ? 'true' : undefined,
@@ -314,6 +375,7 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
                 configBridge,
                 t: t || ((k) => k),
                 initialFocus: settingsView.focus,
+                focusNonce: settingsView.nonce || 0,
                 onClose: () => setSettingsView(null),
               })
             )

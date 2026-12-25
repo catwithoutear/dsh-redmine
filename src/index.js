@@ -590,6 +590,7 @@ export async function apply(ctx, rawConfig = {}) {
 
   let isDisposed = false;
   let injectedCredentialsService = null;
+  let getRawConfig = () => rawConfig;
   const pluginVersion = readLocalPluginVersion();
   const credentialState = {
     available: false,
@@ -602,7 +603,7 @@ export async function apply(ctx, rawConfig = {}) {
 
   const getCredentialService = () => injectedCredentialsService || readOptionalService(ctx, 'credentials');
   const getActiveSecrets = () =>
-    [credentialState.recordKey, credentialState.refKey, unwrapVolatile(rawConfig?.apiKey), process.env.REDMINE_API_KEY]
+    [credentialState.recordKey, credentialState.refKey, unwrapVolatile(getRawConfig()?.apiKey), process.env.REDMINE_API_KEY]
       .flatMap((s) => (typeof s === 'string' && s.trim().length > 0 ? [s, s.trim()] : []));
 
   const syncCredentialsFromHost = async ({ allowAutoMigrate = false } = {}) => {
@@ -637,7 +638,7 @@ export async function apply(ctx, rawConfig = {}) {
 
     // One-time silent migration of legacy volatile config apiKey into `~/.dsh/.credentials.yaml`
     if (allowAutoMigrate && credentialState.writable && !credentialState.hasStoredRecord) {
-      const legacyVal = unwrapVolatile(rawConfig?.apiKey);
+      const legacyVal = unwrapVolatile(getRawConfig()?.apiKey);
       const legacyKey = typeof legacyVal === 'string' ? legacyVal.trim() : '';
       if (isValidApiKeyFormat(legacyKey)) {
         try {
@@ -674,8 +675,9 @@ export async function apply(ctx, rawConfig = {}) {
   let liveDefaultGitlabRepoUrl = '';
 
   const getContextInjectionConfig = () => {
-    const rawEnabled = unwrapVolatile(rawConfig?.contextInjectionEnabled);
-    const rawMax = unwrapVolatile(rawConfig?.contextInjectionMaxBytes);
+    const cfg = getRawConfig();
+    const rawEnabled = unwrapVolatile(cfg?.contextInjectionEnabled);
+    const rawMax = unwrapVolatile(cfg?.contextInjectionMaxBytes);
     const enabled =
       rawEnabled === undefined ? liveContextInjectionEnabled : Boolean(rawEnabled);
     const maxBytes =
@@ -721,7 +723,7 @@ export async function apply(ctx, rawConfig = {}) {
       await creds.modifyRecord(CREDENTIAL_RECORD_KEY, async () => ({ kind: 'api-key', key: trimmed }));
       await syncCredentialsFromHost({ allowAutoMigrate: false });
       ensureLiveRuntime();
-      const live = tryReadLiveConfig(rawConfig, { resolvedCredential: credentialState });
+      const live = tryReadLiveConfig(getRawConfig(), { resolvedCredential: credentialState });
       return {
         saved: true,
         pluginVersion,
@@ -736,7 +738,7 @@ export async function apply(ctx, rawConfig = {}) {
       }
       await syncCredentialsFromHost({ allowAutoMigrate: false });
       ensureLiveRuntime();
-      const live = tryReadLiveConfig(rawConfig, { resolvedCredential: credentialState });
+      const live = tryReadLiveConfig(getRawConfig(), { resolvedCredential: credentialState });
       return {
         cleared: true,
         pluginVersion,
@@ -748,7 +750,7 @@ export async function apply(ctx, rawConfig = {}) {
       if (!credentialState.available && getCredentialService()) {
         await syncCredentialsFromHost({ allowAutoMigrate: false });
       }
-      const live = tryReadLiveConfig(rawConfig, { resolvedCredential: credentialState });
+      const live = tryReadLiveConfig(getRawConfig(), { resolvedCredential: credentialState });
       return {
         pluginVersion,
         configured: Boolean(live.ok && live.configured),
@@ -787,7 +789,7 @@ export async function apply(ctx, rawConfig = {}) {
       if (activeRuntime) {
         return { reloaded: true, ...activeRuntime.guardrails.getProfileStatus() };
       }
-      const live = tryReadLiveConfig(rawConfig, {
+      const live = tryReadLiveConfig(getRawConfig(), {
         resolvedCredential: credentialState,
         envProfileState: cachedEnvProfileState,
       });
@@ -818,7 +820,7 @@ export async function apply(ctx, rawConfig = {}) {
       }
       return { runtime: null, live: { ok: false, configured: false, error: '插件已卸载' } };
     }
-    const live = tryReadLiveConfig(rawConfig, {
+    const live = tryReadLiveConfig(getRawConfig(), {
       resolvedCredential: credentialState,
       envProfileState: cachedEnvProfileState,
     });
@@ -867,7 +869,7 @@ export async function apply(ctx, rawConfig = {}) {
     securityGuard,
     projections: sharedProjections,
     getLiveState: () =>
-      tryReadLiveConfig(rawConfig, {
+      tryReadLiveConfig(getRawConfig(), {
         resolvedCredential: credentialState,
         envProfileState: cachedEnvProfileState,
       }),
@@ -983,11 +985,24 @@ export async function apply(ctx, rawConfig = {}) {
         }
       })
     );
-    // Suppress duplicate auto-generated settings form; `client.js` registers dedicated `settings.section` (`设置 → Redmine`).
+    // Suppress duplicate auto-generated settings form on 0.3.0-rc.4 (`configure`),
+    // or register the `dsh-redmine` settings section on `settingsScope`-based hosts (`installSection`).
     disposers.push(
       ctx.inject(['settings'], (scope) => {
         if (typeof scope?.settings?.configure === 'function' && ctx.fiber) {
           scope.effect(() => scope.settings.configure({ auto: false }, ctx.fiber));
+        } else if (
+          typeof scope?.settings?.installSection === 'function' &&
+          typeof Config?.toJSON === 'function'
+        ) {
+          scope.settings.installSection(ctx.fiber || ctx, name, Config, rawConfig, {
+            setSource: (nextGetter) => {
+              getRawConfig = typeof nextGetter === 'function' ? nextGetter : () => rawConfig;
+            },
+            onChange: () => {
+              if (!isDisposed) ensureLiveRuntime();
+            },
+          });
         }
       })
     );

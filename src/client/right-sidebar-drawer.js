@@ -69,6 +69,9 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, Draw
     const [timerTick, setTimerTick] = React.useState(0);
     const [timerBusy, setTimerBusy] = React.useState(false);
     const mountedRef = React.useRef(true);
+    const sessionIdRef = React.useRef(sessionId);
+    sessionIdRef.current = sessionId;
+    const bindBusyRef = React.useRef(false);
     const bootSeqRef = React.useRef(0);
     const bootAbortRef = React.useRef(null);
     const loadSeqRef = React.useRef(0);
@@ -276,40 +279,17 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, Draw
       }
     };
 
-    const mutateSessionBinding = async (patch, { retryOnConflict = true } = {}) => {
-      const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
-      let curProj = projection;
-      if (!curProj || curProj.rev === undefined) {
-        curProj = await sessionIssueStore.refresh(sessionId);
-      }
-      const attempt = (rev) =>
-        api.updateSessionBinding(sessionId, {
-          ...patch,
-          ...(rev !== undefined ? { expectedRev: rev } : {}),
-        });
-      try {
-        return await attempt(curProj?.rev);
-      } catch (err) {
-        if (err?.status === 409 && err?.payload?.projection) {
-          sessionIssueStore.setProjection(sessionId, err.payload.projection);
-          if (retryOnConflict) {
-            return await attempt(err.payload.projection.rev);
-          }
-        }
-        throw err;
-      }
-    };
-
     const handleBindIssue = async (issueId) => {
+      const reqSessionId = sessionId;
       const numId = Number(issueId);
-      if (!sessionId || !Number.isInteger(numId) || numId <= 0) return;
+      if (!reqSessionId || !Number.isSafeInteger(numId) || numId <= 0 || bindBusyRef.current) return;
+      bindBusyRef.current = true;
       setSubmitting(true);
       setNoticeMsg('');
       try {
-        const res = await mutateSessionBinding({ boundIssueId: numId });
-        if (!mountedRef.current) return;
-        sessionIssueStore.clearOverrideIssue(sessionId);
-        if (res?.projection) sessionIssueStore.setProjection(sessionId, res.projection);
+        const res = await sessionIssueStore.mutateBinding(reqSessionId, { boundIssueId: numId }, { retryOnConflict: true });
+        sessionIssueStore.clearOverrideIssue(reqSessionId);
+        if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
         if (Number(res?.projection?.boundIssue?.id) !== numId) {
           setNoticeMsg(`绑定单据 #${numId} 未生效，请刷新后重试。`);
           return;
@@ -317,59 +297,61 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, Draw
         setPickerOpen(false);
         setNoticeMsg(`已绑定单据 #${numId}`);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
         if (err?.status === 409) {
-          void sessionIssueStore.refresh(sessionId);
+          void sessionIssueStore.refresh(reqSessionId);
           setNoticeMsg('会话绑定状态已被外部更新，已自动刷新，请重试。');
         } else {
           setNoticeMsg(err?.message || '绑定单据失败');
         }
       } finally {
+        bindBusyRef.current = false;
         if (mountedRef.current) setSubmitting(false);
       }
     };
 
     const handleUnbindIssue = async () => {
-      if (!sessionId) return;
+      const reqSessionId = sessionId;
+      if (!reqSessionId || bindBusyRef.current) return;
+      bindBusyRef.current = true;
       setSubmitting(true);
       setNoticeMsg('');
       try {
-        const res = await mutateSessionBinding({ boundIssueId: null });
-        if (!mountedRef.current) return;
-        sessionIssueStore.clearOverrideIssue(sessionId);
-        if (res?.projection) sessionIssueStore.setProjection(sessionId, res.projection);
+        await sessionIssueStore.mutateBinding(reqSessionId, { boundIssueId: null }, { retryOnConflict: true });
+        sessionIssueStore.clearOverrideIssue(reqSessionId);
+        if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
         setDetail(null);
         setLinkedMrs(null);
         setNoticeMsg('已解除当前会话的单据绑定');
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
         if (err?.status === 409) {
-          void sessionIssueStore.refresh(sessionId);
+          void sessionIssueStore.refresh(reqSessionId);
           setNoticeMsg('会话绑定状态已变更，已自动刷新，请重试。');
         } else {
           setNoticeMsg(err?.message || '解除绑定失败');
         }
       } finally {
+        bindBusyRef.current = false;
         if (mountedRef.current) setSubmitting(false);
       }
     };
 
     const handleToggleTimer = async () => {
-      if (!sessionId || timerBusy) return;
-      const isRunning = Boolean(projection?.timer?.running);
+      const reqSessionId = sessionId;
+      if (!reqSessionId || timerBusy) return;
+      const isRunning = Boolean(sessionIssueStore.getEntry(reqSessionId)?.projection?.timer?.running);
       setTimerBusy(true);
       try {
-        const res = await mutateSessionBinding(
+        await sessionIssueStore.mutateBinding(
+          reqSessionId,
           { timerAction: isRunning ? 'pause' : 'start' },
           { retryOnConflict: false }
         );
-        if (mountedRef.current && res?.projection) {
-          sessionIssueStore.setProjection(sessionId, res.projection);
-        }
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
         if (err?.status === 409) {
-          void sessionIssueStore.refresh(sessionId);
+          void sessionIssueStore.refresh(reqSessionId);
           setNoticeMsg('计时状态已同步更新，请重试。');
         } else {
           setNoticeMsg(err?.message || '计时操作失败');
@@ -605,6 +587,7 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, Draw
               pickerLoading,
               filteredPicker,
               targetIssueId,
+              submitting,
               onSelectIssue: handleBindIssue,
             })
         ),
@@ -643,7 +626,12 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, Draw
             onOpenSettings &&
               h(
                 'button',
-                { type: 'button', className: 'rm-btn', style: { marginLeft: '8px' }, onClick: onOpenSettings },
+                {
+                  type: 'button',
+                  className: 'rm-btn',
+                  style: { marginLeft: '8px' },
+                  onClick: () => onOpenSettings({ focus: 'general' }),
+                },
                 '打开设置'
               )
           ),

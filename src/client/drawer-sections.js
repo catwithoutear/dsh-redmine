@@ -103,12 +103,14 @@ export function makeDrawerSections(React) {
     pickerLoading,
     filteredPicker,
     targetIssueId,
+    submitting = false,
     onSelectIssue,
   }) {
+    const visiblePicker = filteredPicker.slice(0, 20);
     const directMatch = /^#?(\d+)$/.exec(String(pickerQuery || '').trim());
     const directId = directMatch ? Number(directMatch[1]) : 0;
     const showDirectOption =
-      directId > 0 && !filteredPicker.some((iss) => Number(iss.id) === directId);
+      Number.isSafeInteger(directId) && directId > 0 && !visiblePicker.some((iss) => Number(iss.id) === directId);
 
     return h(
       'div',
@@ -123,6 +125,7 @@ export function makeDrawerSections(React) {
         className: 'rm-input',
         placeholder: '输入单号或标题筛选...',
         value: pickerQuery,
+        disabled: submitting,
         onChange: (e) => onPickerQueryChange(e.target.value),
       }),
       pickerLoading && h('div', { className: 'rm-mr-hint' }, '加载经办单据中...'),
@@ -136,12 +139,13 @@ export function makeDrawerSections(React) {
             role: 'option',
             'aria-selected': String(directId === targetIssueId),
             className: 'rm-listbox-option',
+            disabled: submitting,
             onClick: () => onSelectIssue(directId),
           },
           `直接绑定单据 #${directId}`
         ),
       !pickerLoading &&
-        filteredPicker.slice(0, 20).map((iss) =>
+        visiblePicker.map((iss) =>
           h(
             'button',
             {
@@ -150,6 +154,7 @@ export function makeDrawerSections(React) {
               role: 'option',
               'aria-selected': String(iss.id === targetIssueId),
               className: 'rm-listbox-option',
+              disabled: submitting,
               onClick: () => onSelectIssue(iss.id),
             },
             h(
@@ -161,7 +166,7 @@ export function makeDrawerSections(React) {
         ),
       !pickerLoading &&
         !showDirectOption &&
-        filteredPicker.length === 0 &&
+        visiblePicker.length === 0 &&
         h('div', { className: 'rm-mr-hint' }, '暂无匹配单据，可直接输入数字单号绑定')
     );
   }

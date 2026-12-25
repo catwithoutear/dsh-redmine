@@ -7,6 +7,7 @@ import { makeDrawerSections } from '../src/client/drawer-sections.js';
 import { createForgeNavigationActions } from '../src/client/forge-actions.js';
 import { makeRightSidebarDrawer } from '../src/client/right-sidebar-drawer.js';
 import { createSessionIssueStore } from '../src/client/session-issue-store.js';
+import { makeSettingsContextCard } from '../src/client/settings-context-card.js';
 import { makeSettingsProfileCard } from '../src/client/settings-profile-card.js';
 import { RedmineProjectionService } from '../src/projections.js';
 import { RedmineCompanionBar } from '../web/views/companion-bar.js';
@@ -170,11 +171,14 @@ describe('v0.2.8 — Profile import & right-sidebar session binding fixes', () =
     });
     svc.ensureSession('sess-1');
 
-    // Legacy broken drawer payloads MUST fail with 400 INVALID_PARAMS and NOT bump rev
+    // Legacy broken drawer payloads & invalid timerAction MUST fail with 400 INVALID_PARAMS and NOT bump rev
     for (const badBody of [
       { expectedRev: 1, action: 'bind_issue', issueId: 101 },
       { expectedRev: 1, action: 'unbind_issue' },
       { expectedRev: 1, action: 'start_timer' },
+      { expectedRev: 1, timerAction: 'start_timer' },
+      { expectedRev: 1, timerAction: '' },
+      { expectedRev: 1, timerAction: null },
       { expectedRev: 1 },
     ]) {
       await assert.rejects(
@@ -662,5 +666,246 @@ describe('v0.2.8 — Profile import & right-sidebar session binding fixes', () =
     assert.equal(bar.projection?.boundIssue, null);
     assert.match(mountEl.innerHTML, /未绑定任务/);
     bar.dispose();
+  });
+
+  it('V28-06 (Review P0/P1): configBridge availability fallback, mutate()===false propagation, same-name Profile overwrite rejection, and ContextCard rejection', async () => {
+    const bridge = createConfigBridge();
+
+    // Unavailable priority-2 scope MUST NOT shadow a ready priority-1 configForms controller
+    const unavailListeners = new Set();
+    let unavailSnap = { status: 'unavailable', value: {}, writable: false };
+    const unavailScope = {
+      getSnapshot: () => unavailSnap,
+      subscribe: (fn) => {
+        unavailListeners.add(fn);
+        return () => unavailListeners.delete(fn);
+      },
+      mutate: async () => false,
+    };
+    const readyListeners = new Set();
+    let readySnap = {
+      status: 'ready',
+      value: {
+        schemaVersion: 2,
+        profile: {
+          schemaVersion: 2,
+          name: 'team-x',
+          instanceBaseUrl: 'https://redmine.example.com/',
+          fieldMapping: { branchFieldId: 56 },
+        },
+      },
+      revision: 3,
+      writable: true,
+    };
+    let nextMutateResult = true;
+    const readyForm = {
+      getSnapshot: () => readySnap,
+      subscribe: (fn) => {
+        readyListeners.add(fn);
+        return () => readyListeners.delete(fn);
+      },
+      mutate: async (ops) => {
+        if (nextMutateResult === false) return false;
+        if (nextMutateResult === 'silent-recover') {
+          for (const fn of readyListeners) fn();
+          return undefined;
+        }
+        const nextVal = { ...readySnap.value };
+        for (const op of ops) {
+          if (op.op === 'set') nextVal[op.path[0]] = op.value;
+          if (op.op === 'unset') delete nextVal[op.path[0]];
+        }
+        readySnap = { ...readySnap, value: nextVal, revision: readySnap.revision + 1 };
+        for (const fn of readyListeners) fn();
+        return true;
+      },
+    };
+
+    const disconnectScope = bridge.connect(unavailScope, { priority: 2 });
+    const disconnectReady = bridge.connect(readyForm, { priority: 1 });
+    assert.equal(bridge.getForm(), readyForm, 'ready priority-1 configForms must win over unavailable priority-2 scope');
+
+    // If scope becomes ready, priority-2 wins; disconnecting scope falls back cleanly to readyForm
+    unavailSnap = { status: 'ready', value: { fromScope: true }, revision: 1, writable: true };
+    for (const fn of unavailListeners) fn();
+    assert.equal(bridge.getForm(), unavailScope);
+    disconnectScope();
+    assert.equal(bridge.getForm(), readyForm, 'disconnecting priority-2 form must fall back to remaining connected form');
+
+    // applyOps propagates false return from 0.3.0-rc.4 ConfigFormController.mutate()
+    nextMutateResult = false;
+    const okFalse = await bridge.applyOps([{ op: 'set', path: ['theme'], value: 'dark' }]);
+    assert.equal(okFalse, false, 'applyOps must propagate boolean false from form.mutate()');
+
+    // Same-name & same-instanceBaseUrl overwrite rejected silently (silent-recover) MUST NOT report success or clear draft
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/profile')) {
+        return makeFakeResponse(200, {
+          source: 'custom',
+          profile: { schemaVersion: 2, name: 'team-x', instanceBaseUrl: 'https://redmine.example.com/' },
+        });
+      }
+      return makeFakeResponse(200, {});
+    };
+
+    const harness = createMiniReactHarness();
+    let profileChangedCount = 0;
+    try {
+      const SettingsProfileCard = makeSettingsProfileCard(harness.React);
+      harness.render(SettingsProfileCard, {
+        configBridge: bridge,
+        writable: true,
+        t: (k) => k,
+        initialFocus: 'profile',
+        focusNonce: 1,
+        onProfileChanged: () => {
+          profileChangedCount += 1;
+        },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      harness.rerender();
+
+      const ta = harness.findAll((n) => n.type === 'textarea')[0];
+      const badSameNameJson = JSON.stringify({
+        schemaVersion: 2,
+        name: 'team-x',
+        instanceBaseUrl: 'https://redmine.example.com/',
+        fieldMapping: { branchFieldId: 'invalid-string' },
+      });
+      ta.props.onChange({ target: { value: badSameNameJson } });
+      harness.rerender();
+
+      const revBefore = bridge.getSaveRevision();
+      nextMutateResult = 'silent-recover';
+      const submitBtn = harness.findAll((n) => n.type === 'button' && harness.textOf(n).includes('校验并导入'))[0];
+      await submitBtn.props.onClick();
+      harness.rerender();
+
+      assert.equal(bridge.getSaveRevision(), revBefore, 'must NOT call notifySaved() when overwrite is silently rejected');
+      assert.equal(profileChangedCount, 0, 'must NOT call onProfileChanged() on rejected overwrite');
+      assert.ok(
+        harness.findAll((n) => n.type === 'textarea' && n.props.value === badSameNameJson).length > 0,
+        'must preserve user textarea draft when overwrite is rejected'
+      );
+      assert.ok(
+        harness.findAll((n) => n.props?.role === 'status' && harness.textOf(n).includes('导入未生效')).length > 0
+      );
+
+      // Reset rejected (`mutate() === false`) MUST surface error and NOT call notifySaved
+      nextMutateResult = false;
+      const resetBtn = harness.findAll((n) => n.type === 'button' && harness.textOf(n) === 'profileReset')[0];
+      assert.ok(resetBtn, 'should render profileReset button for custom profile');
+      await resetBtn.props.onClick();
+      harness.rerender();
+      assert.equal(bridge.getSaveRevision(), revBefore, 'rejected reset must not call notifySaved');
+      assert.ok(
+        harness.findAll((n) => n.props?.role === 'status' && harness.textOf(n).includes('重置未生效')).length > 0
+      );
+    } finally {
+      harness.dispose();
+    }
+
+    // SettingsContextCard detects silent rejection when field remains undefined
+    const ctxHarness = createMiniReactHarness();
+    try {
+      const SettingsContextCard = makeSettingsContextCard(ctxHarness.React);
+      ctxHarness.render(SettingsContextCard, { configBridge: bridge, writable: true });
+      nextMutateResult = 'silent-recover';
+      const cb = ctxHarness.findAll((n) => n.type === 'input' && n.props.type === 'checkbox')[0];
+      await cb.props.onChange({ target: { checked: false } });
+      ctxHarness.rerender();
+      assert.ok(
+        ctxHarness.findAll((n) => n.props?.role === 'status' && ctxHarness.textOf(n).includes('未生效')).length > 0,
+        'SettingsContextCard must detect silent rejection when persisted key stays undefined'
+      );
+    } finally {
+      ctxHarness.dispose();
+      disconnectReady();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('V28-07 (Review P1/P2): monotonic store rev, status sync + unbind timeTracking restore in CompanionBar, DrawerIssuePicker >20 direct bind, and mutually exclusive intents', () => {
+    const store = createSessionIssueStore();
+    store.setProjection('s1', {
+      rev: 3,
+      boundIssue: { id: 50, trackerName: 'Task', statusName: 'In Progress', statusLabelZh: '进行中', subject: 'T', timeTracking: false },
+      timer: { running: false, accumulatedSec: 0, serverNowMs: Date.now() },
+    });
+    // Older rev=2 MUST NOT overwrite rev=3
+    store.setProjection('s1', {
+      rev: 2,
+      boundIssue: null,
+      timer: { running: false, accumulatedSec: 0, serverNowMs: Date.now() },
+    });
+    assert.equal(store.getEntry('s1').projection.rev, 3);
+    assert.equal(store.getEntry('s1').projection.boundIssue?.id, 50);
+
+    // syncBoundIssueStatus updates BOTH statusName and statusLabelZh, and CompanionBar renders the new status
+    store.syncBoundIssueStatus('s1', 50, '已解决');
+    assert.equal(store.getEntry('s1').projection.boundIssue.statusLabelZh, '已解决');
+
+    const mountEl = { innerHTML: '', querySelector: () => null };
+    const bar = new RedmineCompanionBar({
+      mountEl,
+      apiClient: { getSessionBranchRecommend: async () => null },
+      sessionId: 's1',
+    });
+    bar.syncExternalProjection({
+      rev: 3,
+      boundIssue: { id: 50, trackerName: 'Task', statusName: 'In Progress', statusLabelZh: '进行中', subject: 'T', timeTracking: false },
+      timer: { running: false, accumulatedSec: 0, serverNowMs: Date.now() },
+    });
+    assert.match(mountEl.innerHTML, /进行中/);
+    assert.equal(bar.timeTrackingEnabled, false);
+
+    // Same rev=3 with updated statusLabelZh MUST re-render CompanionBar!
+    bar.syncExternalProjection(store.getEntry('s1').projection);
+    assert.match(mountEl.innerHTML, /已解决/);
+
+    // External unbind with fallbackTimeTracking: true restores timeTrackingEnabled
+    bar.syncExternalProjection(
+      { rev: 4, boundIssue: null, timer: { running: false, accumulatedSec: 0, serverNowMs: Date.now() } },
+      { fallbackTimeTracking: true }
+    );
+    assert.equal(bar.timeTrackingEnabled, true);
+    bar.dispose();
+
+    // Mutually exclusive pending intents & monotonic nonce
+    store.requestOpenSettings('profile');
+    const r1 = store.getPendingSettingsRequest();
+    assert.equal(r1.focus, 'profile');
+    store.requestOpenSettings('profile');
+    const r2 = store.getPendingSettingsRequest();
+    assert.ok(r2.nonce > r1.nonce, 're-requesting same focus must advance nonce');
+    store.requestOpenInWorkbench(99);
+    assert.equal(store.getPendingSettingsFocus(), null, 'requestOpenInWorkbench must clear pendingSettingsFocus');
+    assert.equal(store.getWorkbenchTargetIssueId(), 99);
+    store.requestOpenSettings('general');
+    assert.equal(store.getWorkbenchTargetIssueId(), null, 'requestOpenSettings must clear workbenchTargetIssueId');
+
+    // DrawerIssuePicker shows direct bind when #12 sits past index 19 of filteredPicker
+    const harness = createMiniReactHarness();
+    try {
+      const { DrawerIssuePicker } = makeDrawerSections(harness.React);
+      const many = Array.from({ length: 22 }, (_, i) => ({
+        id: i === 21 ? 12 : 1200 + i,
+        subject: `Issue ${i}`,
+      }));
+      harness.render(DrawerIssuePicker, {
+        pickerQuery: '12',
+        onPickerQueryChange: () => {},
+        pickerLoading: false,
+        filteredPicker: many,
+        targetIssueId: null,
+        submitting: false,
+        onSelectIssue: () => {},
+      });
+      const directBtn = harness.findAll((n) => n.props?.role === 'option' && harness.textOf(n).includes('直接绑定单据 #12'))[0];
+      assert.ok(directBtn, 'must show direct bind option when #12 is outside the first 20 visible items');
+    } finally {
+      harness.dispose();
+    }
   });
 });

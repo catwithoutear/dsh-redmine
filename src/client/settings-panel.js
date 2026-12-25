@@ -2,6 +2,7 @@
  * DSH Settings section panel for `dsh-redmine` configuration & connection checks.
  */
 import { RedmineWorkbenchApiClient } from '../../web/core/api-client.js';
+import { hasPersistedSettingsMismatch } from './config-bridge.js';
 import {
   normalizeAutoRefreshMinutes,
   normalizeClientThemeMode,
@@ -13,7 +14,7 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
   const h = React.createElement;
   const SafeStyleSheet = StyleSheet || (() => null);
 
-  function SettingsPanel({ ctx, configBridge, t, onClose, initialFocus = '' }) {
+  function SettingsPanel({ ctx, configBridge, t, onClose, initialFocus = '', focusNonce = 0 }) {
     const snap = React.useSyncExternalStore(configBridge.subscribe, configBridge.getSnapshot);
     const val = snap?.value && typeof snap.value === 'object' ? snap.value : {};
     const form = configBridge.getForm();
@@ -224,30 +225,31 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
           );
         }
 
+        let savedToHostCreds = false;
+        let savedKeyToFallbackConfig = false;
+        let nextQuotaObj = null;
         if (nonUiChanged) {
           if (hasNewApiKey) {
             const trimmedKey = apiKeyInput.trim();
             const apiClient = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
-            let savedToHostCreds = false;
             try {
               const credRes = await apiClient.saveCredentials(trimmedKey);
               savedToHostCreds = true;
               if (credRes?.credentialStorage) {
                 setCredStorage(credRes.credentialStorage);
               }
+              setApiKeyInput('');
+              setHasStoredKey(true);
               if (writable && form) {
                 pendingOps.push({ op: 'unset', path: ['apiKey'] });
               }
             } catch (credErr) {
               if (credErr?.status === 503 && credErr?.payload?.code === 'CREDENTIALS_UNAVAILABLE' && writable && form) {
+                savedKeyToFallbackConfig = true;
                 pendingOps.push({ op: 'set', path: ['apiKey'], value: trimmedKey });
               } else {
                 throw credErr;
               }
-            }
-            if (savedToHostCreds || (writable && form)) {
-              setApiKeyInput('');
-              setHasStoredKey(true);
             }
           }
           if (writable && form) {
@@ -262,6 +264,13 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
               Number(rawWeekStart) <= 6
                 ? Number(rawWeekStart)
                 : 1;
+            nextQuotaObj = {
+              monToThuHours: mth,
+              fridayHours: fri,
+              weekendHours: wk,
+              weekStartDay: preservedWeekStart,
+              quotaOverrides: val.dailyQuota?.quotaOverrides || {},
+            };
             pendingOps.push(
               { op: 'set', path: ['schemaVersion'], value: 2 },
               { op: 'set', path: ['baseUrl'], value: normBaseUrl },
@@ -273,34 +282,39 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
               { op: 'set', path: ['defaultGitlabRepoUrl'], value: normGitlabRepo },
               { op: 'set', path: ['textFormatting'], value: normTextFormatting },
               { op: 'set', path: ['timezone'], value: normTimezone },
-              {
-                op: 'set',
-                path: ['dailyQuota'],
-                value: {
-                  monToThuHours: mth,
-                  fridayHours: fri,
-                  weekendHours: wk,
-                  weekStartDay: preservedWeekStart,
-                  quotaOverrides: val.dailyQuota?.quotaOverrides || {},
-                },
-              }
+              { op: 'set', path: ['dailyQuota'], value: nextQuotaObj }
             );
           }
         }
 
         if (writable && form && pendingOps.length > 0) {
-          await configBridge.applyOps(pendingOps);
-          const latestVal = configBridge.getSnapshot?.()?.value;
-          if (latestVal && typeof latestVal === 'object') {
-            const rejected =
-              (nonUiChanged &&
-                (String(latestVal.baseUrl ?? '') !== normBaseUrl ||
-                  Number(latestVal.defaultProjectId ?? 0) !== pidNum)) ||
-              normalizeClientThemeMode(latestVal.theme) !== normTheme;
-            if (rejected) {
-              throw new Error('宿主配置校验拒绝了本次修改，请检查 URL/时区/字段格式后重试。');
-            }
+          const applied = await configBridge.applyOps(pendingOps);
+          const mismatch = hasPersistedSettingsMismatch(configBridge.getSnapshot?.()?.value, {
+            nonUiChanged,
+            theme: normTheme,
+            autoRefreshMinutes: normRefresh,
+            desktopNotifications: normNotif,
+            baseUrl: normBaseUrl,
+            defaultProjectId: pidNum,
+            defaultProjectKey: normProjectKey,
+            defaultQaAssigneeId: qaNum,
+            allowInsecureTls: Boolean(allowInsecureTls),
+            krokiBaseUrl: normKroki,
+            defaultGitlabRepoUrl: normGitlabRepo,
+            textFormatting: normTextFormatting,
+            timezone: normTimezone,
+            dailyQuota: nextQuotaObj,
+          });
+          if (applied === false || mismatch) {
+            throw new Error('宿主配置校验拒绝了本次修改，请检查 URL/时区/字段格式后重试。');
           }
+          if (savedKeyToFallbackConfig) {
+            setApiKeyInput('');
+            setHasStoredKey(true);
+          }
+        } else if (savedToHostCreds) {
+          setApiKeyInput('');
+          setHasStoredKey(true);
         }
 
         if (nonUiChanged) {
@@ -772,7 +786,7 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
         saveMsg && h('div', { className: 'rm-settings-status', role: 'status' }, saveMsg)
       ),
       SettingsProfileCard
-        ? h(SettingsProfileCard, { configBridge, writable, loadingConfig, t, initialFocus, onProfileChanged: runConnectionCheck })
+        ? h(SettingsProfileCard, { configBridge, writable, loadingConfig, t, initialFocus, focusNonce, onProfileChanged: runConnectionCheck })
         : null,
       SettingsContextCard ? h(SettingsContextCard, { configBridge, writable }) : null,
       SettingsUpdateCard ? h(SettingsUpdateCard, { pluginVersion, onVersionUpdated: setPluginVersion, t }) : null

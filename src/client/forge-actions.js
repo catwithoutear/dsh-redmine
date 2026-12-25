@@ -10,7 +10,7 @@ import {
 
 export function createForgeNavigationActions({ ctx, sidebarRightRef, sessionIssueStore }) {
   const openSettingsSection = (opts = {}) => {
-    const focus = typeof opts === 'string' ? opts : opts?.focus || 'general';
+    const focus = typeof opts === 'string' && opts ? opts : typeof opts?.focus === 'string' && opts.focus ? opts.focus : 'general';
     // Safely probe optional `settings` service via `ctx.get('settings')` (never raw `ctx.settings` in Cordis v4)
     let settingsSvc = null;
     try {
