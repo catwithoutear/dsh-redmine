@@ -2,6 +2,27 @@
 
 All notable changes to `dsh-redmine` will be documented in this file.
 
+## [0.2.8] - 2026-12-25
+
+### New features
+- **Embedded In-Panel Settings & Direct JSON File Import (`src/client/embedded-workbench.js`, `src/client/settings-profile-card.js`)**:
+  - Clicking **「前往导入 Profile」**, **「检查 Profile 设置」**, or **「配置 Profile」** from the Workbench banner or right-sidebar drawer now opens the plugin Settings panel inline inside the Redmine workbench with `"profile"` focus, auto-expanding and scrolling directly to the Profile import card (with Escape and **「返回 Redmine 工作台」** navigation).
+  - Added local file picker (**「选择 JSON 文件」**) alongside paste import, accepting both bare `schemaVersion: 2` Profile JSON (`--emit-profile`) and full probe reports (`{ suggestedProfile: ... }`).
+  - Added direct numeric issue-ID binding in `DrawerIssuePicker` (`#12345` or `12345`) when the target issue is not in the currently assigned list.
+
+### Fixed bugs
+- **Fixed "前往导入 Profile" click no-op and read-only Settings form on DSH `0.3.x` (`src/client-entry.js`, `src/client/config-bridge.js`, `src/client/forge-actions.js`, `src/client/settings-panel.js`, `src/client/settings-profile-card.js`)**:
+  - **Symptom**: On DSH `0.3.x` Desktop/Web, clicking **「前往导入 Profile」** had no visible effect (`SettingsRoot` dialog state is private and `ctx.layout.selectPanel('settings')` is a no-op), and the Settings/Profile form stayed permanently read-only because DSH `0.3.x` exposes `ctx.settingsScope.bind({ namespace, decode })` instead of legacy `ctx.configForms`.
+  - **Fix**: Bound `ctx.settingsScope` as the primary priority-2 settings bridge (with explicit `scope.dispose()` cleanup and legacy `configForms` priority-1 fallback), batched writes via atomic `configBridge.applyOps()` (`form.mutate`), verified post-write persistence against `SettingsScopeController` silent-recovery behavior, and routed all Settings/Profile triggers into the embedded in-panel `SettingsPanel`.
+- **Fixed right-sidebar drawer issue binding, unbinding, and timer toggle silently failing to persist (`src/client/right-sidebar-drawer.js`, `src/projections.js`, `src/client/embedded-workbench.js`, `web/views/companion-bar.js`)**:
+  - **Symptom**: Selecting an issue in the right-sidebar drawer closed the picker and displayed `"已绑定单据 #..."` without actually binding the issue; unbind and timer toggle similarly had no effect. The drawer sent `{ action: 'bind_issue', issueId }` / `{ action: 'unbind_issue' }` / `{ action: 'start_timer' | 'pause_timer' }` while `RedmineProjectionService.updateBinding()` expected `{ boundIssueId, timerAction }` and returned HTTP `200` on empty mutations.
+  - **Fix**: Updated `RedmineIssueDrawer` to send canonical `{ boundIssueId, expectedRev }`, `{ boundIssueId: null, expectedRev }`, and `{ timerAction, expectedRev }` payloads (ensuring `projection.rev` is fetched, retrying once on `409` for bind/unbind, and verifying `res.projection.boundIssue.id === numId` before confirming); hardened `RedmineProjectionService.updateBinding()` to reject empty mutations with `400 INVALID_PARAMS`; and added `RedmineCompanionBar.syncExternalProjection()` so drawer mutations stay synchronized with the conversation companion bar.
+
+### Other changes and upgrade steps
+- Rebuilt zero-dependency DSH client bundle (`client.js`, `"dependencies": {}` preserved) and added `test/v028-profile-import-and-binding.test.js` (`V28-01`–`V28-05`) covering empty-mutation rejection, drawer bind/unbind/timer wire payloads, DSH `0.3.x` `settingsScope` priority + disposal + Profile import (including `suggestedProfile` wrapper & silent-rejection detection), and `CompanionBar.syncExternalProjection` feedback-loop protection.
+- Concrete upgrade command:
+  已在 DSH 发现页接入 `https://raw.githubusercontent.com/catwithoutear/dsh-plugins/main/index.json` 的用户可直接在插件设置页点击「检查更新 → 立即升级」；本地包用户可执行 `dsh plugin --profile web add ./dsh-redmine-0.2.8.tgz`（或通过 DSH 桌面端插件管理界面安装）。
+
 ## [0.2.7] - 2026-12-24
 
 ### New features

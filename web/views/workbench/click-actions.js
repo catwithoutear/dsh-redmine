@@ -292,7 +292,10 @@ export async function handleWorkbenchDelegatedClick(wb, event) {
       return;
 
     case 'open-redmine-settings':
-      if (wb.onOpenSettings) wb.onOpenSettings();
+      if (wb.onOpenSettings) {
+        const focus = targetEl.getAttribute('data-settings-focus') || 'general';
+        wb.onOpenSettings({ focus });
+      }
       return;
 
     case 'pick-initial-project': {

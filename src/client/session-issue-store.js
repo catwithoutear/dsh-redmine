@@ -9,6 +9,7 @@ export function createSessionIssueStore() {
   const inFlight = new Map();
   const listeners = new Set();
   let workbenchTargetIssueId = null;
+  let pendingSettingsFocus = null;
 
   const emit = () => {
     for (const fn of listeners) {
@@ -90,6 +91,16 @@ export function createSessionIssueStore() {
     clearWorkbenchTargetIssueId() {
       if (workbenchTargetIssueId === null) return;
       workbenchTargetIssueId = null;
+      emit();
+    },
+    requestOpenSettings(focusSection = 'general') {
+      pendingSettingsFocus = String(focusSection || 'general');
+      emit();
+    },
+    getPendingSettingsFocus: () => pendingSettingsFocus,
+    clearPendingSettingsFocus() {
+      if (pendingSettingsFocus === null) return;
+      pendingSettingsFocus = null;
       emit();
     },
     refresh,

@@ -8,14 +8,16 @@ import { RedmineWorkbenchApiClient } from '../../web/core/api-client.js';
 export function makeSettingsProfileCard(React) {
   const h = React.createElement;
 
-  function SettingsProfileCard({ configBridge, writable, t, onProfileChanged }) {
+  function SettingsProfileCard({ configBridge, writable, loadingConfig = false, t, initialFocus = '', onProfileChanged }) {
     const [status, setStatus] = React.useState(null);
     const [loading, setLoading] = React.useState(false);
     const [busy, setBusy] = React.useState(false);
     const [importText, setImportText] = React.useState('');
-    const [showImport, setShowImport] = React.useState(false);
+    const [showImport, setShowImport] = React.useState(() => initialFocus === 'profile');
     const [msg, setMsg] = React.useState('');
 
+    const cardRef = React.useRef(null);
+    const fileInputRef = React.useRef(null);
     const mountedRef = React.useRef(true);
     const reqSeqRef = React.useRef(0);
     React.useEffect(() => {
@@ -24,6 +26,15 @@ export function makeSettingsProfileCard(React) {
         mountedRef.current = false;
       };
     }, []);
+
+    React.useEffect(() => {
+      if (initialFocus === 'profile') {
+        setShowImport(true);
+        if (cardRef.current && typeof cardRef.current.scrollIntoView === 'function') {
+          cardRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+      }
+    }, [initialFocus]);
 
     const refreshProfileStatus = React.useCallback(async () => {
       const seq = ++reqSeqRef.current;
@@ -85,41 +96,89 @@ export function makeSettingsProfileCard(React) {
       }
     };
 
-    const handleImportSubmit = async () => {
+    const persistProfileJson = async (rawText) => {
       const form = configBridge?.getForm?.();
-      if (!writable || !form) return;
+      if (!writable || !form) {
+        setMsg('当前宿主未提供可写配置表单，请确认通过本机回环地址访问或改用环境变量 DSH_REDMINE_PROFILE_PATH 导入。');
+        return;
+      }
       let parsed;
       try {
-        parsed = JSON.parse(importText.trim());
+        parsed = JSON.parse(String(rawText || '').trim());
       } catch (err) {
         setMsg(`Profile JSON 解析失败：${err?.message || String(err)}`);
         return;
       }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Number(parsed.schemaVersion) !== 2) {
-        setMsg('仅支持 schemaVersion 为 2 的 Profile JSON 对象，请先运行探针脚本生成。');
+      // Accept both bare Profile v2 JSON (`--emit-profile`) and full probe report `{ suggestedProfile: ... }`
+      const candidate =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.suggestedProfile && typeof parsed.suggestedProfile === 'object'
+          ? parsed.suggestedProfile
+          : parsed;
+      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate) || Number(candidate.schemaVersion) !== 2) {
+        setMsg('仅支持 schemaVersion 为 2 的 Profile JSON 对象（或探针输出中的 suggestedProfile），请先运行探针脚本生成。');
         return;
       }
       setBusy(true);
       setMsg('');
       try {
-        await form.set('schemaVersion', 2);
-        await form.set('profile', parsed);
+        const beforeSnap = configBridge.getSnapshot?.();
+        const prevRev = beforeSnap?.revision;
+        const prevProfileJson = JSON.stringify(beforeSnap?.value?.profile ?? null);
+        const candidateJson = JSON.stringify(candidate);
+        await configBridge.applyOps([
+          { op: 'set', path: ['schemaVersion'], value: 2 },
+          { op: 'set', path: ['profile'], value: candidate },
+        ]);
         configBridge.notifySaved();
-        setShowImport(false);
-        setImportText('');
+        const savedSnap = configBridge.getSnapshot?.();
+        const savedProfile = savedSnap?.value?.profile;
+        const revAdvanced =
+          typeof prevRev === 'number' && typeof savedSnap?.revision === 'number' && savedSnap.revision > prevRev;
+        const persistedInStore =
+          Boolean(savedProfile && Number(savedProfile.schemaVersion) === 2) &&
+          (revAdvanced ||
+            JSON.stringify(savedProfile) === candidateJson ||
+            prevProfileJson === candidateJson ||
+            (String(savedProfile.name ?? '') === String(candidate.name ?? '') &&
+              String(savedProfile.instanceBaseUrl ?? '') === String(candidate.instanceBaseUrl ?? '')));
         const next = await refreshProfileStatus();
         if (mountedRef.current) {
-          if (next?.failClosed || next?.writeBlocked) {
-            setMsg(next.blockMessage || 'Profile 已保存，但校验或防漂移护栏阻断了写操作，请查看下方告警。');
+          if (!persistedInStore && !(next?.source === 'custom' && String(next?.profile?.name ?? '') === String(candidate.name ?? ''))) {
+            setMsg('导入未生效：宿主设置校验拒绝了该 Profile JSON，请检查字段类型后重试。');
           } else {
-            setMsg(`已导入自定义 Profile「${parsed.name || '未命名'}」并即时生效。`);
+            setShowImport(false);
+            setImportText('');
+            if (next?.failClosed || next?.writeBlocked) {
+              setMsg(next.blockMessage || 'Profile 已保存，但校验或防漂移护栏阻断了写操作，请查看下方告警。');
+            } else {
+              setMsg(`已导入自定义 Profile「${candidate.name || '未命名'}」并即时生效。`);
+            }
           }
         }
         onProfileChanged?.();
       } catch (err) {
-        setMsg(`导入 Profile 失败：${err?.message || String(err)}`);
+        if (mountedRef.current) setMsg(`导入 Profile 失败：${err?.message || String(err)}`);
       } finally {
         if (mountedRef.current) setBusy(false);
+      }
+    };
+
+    const handleImportSubmit = async () => {
+      await persistProfileJson(importText);
+    };
+
+    const handlePickFile = async (e) => {
+      const file = e?.target?.files?.[0];
+      if (e?.target) e.target.value = '';
+      if (!file) return;
+      try {
+        const text = await file.text();
+        if (!mountedRef.current) return;
+        setImportText(text);
+        setShowImport(true);
+        await persistProfileJson(text);
+      } catch (err) {
+        if (mountedRef.current) setMsg(`读取 Profile 文件失败：${err?.message || String(err)}`);
       }
     };
 
@@ -141,12 +200,10 @@ export function makeSettingsProfileCard(React) {
       setBusy(true);
       setMsg('');
       try {
-        await form.set('schemaVersion', 2);
-        if (typeof form.unset === 'function') {
-          await form.unset('profile').catch(() => form.set('profile', null));
-        } else {
-          await form.set('profile', null);
-        }
+        await configBridge.applyOps([
+          { op: 'set', path: ['schemaVersion'], value: 2 },
+          { op: 'unset', path: ['profile'], fallback: null },
+        ]);
         configBridge.notifySaved();
         await refreshProfileStatus();
         setMsg('已重置为内置零配置标准 Redmine 模式。');
@@ -169,7 +226,7 @@ export function makeSettingsProfileCard(React) {
 
     return h(
       'div',
-      { className: 'rm-settings-card', 'data-role': 'profile-settings-card' },
+      { ref: cardRef, className: 'rm-settings-card', 'data-role': 'profile-settings-card' },
       h(
         'div',
         { className: 'rm-settings-row', style: { justifyContent: 'space-between' } },
@@ -207,6 +264,24 @@ export function makeSettingsProfileCard(React) {
               },
               showImport ? '收起导入框' : t('profileImport')
             ),
+          !locked &&
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'rm-btn',
+                disabled: !writable || busy,
+                onClick: () => fileInputRef.current?.click(),
+              },
+              '选择 JSON 文件'
+            ),
+          h('input', {
+            ref: fileInputRef,
+            type: 'file',
+            accept: '.json,application/json',
+            style: { display: 'none' },
+            onChange: handlePickFile,
+          }),
           h('button', { type: 'button', className: 'rm-btn', disabled: busy || !status, onClick: handleExport }, t('profileExport')),
           !locked &&
             status?.source === 'custom' &&
@@ -217,6 +292,14 @@ export function makeSettingsProfileCard(React) {
             )
         )
       ),
+      !writable &&
+        !loadingConfig &&
+        !locked &&
+        h(
+          'div',
+          { className: 'rm-settings-help', role: 'note' },
+          '当前页面配置为只读状态（请确认通过本机回环地址访问 DSH，或改用环境变量 DSH_REDMINE_PROFILE_PATH 挂载 Profile 文件）。'
+        ),
       locked &&
         status?.envPath &&
         h(

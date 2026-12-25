@@ -105,6 +105,11 @@ export function makeDrawerSections(React) {
     targetIssueId,
     onSelectIssue,
   }) {
+    const directMatch = /^#?(\d+)$/.exec(String(pickerQuery || '').trim());
+    const directId = directMatch ? Number(directMatch[1]) : 0;
+    const showDirectOption =
+      directId > 0 && !filteredPicker.some((iss) => Number(iss.id) === directId);
+
     return h(
       'div',
       {
@@ -121,6 +126,20 @@ export function makeDrawerSections(React) {
         onChange: (e) => onPickerQueryChange(e.target.value),
       }),
       pickerLoading && h('div', { className: 'rm-mr-hint' }, '加载经办单据中...'),
+      !pickerLoading &&
+        showDirectOption &&
+        h(
+          'button',
+          {
+            key: `direct-${directId}`,
+            type: 'button',
+            role: 'option',
+            'aria-selected': String(directId === targetIssueId),
+            className: 'rm-listbox-option',
+            onClick: () => onSelectIssue(directId),
+          },
+          `直接绑定单据 #${directId}`
+        ),
       !pickerLoading &&
         filteredPicker.slice(0, 20).map((iss) =>
           h(
@@ -139,7 +158,11 @@ export function makeDrawerSections(React) {
               `#${iss.id} ${iss.subject}`
             )
           )
-        )
+        ),
+      !pickerLoading &&
+        !showDirectOption &&
+        filteredPicker.length === 0 &&
+        h('div', { className: 'rm-mr-hint' }, '暂无匹配单据，可直接输入数字单号绑定')
     );
   }
 

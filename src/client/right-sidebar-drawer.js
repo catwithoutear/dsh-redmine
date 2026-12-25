@@ -276,23 +276,46 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, Draw
       }
     };
 
+    const mutateSessionBinding = async (patch, { retryOnConflict = true } = {}) => {
+      const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
+      let curProj = projection;
+      if (!curProj || curProj.rev === undefined) {
+        curProj = await sessionIssueStore.refresh(sessionId);
+      }
+      const attempt = (rev) =>
+        api.updateSessionBinding(sessionId, {
+          ...patch,
+          ...(rev !== undefined ? { expectedRev: rev } : {}),
+        });
+      try {
+        return await attempt(curProj?.rev);
+      } catch (err) {
+        if (err?.status === 409 && err?.payload?.projection) {
+          sessionIssueStore.setProjection(sessionId, err.payload.projection);
+          if (retryOnConflict) {
+            return await attempt(err.payload.projection.rev);
+          }
+        }
+        throw err;
+      }
+    };
+
     const handleBindIssue = async (issueId) => {
-      if (!sessionId) return;
+      const numId = Number(issueId);
+      if (!sessionId || !Number.isInteger(numId) || numId <= 0) return;
       setSubmitting(true);
       setNoticeMsg('');
       try {
-        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
-        const curRev = projection?.rev;
-        const res = await api.updateSessionBinding(sessionId, {
-          action: 'bind_issue',
-          issueId,
-          ...(curRev !== undefined ? { expectedRev: curRev } : {}),
-        });
+        const res = await mutateSessionBinding({ boundIssueId: numId });
         if (!mountedRef.current) return;
         sessionIssueStore.clearOverrideIssue(sessionId);
         if (res?.projection) sessionIssueStore.setProjection(sessionId, res.projection);
+        if (Number(res?.projection?.boundIssue?.id) !== numId) {
+          setNoticeMsg(`绑定单据 #${numId} 未生效，请刷新后重试。`);
+          return;
+        }
         setPickerOpen(false);
-        setNoticeMsg(`已绑定单据 #${issueId}`);
+        setNoticeMsg(`已绑定单据 #${numId}`);
       } catch (err) {
         if (!mountedRef.current) return;
         if (err?.status === 409) {
@@ -309,17 +332,15 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, Draw
     const handleUnbindIssue = async () => {
       if (!sessionId) return;
       setSubmitting(true);
+      setNoticeMsg('');
       try {
-        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
-        const res = await api.updateSessionBinding(sessionId, {
-          action: 'unbind_issue',
-          ...(projection?.rev !== undefined ? { expectedRev: projection.rev } : {}),
-        });
+        const res = await mutateSessionBinding({ boundIssueId: null });
         if (!mountedRef.current) return;
         sessionIssueStore.clearOverrideIssue(sessionId);
         if (res?.projection) sessionIssueStore.setProjection(sessionId, res.projection);
         setDetail(null);
         setLinkedMrs(null);
+        setNoticeMsg('已解除当前会话的单据绑定');
       } catch (err) {
         if (!mountedRef.current) return;
         if (err?.status === 409) {
@@ -338,11 +359,10 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, Draw
       const isRunning = Boolean(projection?.timer?.running);
       setTimerBusy(true);
       try {
-        const api = new RedmineWorkbenchApiClient({ basePrefix: '/api/redmine' });
-        const res = await api.updateSessionBinding(sessionId, {
-          action: isRunning ? 'pause_timer' : 'start_timer',
-          ...(projection?.rev !== undefined ? { expectedRev: projection.rev } : {}),
-        });
+        const res = await mutateSessionBinding(
+          { timerAction: isRunning ? 'pause' : 'start' },
+          { retryOnConflict: false }
+        );
         if (mountedRef.current && res?.projection) {
           sessionIssueStore.setProjection(sessionId, res.projection);
         }
@@ -599,7 +619,12 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, Draw
             onOpenSettings &&
               h(
                 'button',
-                { type: 'button', className: 'rm-btn', style: { marginLeft: '8px' }, onClick: onOpenSettings },
+                {
+                  type: 'button',
+                  className: 'rm-btn',
+                  style: { marginLeft: '8px' },
+                  onClick: () => onOpenSettings({ focus: 'profile' }),
+                },
                 '配置 Profile'
               )
           ),

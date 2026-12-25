@@ -34,6 +34,11 @@ export function makeSettingsContextCard(React) {
       try {
         await form.set('contextInjectionEnabled', Boolean(nextEnabled));
         configBridge.notifySaved();
+        const saved = configBridge.getSnapshot?.()?.value?.contextInjectionEnabled;
+        if (saved !== undefined && Boolean(saved) !== Boolean(nextEnabled)) {
+          setStatusMsg('上下文注入开关未生效：宿主配置处于只读或拒绝了本次写入。');
+          return;
+        }
         setStatusMsg(nextEnabled ? '已开启绑定工单自动上下文注入（实时生效）。' : '已关闭绑定工单自动上下文注入。');
       } catch (err) {
         setStatusMsg(err?.message || '更新上下文注入开关失败');
@@ -48,9 +53,15 @@ export function makeSettingsContextCard(React) {
       setSaving(true);
       setStatusMsg('');
       try {
-        await form.set('contextInjectionMaxBytes', clampBudget(nextBytes));
+        const clamped = clampBudget(nextBytes);
+        await form.set('contextInjectionMaxBytes', clamped);
         configBridge.notifySaved();
-        setStatusMsg(`上下文注入体积上限已更新为 ${clampBudget(nextBytes)} 字节（UTF-8）。`);
+        const saved = configBridge.getSnapshot?.()?.value?.contextInjectionMaxBytes;
+        if (saved !== undefined && Number(saved) !== clamped) {
+          setStatusMsg('注入字节上限未生效：宿主配置处于只读或拒绝了本次写入。');
+          return;
+        }
+        setStatusMsg(`上下文注入体积上限已更新为 ${clamped} 字节（UTF-8）。`);
       } catch (err) {
         setStatusMsg(err?.message || '更新注入字节上限失败');
       } finally {

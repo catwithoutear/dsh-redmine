@@ -19,10 +19,14 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
     onOpenSettings,
     onOpenForgeMr,
     sessionIssueStore,
+    SettingsPanel,
+    t,
   }) {
     const companionRef = React.useRef(null);
+    const companionInstanceRef = React.useRef(null);
     const workbenchRef = React.useRef(null);
     const wbInstanceRef = React.useRef(null);
+    const [settingsView, setSettingsView] = React.useState(null);
     const configSnap = React.useSyncExternalStore(
       configBridge ? configBridge.subscribe : () => () => {},
       configBridge ? configBridge.getSnapshot : () => null
@@ -35,11 +39,31 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
       activityMonitor ? activityMonitor.subscribe : () => () => {},
       activityMonitor ? activityMonitor.getSnapshot : () => ({ unreadItems: [], unreadCount: 0 })
     );
+    const sessionStoreEntry = React.useSyncExternalStore(
+      sessionIssueStore ? sessionIssueStore.subscribe : () => () => {},
+      () => (sessionIssueStore && sessionId ? sessionIssueStore.getEntry(sessionId) : null)
+    );
+    const pendingSettingsFocus = React.useSyncExternalStore(
+      sessionIssueStore ? sessionIssueStore.subscribe : () => () => {},
+      () => (sessionIssueStore ? sessionIssueStore.getPendingSettingsFocus() : null)
+    );
     const configuredTheme = normalizeClientThemeMode(configSnap?.value?.theme);
     const effectiveTheme = resolveEffectiveTheme(configuredTheme);
     const isThemeOverride = configuredTheme !== 'auto';
     const latestThemeRef = React.useRef(configuredTheme);
     latestThemeRef.current = configuredTheme;
+
+    const handleOpenSettings = React.useCallback(
+      (opts = {}) => {
+        const focus = typeof opts === 'string' ? opts : opts?.focus || 'general';
+        if (SettingsPanel) {
+          setSettingsView({ focus });
+          return;
+        }
+        onOpenSettings?.(opts);
+      },
+      [SettingsPanel, onOpenSettings]
+    );
 
     const configVersionKey = React.useMemo(() => {
       const v = configSnap?.value;
@@ -72,7 +96,7 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
         initialTheme: resolveEffectiveTheme(mountThemeMode),
         themeOverride: mountThemeMode !== 'auto',
         themeManagedExternally: true,
-        onOpenSettings,
+        onOpenSettings: handleOpenSettings,
         onBootstrapLoaded: (boot) => {
           // Only sync CompanionBar timeTracking from workbench bootstrap when unbound or matching the bound issue's project
           if (companion && boot?.capabilities && typeof boot.capabilities.timeTracking === 'boolean') {
@@ -84,13 +108,20 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
         },
         onSelectProject: async ({ id, identifier }) => {
           const form = configBridge?.getForm?.();
-          if (!form) {
+          const curSnap = configBridge?.getSnapshot?.();
+          if (!form || curSnap?.writable === false || curSnap?.status === 'unavailable') {
             throw new Error('当前宿主未提供可写配置表单，请手动在设置页填写项目 ID');
           }
-          await form.set('schemaVersion', 2);
-          await form.set('defaultProjectId', Number(id));
-          await form.set('defaultProjectKey', String(identifier || ''));
+          await configBridge.applyOps([
+            { op: 'set', path: ['schemaVersion'], value: 2 },
+            { op: 'set', path: ['defaultProjectId'], value: Number(id) },
+            { op: 'set', path: ['defaultProjectKey'], value: String(identifier || '') },
+          ]);
           configBridge.notifySaved();
+          const savedVal = configBridge.getSnapshot?.()?.value;
+          if (savedVal && typeof savedVal === 'object' && Number(savedVal.defaultProjectId ?? 0) !== Number(id)) {
+            throw new Error('保存默认项目未生效：宿主配置拒绝了本次写入，请检查权限后重试');
+          }
         },
         onOpenForgeMr,
         onOwnIssueMutation: (issueId, updatedOnUtc) => activityMonitor?.recordOwnMutation(issueId, updatedOnUtc),
@@ -123,8 +154,10 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
             workbench.render();
           },
         });
+        companionInstanceRef.current = companion;
         companion.init().catch(() => {});
       } else if (companionRef.current) {
+        companionInstanceRef.current = null;
         companionRef.current.innerHTML = '';
       }
 
@@ -135,10 +168,28 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
 
       return () => {
         wbInstanceRef.current = null;
+        companionInstanceRef.current = null;
         if (companion) companion.dispose();
         workbench.dispose();
       };
-    }, [sessionId, onOpenSettings, onOpenForgeMr, sessionIssueStore]);
+    }, [sessionId, handleOpenSettings, onOpenForgeMr, sessionIssueStore]);
+
+    // Sync external binding/timer mutations (e.g. from right-sidebar drawer) back into CompanionBar
+    React.useEffect(() => {
+      const proj = sessionStoreEntry?.projection;
+      const comp = companionInstanceRef.current;
+      if (proj && comp && typeof comp.syncExternalProjection === 'function') {
+        comp.syncExternalProjection(proj);
+      }
+    }, [sessionStoreEntry?.projection]);
+
+    // Open embedded SettingsPanel when requested from right-sidebar drawer
+    React.useEffect(() => {
+      if (mainActive && pendingSettingsFocus && SettingsPanel) {
+        setSettingsView({ focus: pendingSettingsFocus });
+        sessionIssueStore?.clearPendingSettingsFocus?.();
+      }
+    }, [mainActive, pendingSettingsFocus, SettingsPanel, sessionIssueStore]);
 
     const workbenchTargetIssue = React.useSyncExternalStore(
       sessionIssueStore ? sessionIssueStore.subscribe : () => () => {},
@@ -146,6 +197,7 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
     );
     React.useEffect(() => {
       if (mainActive && workbenchTargetIssue && wbInstanceRef.current) {
+        setSettingsView(null);
         void wbInstanceRef.current.openIssueDetail(workbenchTargetIssue);
         sessionIssueStore?.clearWorkbenchTargetIssueId();
       }
@@ -192,11 +244,16 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
     }, [activitySnap]);
 
     React.useEffect(() => {
-      if (!mainActive) return undefined;
+      if (!mainActive && !settingsView) return undefined;
       const onKey = (event) => {
         if (event.key !== 'Escape' || event.defaultPrevented) return;
         const target = event.target;
         if (target?.isContentEditable || ['INPUT', 'TEXTAREA'].includes(target?.tagName)) return;
+        if (settingsView) {
+          event.preventDefault();
+          setSettingsView(null);
+          return;
+        }
         const root = workbenchRef.current;
         if (root && root.querySelector('[data-role="active-modal"], [data-role="detail-panel"], [role="listbox"]')) {
           return;
@@ -207,7 +264,7 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
       };
       window.addEventListener('keydown', onKey);
       return () => window.removeEventListener('keydown', onKey);
-    }, [ctx, mainActive]);
+    }, [ctx, mainActive, settingsView]);
 
     return h(
       'div',
@@ -218,10 +275,63 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
         'data-dsh-redmine-panel': '1',
       },
       h(SafeStyleSheet),
-      h('div', { ref: companionRef, style: { flexShrink: 0 } }),
+      settingsView && SettingsPanel
+        ? h(
+            'div',
+            {
+              'data-role': 'embedded-settings-overlay',
+              style: {
+                flex: '1 1 auto',
+                minHeight: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+              },
+            },
+            h(
+              'div',
+              {
+                className: 'rm-toolbar',
+                style: { flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 16px' },
+              },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'rm-btn',
+                  'data-action': 'close-embedded-settings',
+                  onClick: () => setSettingsView(null),
+                },
+                '返回 Redmine 工作台'
+              ),
+              h('strong', { style: { fontSize: '14px' } }, 'Redmine 设置与自定义 Profile')
+            ),
+            h(
+              'div',
+              { style: { flex: '1 1 auto', minHeight: 0, overflow: 'auto' } },
+              h(SettingsPanel, {
+                ctx,
+                configBridge,
+                t: t || ((k) => k),
+                initialFocus: settingsView.focus,
+                onClose: () => setSettingsView(null),
+              })
+            )
+          )
+        : null,
+      h('div', {
+        ref: companionRef,
+        style: { flexShrink: 0, display: settingsView ? 'none' : undefined },
+      }),
       h('div', {
         ref: workbenchRef,
-        style: { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' },
+        style: {
+          flex: '1 1 auto',
+          minHeight: 0,
+          display: settingsView ? 'none' : 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+        },
       })
     );
   }

@@ -128,7 +128,7 @@ export class RedmineCompanionBar {
     }
   }
 
-  _applyProjection(proj) {
+  _applyProjection(proj, { emitChange = true } = {}) {
     const wasBound = Boolean(this.projection?.boundIssue);
     const nowBound = Boolean(proj?.boundIssue);
     this.projection = proj;
@@ -141,7 +141,7 @@ export class RedmineCompanionBar {
       this._dismissedBranch = '';
       void this.loadBranchRecommendation();
     }
-    if (this.onProjectionChange) {
+    if (emitChange && this.onProjectionChange) {
       try {
         this.onProjectionChange(proj);
       } catch {
@@ -149,6 +149,26 @@ export class RedmineCompanionBar {
       }
     }
     this.render();
+  }
+
+  /**
+   * Synchronizes an external projection update (e.g. from the right-sidebar drawer) without re-emitting
+   * `onProjectionChange` to avoid feedback loops.
+   */
+  syncExternalProjection(proj) {
+    if (this._disposed || !proj || typeof proj !== 'object') return;
+    const curRev = Number(this.projection?.rev || 0);
+    const nextRev = Number(proj.rev || 0);
+    const curBoundId = Number(this.projection?.boundIssue?.id || 0);
+    const nextBoundId = Number(proj.boundIssue?.id || 0);
+    if (nextRev === curRev && nextBoundId === curBoundId && Boolean(this.projection?.timer?.running) === Boolean(proj?.timer?.running)) {
+      return;
+    }
+    if (nextRev > 0 && curRev > 0 && nextRev < curRev) return;
+    if (proj.boundIssue && typeof proj.boundIssue.timeTracking === 'boolean') {
+      this.timeTrackingEnabled = proj.boundIssue.timeTracking;
+    }
+    this._applyProjection(proj, { emitChange: false });
   }
 
   _getLiveElapsedSec() {

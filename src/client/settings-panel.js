@@ -13,11 +13,12 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
   const h = React.createElement;
   const SafeStyleSheet = StyleSheet || (() => null);
 
-  function SettingsPanel({ ctx, configBridge, t, onClose }) {
+  function SettingsPanel({ ctx, configBridge, t, onClose, initialFocus = '' }) {
     const snap = React.useSyncExternalStore(configBridge.subscribe, configBridge.getSnapshot);
     const val = snap?.value && typeof snap.value === 'object' ? snap.value : {};
     const form = configBridge.getForm();
-    const writable = Boolean(form && snap?.status !== 'unavailable' && snap?.writable !== false);
+    const loadingConfig = Boolean(form && snap?.status === 'loading');
+    const writable = Boolean(form && snap?.status !== 'unavailable' && snap?.status !== 'loading' && snap?.writable !== false);
 
     const [baseUrl, setBaseUrl] = React.useState(() => String(val.baseUrl ?? ''));
     const [apiKeyInput, setApiKeyInput] = React.useState('');
@@ -214,10 +215,13 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
           fri !== prevFri ||
           wk !== prevWk;
 
+        const pendingOps = [];
         if (writable && form) {
-          await form.set('theme', normTheme);
-          await form.set('autoRefreshMinutes', normRefresh);
-          await form.set('desktopNotifications', normNotif);
+          pendingOps.push(
+            { op: 'set', path: ['theme'], value: normTheme },
+            { op: 'set', path: ['autoRefreshMinutes'], value: normRefresh },
+            { op: 'set', path: ['desktopNotifications'], value: normNotif }
+          );
         }
 
         if (nonUiChanged) {
@@ -232,15 +236,11 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
                 setCredStorage(credRes.credentialStorage);
               }
               if (writable && form) {
-                if (typeof form.unset === 'function') {
-                  await form.unset('apiKey').catch(() => form.set('apiKey', ''));
-                } else {
-                  await form.set('apiKey', '');
-                }
+                pendingOps.push({ op: 'unset', path: ['apiKey'] });
               }
             } catch (credErr) {
               if (credErr?.status === 503 && credErr?.payload?.code === 'CREDENTIALS_UNAVAILABLE' && writable && form) {
-                await form.set('apiKey', trimmedKey);
+                pendingOps.push({ op: 'set', path: ['apiKey'], value: trimmedKey });
               } else {
                 throw credErr;
               }
@@ -251,16 +251,6 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
             }
           }
           if (writable && form) {
-            await form.set('schemaVersion', 2);
-            await form.set('baseUrl', normBaseUrl);
-            await form.set('defaultProjectId', pidNum);
-            await form.set('defaultProjectKey', normProjectKey);
-            await form.set('defaultQaAssigneeId', qaNum);
-            await form.set('allowInsecureTls', Boolean(allowInsecureTls));
-            await form.set('krokiBaseUrl', normKroki);
-            await form.set('defaultGitlabRepoUrl', normGitlabRepo);
-            await form.set('textFormatting', normTextFormatting);
-            await form.set('timezone', normTimezone);
             const rawWeekStart = val.dailyQuota?.weekStartDay;
             const preservedWeekStart =
               typeof rawWeekStart !== 'boolean' &&
@@ -272,14 +262,48 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
               Number(rawWeekStart) <= 6
                 ? Number(rawWeekStart)
                 : 1;
-            await form.set('dailyQuota', {
-              monToThuHours: mth,
-              fridayHours: fri,
-              weekendHours: wk,
-              weekStartDay: preservedWeekStart,
-              quotaOverrides: val.dailyQuota?.quotaOverrides || {},
-            });
+            pendingOps.push(
+              { op: 'set', path: ['schemaVersion'], value: 2 },
+              { op: 'set', path: ['baseUrl'], value: normBaseUrl },
+              { op: 'set', path: ['defaultProjectId'], value: pidNum },
+              { op: 'set', path: ['defaultProjectKey'], value: normProjectKey },
+              { op: 'set', path: ['defaultQaAssigneeId'], value: qaNum },
+              { op: 'set', path: ['allowInsecureTls'], value: Boolean(allowInsecureTls) },
+              { op: 'set', path: ['krokiBaseUrl'], value: normKroki },
+              { op: 'set', path: ['defaultGitlabRepoUrl'], value: normGitlabRepo },
+              { op: 'set', path: ['textFormatting'], value: normTextFormatting },
+              { op: 'set', path: ['timezone'], value: normTimezone },
+              {
+                op: 'set',
+                path: ['dailyQuota'],
+                value: {
+                  monToThuHours: mth,
+                  fridayHours: fri,
+                  weekendHours: wk,
+                  weekStartDay: preservedWeekStart,
+                  quotaOverrides: val.dailyQuota?.quotaOverrides || {},
+                },
+              }
+            );
           }
+        }
+
+        if (writable && form && pendingOps.length > 0) {
+          await configBridge.applyOps(pendingOps);
+          const latestVal = configBridge.getSnapshot?.()?.value;
+          if (latestVal && typeof latestVal === 'object') {
+            const rejected =
+              (nonUiChanged &&
+                (String(latestVal.baseUrl ?? '') !== normBaseUrl ||
+                  Number(latestVal.defaultProjectId ?? 0) !== pidNum)) ||
+              normalizeClientThemeMode(latestVal.theme) !== normTheme;
+            if (rejected) {
+              throw new Error('宿主配置校验拒绝了本次修改，请检查 URL/时区/字段格式后重试。');
+            }
+          }
+        }
+
+        if (nonUiChanged) {
           setSaveMsg(t('saved'));
           configBridge.notifySaved();
           await loadCredentialStatus();
@@ -310,11 +334,7 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
           }
         }
         if (writable && form) {
-          if (typeof form.unset === 'function') {
-            await form.unset('apiKey').catch(() => form.set('apiKey', ''));
-          } else {
-            await form.set('apiKey', '');
-          }
+          await configBridge.applyOps([{ op: 'unset', path: ['apiKey'], fallback: '' }]);
         }
         setApiKeyInput('');
         setHasStoredKey(false);
@@ -403,7 +423,8 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
             h('code', { className: 'rm-code' }, onboardingHint.probeHintCommand || 'node scripts/probe-redmine-instance.mjs --emit-profile'),
             ' 并在下方 Profile 卡片导入。'
           ),
-        !writable && h('div', { className: 'rm-settings-status', role: 'status' }, t('formUnavailable'))
+        loadingConfig && h('div', { className: 'rm-settings-status', role: 'status' }, '正在同步宿主配置...'),
+        !writable && !loadingConfig && h('div', { className: 'rm-settings-status', role: 'status' }, t('formUnavailable'))
       ),
       h(
         'form',
@@ -751,7 +772,7 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
         saveMsg && h('div', { className: 'rm-settings-status', role: 'status' }, saveMsg)
       ),
       SettingsProfileCard
-        ? h(SettingsProfileCard, { configBridge, writable, t, onProfileChanged: runConnectionCheck })
+        ? h(SettingsProfileCard, { configBridge, writable, loadingConfig, t, initialFocus, onProfileChanged: runConnectionCheck })
         : null,
       SettingsContextCard ? h(SettingsContextCard, { configBridge, writable }) : null,
       SettingsUpdateCard ? h(SettingsUpdateCard, { pluginVersion, onVersionUpdated: setPluginVersion, t }) : null
