@@ -17,8 +17,10 @@ import {
 } from './config.js';
 import {
   DEFAULT_STANDARD_STATUS_CATALOG,
+  computeWeekCalendarRange,
   formatDateInTimezone,
   parseIsoDateStrict,
+  shiftCalendarDate,
   toPublicStatusDto,
 } from './constants.js';
 import {
@@ -37,6 +39,7 @@ import { CloseoutLedgerStore } from './domain/closeout-ledger.js';
 import { CloseoutActionService } from './domain/closeout-service.js';
 import { DomainGuardrailService } from './domain/guardrail-service.js';
 import { HierarchyAggregator } from './domain/hierarchy-aggregator.js';
+import { PeriodTimesheetReconciler, escapeCsvCell, renderPeriodReportDraft } from './domain/period-reconcile.js';
 import { TimesheetLedger } from './domain/timesheet-ledger.js';
 import { DomainValidationError, TransitionValidator } from './domain/transition-validator.js';
 import { TriageNoteStore } from './domain/triage-note-store.js';
@@ -140,6 +143,12 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
       branchRecommender,
       nowFn,
     });
+  const periodReconciler =
+    options.periodReconciler ||
+    new PeriodTimesheetReconciler({
+      client,
+      nowFn,
+    });
   const httpHandler = createRedmineHttpHandler({
     config,
     guardrails,
@@ -151,6 +160,7 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
     forgeBridge,
     branchRecommender,
     closeoutService,
+    periodReconciler,
     resolveSessionObject: options.resolveSessionObject || null,
     getSecretsToScrub: options.getSecretsToScrub || null,
     webRootDir: options.webRootDir,
@@ -185,6 +195,7 @@ export function createRedminePluginRuntime(rawConfig, options = {}) {
     branchRecommender,
     closeoutLedger,
     closeoutService,
+    periodReconciler,
     httpHandler,
     toolBridge,
     tools,
@@ -1109,6 +1120,11 @@ export {
   extractCandidateIssueIdsFromBranch,
   CloseoutLedgerStore,
   CloseoutActionService,
+  PeriodTimesheetReconciler,
+  renderPeriodReportDraft,
+  escapeCsvCell,
+  shiftCalendarDate,
+  computeWeekCalendarRange,
   DomainGuardrailService,
   RouteSecurityGuard,
   RedmineProjectionService,

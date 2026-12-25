@@ -261,10 +261,22 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
             await form.set('defaultGitlabRepoUrl', normGitlabRepo);
             await form.set('textFormatting', normTextFormatting);
             await form.set('timezone', normTimezone);
+            const rawWeekStart = val.dailyQuota?.weekStartDay;
+            const preservedWeekStart =
+              typeof rawWeekStart !== 'boolean' &&
+              rawWeekStart !== null &&
+              rawWeekStart !== undefined &&
+              String(rawWeekStart).trim() !== '' &&
+              Number.isInteger(Number(rawWeekStart)) &&
+              Number(rawWeekStart) >= 0 &&
+              Number(rawWeekStart) <= 6
+                ? Number(rawWeekStart)
+                : 1;
             await form.set('dailyQuota', {
               monToThuHours: mth,
               fridayHours: fri,
               weekendHours: wk,
+              weekStartDay: preservedWeekStart,
               quotaOverrides: val.dailyQuota?.quotaOverrides || {},
             });
           }

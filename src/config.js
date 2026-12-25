@@ -288,6 +288,17 @@ export function normalizePluginConfig(
   const monToThuHours = Number(quotaRaw.monToThuHours ?? 8.0);
   const fridayHours = Number(quotaRaw.fridayHours ?? 8.0);
   const weekendHours = Number(quotaRaw.weekendHours ?? 0.0);
+  const rawWeekStart = quotaRaw.weekStartDay;
+  const weekStartDay =
+    typeof rawWeekStart !== 'boolean' &&
+    rawWeekStart !== undefined &&
+    rawWeekStart !== null &&
+    rawWeekStart !== '' &&
+    Number.isInteger(Number(rawWeekStart)) &&
+    Number(rawWeekStart) >= 0 &&
+    Number(rawWeekStart) <= 6
+      ? Number(rawWeekStart)
+      : 1;
 
   const projectConfigured = Boolean(defaultProjectId > 0 || defaultProjectKey);
 
@@ -330,6 +341,7 @@ export function normalizePluginConfig(
       monToThuHours: Number.isFinite(monToThuHours) && monToThuHours >= 0 ? monToThuHours : 8.0,
       fridayHours: Number.isFinite(fridayHours) && fridayHours >= 0 ? fridayHours : 8.0,
       weekendHours: Number.isFinite(weekendHours) && weekendHours >= 0 ? weekendHours : 0.0,
+      weekStartDay,
       quotaOverrides: Object.freeze({ ...(quotaRaw.quotaOverrides ?? {}) }),
     }),
   });
@@ -542,11 +554,13 @@ export function buildSchemasteryConfig(Schema) {
           monToThuHours: Schema.number().default(8.0),
           fridayHours: Schema.number().default(8.0),
           weekendHours: Schema.number().default(0.0),
+          weekStartDay: Schema.natural().min(0).max(6).default(1),
           quotaOverrides: Schema.dict(Schema.number()).default({}),
         }).default({
           monToThuHours: 8.0,
           fridayHours: 8.0,
           weekendHours: 0.0,
+          weekStartDay: 1,
           quotaOverrides: {},
         })
       ),

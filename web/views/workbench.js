@@ -79,6 +79,10 @@ import {
   openTimesheetModalFlow,
   commitStagedTimesheetFlow,
 } from './workbench/issue-lifecycle.js';
+import {
+  abortPendingReconcileRequest,
+  openReconcileModalFlow,
+} from './workbench/reconcile-modal.js';
 import { handleWorkbenchDelegatedClick } from './workbench/click-actions.js';
 import {
   handleWorkbenchShortcuts,
@@ -158,6 +162,8 @@ export class RedmineWorkbenchView {
     this._listAbortController = null;
     this._listRequestSeq = 0;
     this._detailAbortController = null;
+    this._reconcileAbortController = null;
+    this._reconcileSeq = 0;
     this._detailRequestSeq = 0;
     this._detailTriggerEl = null;
     this._bootstrapRequestSeq = 0;
@@ -261,6 +267,8 @@ export class RedmineWorkbenchView {
     this._detailRequestSeq += 1;
     this._bootstrapRequestSeq += 1;
     this._archivedVersionsSeq += 1;
+    this._reconcileSeq += 1;
+    abortPendingReconcileRequest(this);
     if (this._bootstrapAbortController) {
       try {
         this._bootstrapAbortController.abort();
@@ -413,6 +421,10 @@ export class RedmineWorkbenchView {
 
   openTimesheetModal(triggerEl = null) {
     openTimesheetModalFlow(this, triggerEl);
+  }
+
+  openReconcileModal(triggerEl = null) {
+    openReconcileModalFlow(this, triggerEl);
   }
 
   async commitStagedTimesheet(opts = {}) {

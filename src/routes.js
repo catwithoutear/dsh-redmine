@@ -144,6 +144,7 @@ export function createRedmineHttpHandler({
   forgeBridge = null,
   branchRecommender = null,
   closeoutService = null,
+  periodReconciler = null,
   resolveSessionObject = null,
   getSecretsToScrub = null,
   webRootDir = WEB_ROOT_DIR,
@@ -646,6 +647,63 @@ export function createRedmineHttpHandler({
       }
     }
 
+    const parsePeriodReconcileQuery = (searchParams) => {
+      const rawProject = searchParams.get('project');
+      const project = rawProject !== null && rawProject.trim() !== '' ? rawProject.trim() : null;
+      const rawWeekStart = searchParams.get('weekStartDay');
+      let weekStartDay;
+      if (rawWeekStart !== null && rawWeekStart.trim() !== '') {
+        if (!/^[0-6]$/.test(rawWeekStart.trim())) {
+          throw new DomainValidationError(`非法的周起始日 weekStartDay: ${rawWeekStart}（必须为 0..6）`, {
+            statusCode: 400,
+            code: 'INVALID_PARAMS',
+          });
+        }
+        weekStartDay = Number(rawWeekStart.trim());
+      }
+      const rawBaseline = searchParams.get('dailyBaselineHours');
+      const dailyBaselineHours = rawBaseline !== null && rawBaseline.trim() !== '' ? rawBaseline.trim() : undefined;
+      return {
+        preset: searchParams.get('preset') || 'this_week',
+        from: searchParams.get('from') || '',
+        to: searchParams.get('to') || '',
+        weekStartDay,
+        dailyBaselineHours,
+        project,
+      };
+    };
+
+    // 28. GET /api/redmine/timesheet/reconcile (v0.2.7 read-only personal period timesheet reconciliation)
+    if (method === 'GET' && pathname === '/api/redmine/timesheet/reconcile' && periodReconciler) {
+      const result = await periodReconciler.reconcilePeriod(parsePeriodReconcileQuery(sp));
+      sendJson(res, 200, result, secrets);
+      return true;
+    }
+
+    // 29. GET /api/redmine/timesheet/report (v0.2.7 read-only Markdown / CSV / JSON weekly report draft export)
+    if (method === 'GET' && pathname === '/api/redmine/timesheet/report' && periodReconciler) {
+      const draft = await periodReconciler.exportReportDraft({
+        ...parsePeriodReconcileQuery(sp),
+        format: sp.get('format') || 'markdown',
+      });
+      if (sp.get('download') === '1') {
+        const safeContent = scrubSecretFromText(draft.content, secrets);
+        const bodyBuf = Buffer.from(safeContent, 'utf8');
+        const safeFilename = String(draft.filename || 'redmine-timesheet-report.txt').replace(/[^a-zA-Z0-9._-]/g, '_');
+        res.writeHead(200, {
+          'Content-Type': draft.mimeType,
+          'Content-Length': String(bodyBuf.length),
+          'Content-Disposition': `attachment; filename="${safeFilename}"`,
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store',
+        });
+        res.end(bodyBuf);
+        return true;
+      }
+      sendJson(res, 200, draft, secrets);
+      return true;
+    }
+
     return false;
   };
 
@@ -789,6 +847,8 @@ export const DSH_ROUTE_DESCRIPTORS = Object.freeze([
   { method: 'POST', path: '/api/redmine/closeout/:operationId/abandon', options: { requestBody: 'buffered', maxBodyBytes: JSON_BODY_LIMIT_BYTES } },
   { method: 'GET', path: '/api/redmine/closeout/ledger' },
   { method: 'DELETE', path: '/api/redmine/closeout/ledger' },
+  { method: 'GET', path: '/api/redmine/timesheet/reconcile' },
+  { method: 'GET', path: '/api/redmine/timesheet/report' },
 ]);
 
 export const DSH_WEBSERVER_PREFIXES = Object.freeze(['/api/redmine', '/redmine-workbench']);

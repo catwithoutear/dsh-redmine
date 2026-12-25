@@ -1371,6 +1371,79 @@ async function main() {
     // Second commit with forceCreate=true -> succeeds!
     await runAgentBrowser(['click', '[data-action="commit-staged-timesheet"]']);
     await runAgentBrowser(['wait', '300']);
+    // Close timesheet modal before opening reconcile modal
+    await runAgentBrowser(['press', 'Escape']);
+    await runAgentBrowser(['wait', '120']);
+
+    // =========================================================================
+    // FLOW 3b: v0.2.7 Read-Only Period Timesheet Reconciliation & Weekly Report Export Modal
+    // =========================================================================
+    await runAgentBrowser(['click', '[data-action="open-reconcile-modal"]']);
+    markAction('open-reconcile-modal');
+    await runAgentBrowser(['wait', '[data-role="reconcile-summary"]']);
+    await runAgentBrowser(['click', '[data-action="reconcile-preset"][data-preset="last_week"]']);
+    markAction('reconcile-preset');
+    await runAgentBrowser(['wait', '200']);
+    await runAgentBrowser(['click', '[data-action="reconcile-preset"][data-preset="this_week"]']);
+    await runAgentBrowser(['wait', '200']);
+    await runAgentBrowser(['click', '[data-action="reconcile-week-start"][data-week-start="0"]']);
+    markAction('reconcile-week-start');
+    await runAgentBrowser(['wait', '200']);
+    await runAgentBrowser(['click', '[data-action="reconcile-week-start"][data-week-start="1"]']);
+    await runAgentBrowser(['wait', '200']);
+    await runAgentBrowser(['click', '[data-action="reconcile-apply-query"]']);
+    markAction('reconcile-apply-query');
+    await runAgentBrowser(['wait', '200']);
+
+    // Verify custom preset opens date pickers pre-synced to active week (not pinned to a single day) + baseline edit + refresh
+    await runAgentBrowser(['click', '[data-action="reconcile-preset"][data-preset="custom"]']);
+    await runAgentBrowser(['wait', '[data-role="reconcile-from-input"]']);
+    const customSyncCheck = await evalJson(`(() => {
+      const fromEl = document.querySelector('[data-role="reconcile-from-input"]');
+      const toEl = document.querySelector('[data-role="reconcile-to-input"]');
+      return { from: fromEl?.value || '', to: toEl?.value || '' };
+    })()`);
+    assert.ok(
+      customSyncCheck.from && customSyncCheck.to && customSyncCheck.from < customSyncCheck.to,
+      `Custom preset date inputs must sync active week range, got: ${JSON.stringify(customSyncCheck)}`
+    );
+    await runAgentBrowser(['fill', '[data-role="reconcile-baseline-input"]', '6']);
+    await runAgentBrowser(['click', '[data-action="reconcile-apply-query"]']);
+    await runAgentBrowser(['wait', '200']);
+    await runAgentBrowser(['fill', '[data-role="reconcile-baseline-input"]', '']);
+    await runAgentBrowser(['click', '[data-action="reconcile-preset"][data-preset="this_week"]']);
+    await runAgentBrowser(['wait', '200']);
+
+    await runAgentBrowser(['click', '[data-action="reconcile-tab"][data-tab="projects"]']);
+    markAction('reconcile-tab');
+    await runAgentBrowser(['wait', '100']);
+    await runAgentBrowser(['click', '[data-action="reconcile-tab"][data-tab="issues"]']);
+    await runAgentBrowser(['wait', '100']);
+    await runAgentBrowser(['click', '[data-action="reconcile-tab"][data-tab="draft"]']);
+    await runAgentBrowser(['wait', '[data-role="reconcile-draft-output"]']);
+    await runAgentBrowser(['wait', '200']);
+
+    await runAgentBrowser(['click', '[data-action="reconcile-format"][data-format="csv"]']);
+    markAction('reconcile-format');
+    await runAgentBrowser(['wait', '200']);
+    await runAgentBrowser(['click', '[data-action="reconcile-format"][data-format="json"]']);
+    await runAgentBrowser(['wait', '200']);
+    await runAgentBrowser(['click', '[data-action="reconcile-format"][data-format="markdown"]']);
+    await runAgentBrowser(['wait', '200']);
+    const draftContentCheck = await evalJson(`(() => {
+      const ta = document.querySelector('[data-role="reconcile-draft-output"]');
+      return { hasTitle: Boolean(ta && ta.value.includes('Redmine 周期工时对账与周报草稿')) };
+    })()`);
+    assert.equal(draftContentCheck.hasTitle, true, 'Reconcile draft textarea must contain Markdown weekly report title');
+
+    await runAgentBrowser(['click', '[data-action="copy-report-draft"]']);
+    markAction('copy-report-draft');
+    await runAgentBrowser(['wait', '100']);
+    await runAgentBrowser(['click', '[data-action="download-report-draft"]']);
+    markAction('download-report-draft');
+    await runAgentBrowser(['wait', '100']);
+    await runAgentBrowser(['press', 'Escape']);
+    await runAgentBrowser(['wait', '120']);
 
     // =========================================================================
     // FLOW 4: DSH Embedded Shell (.rm-dsh-host-frame) + Idle Session + Unconfigured Guide

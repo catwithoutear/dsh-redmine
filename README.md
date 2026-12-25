@@ -68,6 +68,8 @@ A zero-runtime-dependency DeepSeek Harness (`0.3.x`) plugin integrating a generi
 | `POST /api/redmine/uploads` / `GET /api/redmine/attachments/:id` | 二进制流式上传与同源沙箱附件下载代理 |
 | `POST /api/redmine/preview` | 按当前格式预览 Markdown / Textile / 图表宏为安全 HTML |
 | `GET /api/redmine/timesheet` / `POST /api/redmine/timesheet/commit` | 按配置的 IANA 时区查询并幂等批量提交个人工时 |
+| `GET /api/redmine/timesheet/reconcile` | 严格只读的个人周期工时对账（显式 `user_id` 过滤、自动翻页突破 100 条、原样 `spent_on` 日历分桶、多项目聚合与漏填/异常标注） |
+| `GET /api/redmine/timesheet/report` | 只读导出 Markdown / CSV（含公式注入中和）/ JSON 周报草稿（支持 `?download=1`，不修改既有工时、不自动外发） |
 | `GET` / `PUT /api/redmine/sessions/:sid/binding` | 读取或更新指定 DSH 会话的工单绑定与计时器投影 |
 | `GET /api/redmine/activity-digest` | 单飞合并、45 秒缓存的新动态增量摘要 |
 | `GET` / `PUT` / `DELETE /api/redmine/credentials` | 管理本机 DSH 原生凭据存储（`dsh-redmine/default`） |
@@ -100,7 +102,7 @@ npm test
 npm pack --ignore-scripts
 
 # 3. 通过 DSH 插件管理安装至 web profile（不要手工修改 ~/.dsh 配置）
-dsh plugin --profile web add ./dsh-redmine-0.2.6.tgz
+dsh plugin --profile web add ./dsh-redmine-0.2.7.tgz
 ```
 
 ### 配置项（Config `schemaVersion: 2`）

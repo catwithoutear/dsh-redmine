@@ -26,6 +26,7 @@ export const JS_SOURCES = [
   'web/views/workbench/filter-menus.js',
   'web/views/workbench/board-views.js',
   'web/views/workbench/detail-drawer.js',
+  'web/views/workbench/reconcile-modal.js',
   'web/views/workbench/modals.js',
   'web/views/workbench/shell-dom.js',
   'web/views/workbench/status-pool.js',

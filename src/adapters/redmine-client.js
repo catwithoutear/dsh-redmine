@@ -1505,6 +1505,90 @@ export class RedmineClient {
   }
 
   /**
+   * Read-only period time-entry query for `v0.2.7` personal reconciliation & weekly report export.
+   * - Resolves numeric `currentUser.id` via `GET /users/current.json` and passes explicit `user_id=<id>`
+   *   so foreign team members' hours are excluded even on older Redmine versions.
+   * - Auto-paginates beyond 100 entries (up to `maxPages * 100`, fail-closed on truncation).
+   * - Preserves verbatim calendar `spent_on` (`YYYY-MM-DD`) and `project` metadata without timezone re-parsing.
+   */
+  async listMyPeriodTimeEntries(fromYmd, toYmd, { project = null, maxPages = 20 } = {}) {
+    this._ensureInstanceCacheBucket();
+    const currentUser = await this.getCurrentUser();
+    const uid = Number(currentUser?.id || 0);
+    if (!Number.isInteger(uid) || uid <= 0) {
+      throw new RedmineHttpError('无法解析当前 Redmine 用户编号（user_id）', {
+        statusCode: 502,
+        code: 'INVALID_UPSTREAM_PAYLOAD',
+      });
+    }
+
+    const params = new URLSearchParams({
+      user_id: String(uid),
+      from: String(fromYmd),
+      to: String(toYmd),
+    });
+
+    let resolvedProjectFilter = null;
+    if (project !== null && project !== undefined && String(project).trim() !== '') {
+      resolvedProjectFilter = await this.resolveProjectRef(project);
+      if (resolvedProjectFilter?.ref) {
+        params.set('project_id', String(resolvedProjectFilter.ref));
+      }
+    }
+
+    const safeMaxPages = Math.max(1, Math.min(50, Math.floor(Number(maxPages) || 20)));
+    const { items, truncated, pagesFetched, totalCount } = await this.paginateAll(
+      `time_entries.json?${params.toString()}`,
+      'time_entries',
+      { pageSize: 100, maxPages: safeMaxPages }
+    );
+    if (truncated) {
+      throw new RedmineHttpError(`周期工时记录超过 ${safeMaxPages * 100} 条安全分页上限，请缩短日期区间后重试`, {
+        statusCode: 502,
+        code: 'UPSTREAM_PAGINATION_OVERFLOW',
+      });
+    }
+
+    const activityCatalog = this._cachedGlobalActivities?.value || [];
+    const entries = items
+      .filter((entry) => Number(entry?.user?.id) === uid)
+      .filter((entry) => {
+        if (!resolvedProjectFilter || !(resolvedProjectFilter.id > 0)) return true;
+        return Number(entry?.project?.id) === resolvedProjectFilter.id;
+      })
+      .map((entry) => {
+        const pid = Number(entry?.project?.id || 0);
+        const projectActivities =
+          (pid > 0 && this._projectMetaCache.get(this._projectCacheKey(pid))?.value?.activities) || activityCatalog;
+        return {
+          id: Number(entry.id),
+          userId: uid,
+          spentOn: String(entry.spent_on || '').trim(),
+          projectId: pid,
+          projectName: String(entry?.project?.name || '').trim(),
+          issueId: Number(entry?.issue?.id || 0),
+          activityId: Number(entry?.activity?.id || 0),
+          activityName: getActivityNameById(entry?.activity?.id, entry?.activity?.name, projectActivities),
+          hours: Number(entry?.hours || 0),
+          comments: String(entry?.comments || ''),
+        };
+      })
+      .filter((entry) => Number.isInteger(entry.id) && entry.id > 0);
+
+    return {
+      currentUser: {
+        id: uid,
+        name: String(currentUser.name || currentUser.login || `User #${uid}`).trim(),
+        login: String(currentUser.login || '').trim(),
+      },
+      entries,
+      pagesFetched,
+      totalCount,
+      projectFilter: resolvedProjectFilter,
+    };
+  }
+
+  /**
    * Explicit compensation delete (`DELETE /time_entries/:id.json`) used ONLY when a user
    * double-confirms abandoning a partially completed closeout operation.
    */

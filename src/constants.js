@@ -381,6 +381,71 @@ export function enumerateDateRangeInclusive(fromYmd, toYmd, maxSpanDays = 31) {
   return dates;
 }
 
+function parseStrictIntegerArg(raw) {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) ? raw : NaN;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^-?\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return Number.isSafeInteger(n) ? n : NaN;
+    }
+  }
+  return NaN;
+}
+
+/**
+ * Shifts a strict calendar `YYYY-MM-DD` date by `deltaDays` using pure Gregorian UTC calendar arithmetic
+ * (NEVER adds `deltaDays * 86400_000` in a DST-sensitive timezone).
+ */
+export function shiftCalendarDate(ymd, deltaDays) {
+  const parsed = parseIsoDateStrict(ymd);
+  if (!parsed.valid) {
+    throw Object.assign(new Error(`非法日期格式: ${String(ymd)}`), {
+      statusCode: 400,
+      code: 'INVALID_DATE_RANGE',
+    });
+  }
+  const delta = parseStrictIntegerArg(deltaDays);
+  if (!Number.isInteger(delta)) {
+    throw Object.assign(new Error(`非法日期偏移天数: ${String(deltaDays)}`), {
+      statusCode: 400,
+      code: 'INVALID_PARAMS',
+    });
+  }
+  const shifted = new Date(Date.UTC(parsed.year, parsed.month - 1, parsed.day + delta));
+  const y = String(shifted.getUTCFullYear()).padStart(4, '0');
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(shifted.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Computes the inclusive 7-day calendar week `[from, to]` containing `anchorYmd`
+ * for a configurable `weekStartDay` (`0` = Sunday .. `6` = Saturday, default `1` = Monday).
+ */
+export function computeWeekCalendarRange({ anchorYmd, weekStartDay = 1 } = {}) {
+  const parsed = parseIsoDateStrict(anchorYmd);
+  if (!parsed.valid) {
+    throw Object.assign(new Error(`非法基准日期: ${String(anchorYmd)}`), {
+      statusCode: 400,
+      code: 'INVALID_DATE_RANGE',
+    });
+  }
+  const startDay = parseStrictIntegerArg(weekStartDay);
+  if (!Number.isInteger(startDay) || startDay < 0 || startDay > 6) {
+    throw Object.assign(new Error(`非法周起始日 weekStartDay: ${String(weekStartDay)}（必须为 0..6）`), {
+      statusCode: 400,
+      code: 'INVALID_PARAMS',
+    });
+  }
+  const backDays = (parsed.weekdayIndex - startDay + 7) % 7;
+  const from = shiftCalendarDate(anchorYmd, -backDays);
+  const to = shiftCalendarDate(from, 6);
+  return { from, to, weekStartDay: startDay };
+}
+
 export function scrubSecretFromText(text, secrets = []) {
   let out = String(text ?? '');
   for (const s of secrets) {

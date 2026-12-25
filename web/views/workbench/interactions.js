@@ -135,6 +135,27 @@ export function handleWorkbenchDelegatedInput(wb, event) {
     return;
   }
 
+  if (wb.state.activeModal?.type === 'reconcile') {
+    if (role === 'reconcile-from-input') {
+      wb.state.activeModal.from = el.value;
+      wb.state.activeModal.hasUnappliedEdits = true;
+      wb.state.activeModal.reportDraft = null;
+      return;
+    }
+    if (role === 'reconcile-to-input') {
+      wb.state.activeModal.to = el.value;
+      wb.state.activeModal.hasUnappliedEdits = true;
+      wb.state.activeModal.reportDraft = null;
+      return;
+    }
+    if (role === 'reconcile-baseline-input') {
+      wb.state.activeModal.dailyBaselineHours = el.value;
+      wb.state.activeModal.hasUnappliedEdits = true;
+      wb.state.activeModal.reportDraft = null;
+      return;
+    }
+  }
+
   const missingKey = el.getAttribute('data-missing-key');
   if (missingKey && String(el.tagName || '').toLowerCase() === 'input') {
     if (wb.state.activeModal?.values) {
@@ -205,6 +226,27 @@ export function handleWorkbenchDelegatedPointerDown(wb, event) {
 export function handleWorkbenchDelegatedChange(wb, event) {
   const el = event.target;
   if (!el || typeof el.getAttribute !== 'function') return;
+  const role = el.getAttribute('data-role');
+  if (wb.state.activeModal?.type === 'reconcile') {
+    if (role === 'reconcile-from-input') {
+      wb.state.activeModal.from = el.value;
+      wb.state.activeModal.hasUnappliedEdits = true;
+      wb.state.activeModal.reportDraft = null;
+      return;
+    }
+    if (role === 'reconcile-to-input') {
+      wb.state.activeModal.to = el.value;
+      wb.state.activeModal.hasUnappliedEdits = true;
+      wb.state.activeModal.reportDraft = null;
+      return;
+    }
+    if (role === 'reconcile-baseline-input') {
+      wb.state.activeModal.dailyBaselineHours = el.value;
+      wb.state.activeModal.hasUnappliedEdits = true;
+      wb.state.activeModal.reportDraft = null;
+      return;
+    }
+  }
   const action = el.getAttribute('data-action');
   if (action === 'edit-staged-hours') {
     const idx = Number(el.getAttribute('data-index'));
