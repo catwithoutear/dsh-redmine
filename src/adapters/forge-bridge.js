@@ -162,6 +162,7 @@ export class RedmineForgeBridge {
   /**
    * @param {{
    *   getForge?: () => any,
+   *   getForgeStatus?: () => any,
    *   getForgeSession?: () => any,
    *   getDefaultGitlabRepoUrl?: () => string,
    *   nowFn?: () => number,
@@ -170,6 +171,7 @@ export class RedmineForgeBridge {
    */
   constructor(deps = {}) {
     this.getForge = typeof deps.getForge === 'function' ? deps.getForge : () => undefined;
+    this.getForgeStatus = typeof deps.getForgeStatus === 'function' ? deps.getForgeStatus : () => undefined;
     this.getForgeSession = typeof deps.getForgeSession === 'function' ? deps.getForgeSession : () => undefined;
     this.getDefaultGitlabRepoUrl =
       typeof deps.getDefaultGitlabRepoUrl === 'function' ? deps.getDefaultGitlabRepoUrl : () => '';
@@ -231,9 +233,23 @@ export class RedmineForgeBridge {
 
   async _hydrateSnapshot(forge, ref) {
     if (!forge || !ref) return null;
+    const status = (() => {
+      try {
+        const service = this.getForgeStatus();
+        if (service && typeof service === 'object') return service;
+      } catch {
+        // Fall back to the pre-0.4 root forge service.
+      }
+      try {
+        if (forge.status && typeof forge.status === 'object') return forge.status;
+      } catch {
+        // Fall back to the pre-0.4 root forge service.
+      }
+      return forge;
+    })();
     try {
-      if (typeof forge.latest === 'function') {
-        const latest = unwrapSnapshot(forge.latest(ref));
+      if (typeof status.latest === 'function') {
+        const latest = unwrapSnapshot(status.latest(ref));
         if (latest) return latest;
       }
     } catch {
@@ -241,10 +257,10 @@ export class RedmineForgeBridge {
     }
 
     const watchFn =
-      typeof forge.watch === 'function'
-        ? forge.watch.bind(forge)
-        : typeof forge.watchBrief === 'function'
-          ? forge.watchBrief.bind(forge)
+      typeof status.watch === 'function'
+        ? status.watch.bind(status)
+        : typeof status.watchBrief === 'function'
+          ? status.watchBrief.bind(status)
           : null;
     if (!watchFn) return null;
 
@@ -289,8 +305,8 @@ export class RedmineForgeBridge {
         }
         dispose = maybeDispose;
         // Check again synchronously in case watch populated latest immediately
-        if (!settled && typeof forge.latest === 'function') {
-          const latest = unwrapSnapshot(forge.latest(ref));
+        if (!settled && typeof status.latest === 'function') {
+          const latest = unwrapSnapshot(status.latest(ref));
           if (latest) done(latest);
         }
       } catch {

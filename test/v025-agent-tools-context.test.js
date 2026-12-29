@@ -612,6 +612,36 @@ test('V25-04: redmine_get_linked_mrs returns CI/review/unresolvedThreads summari
     assert.equal(/<\/redmine_untrusted_data>/i.test(readyRes.items[0].title), false);
     assert.ok(readyRes.untrustedSummaryBlock.includes('<redmine_untrusted_data source="linked-mrs#2001">'));
     assert.ok(readyRes.untrustedSummaryBlock.endsWith('</redmine_untrusted_data>'));
+
+    // 3. DSH 0.4 forge sub-services: snapshot methods live under forge.status
+    const splitForge = {
+      readiness: async () => ({ state: 'ready' }),
+      changeRequestFromUrl: () => mockRef,
+      changeRequestUrl: () => 'https://gitlab.example.com/group/app/-/merge_requests/42',
+      status: {
+        latest: () => ({
+          title: 'Status service MR',
+          state: 'merged',
+          checksRollup: 'success',
+          reviewDecision: 'approved',
+        }),
+      },
+    };
+    const splitBridge = new RedmineForgeBridge({
+      getForge: () => splitForge,
+      getForgeStatus: () => undefined,
+      getForgeSession: () => undefined,
+    });
+    const splitTools = new RedmineToolBridge({
+      config: cfg,
+      guardrails,
+      projections,
+      forgeBridge: splitBridge,
+    }).createToolHandlers();
+    const splitRes = await splitTools.redmine_get_linked_mrs({ issueId: 2001 });
+    assert.equal(splitRes.forgeState, 'ready');
+    assert.equal(splitRes.items[0].state, 'merged');
+    assert.equal(splitRes.items[0].checksRollup, 'success');
   } finally {
     mock.server.close();
   }

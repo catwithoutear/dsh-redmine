@@ -85,7 +85,7 @@ A zero-runtime-dependency DeepSeek Harness (`0.3.x`) plugin integrating a generi
 ### 兼容性要求
 
 - **Node.js**：`>= 22.12.0`（自动化验证覆盖 Node `22` 与 `24`；DSH `0.3.x` 宿主运行时推荐 Node `24.22.3+`）
-- **DeepSeek Harness**：`@deepseek-ai/dsh` `>=0.3.0-rc.1 <0.3.1-0`（可选 peer：`@deepseek-ai/cordis ^4.2.0`、`@deepseek-ai/schemastery ^3.20.0`）
+- **DeepSeek Harness**：`@deepseek-ai/dsh` `>=0.3.0-rc.1 <0.4.1-0`（可选 peer：`@deepseek-ai/cordis ^4.2.0`、`@deepseek-ai/schemastery ^3.20.0`）
 - **零运行时依赖**：`package.json` 保持 `"dependencies": {}` 与 `"private": true`，不发布至公共 npm registry，通过 `.tgz` 归档分发
 
 ### 安装方式
