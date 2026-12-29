@@ -283,6 +283,30 @@ export function resolveEffectiveTheme(mode) {
   return normalized === 'auto' ? detectHostTheme() : normalized;
 }
 
+export function subscribeHostTheme(listener) {
+  if (typeof listener !== 'function') return () => {};
+  const cleanups = [];
+  if (typeof document !== 'undefined' && document.documentElement && typeof MutationObserver === 'function') {
+    const observer = new MutationObserver(() => listener());
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'data-color-scheme', 'class'],
+    });
+    cleanups.push(() => observer.disconnect());
+  }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    const mql = window.matchMedia('(prefers-color-scheme: light)');
+    if (mql && typeof mql.addEventListener === 'function') {
+      const onChange = () => listener();
+      mql.addEventListener('change', onChange);
+      cleanups.push(() => mql.removeEventListener('change', onChange));
+    }
+  }
+  return () => {
+    for (const fn of cleanups) fn();
+  };
+}
+
 export function parseNonNegativeNumber(raw, fallback) {
   const n = Number(raw);
   return Number.isFinite(n) && n >= 0 ? n : fallback;

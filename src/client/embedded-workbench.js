@@ -4,7 +4,7 @@
 import { RedmineWorkbenchApiClient } from '../../web/core/api-client.js';
 import { RedmineCompanionBar } from '../../web/views/companion-bar.js';
 import { RedmineWorkbenchView } from '../../web/views/workbench.js';
-import { normalizeClientThemeMode, resolveEffectiveTheme } from './constants.js';
+import { detectHostTheme, normalizeClientThemeMode, resolveEffectiveTheme, subscribeHostTheme } from './constants.js';
 
 export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
   const h = React.createElement;
@@ -56,8 +56,9 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
               : null
           : null
     );
+    const hostTheme = React.useSyncExternalStore(subscribeHostTheme, detectHostTheme);
     const configuredTheme = normalizeClientThemeMode(configSnap?.value?.theme);
-    const effectiveTheme = resolveEffectiveTheme(configuredTheme);
+    const effectiveTheme = configuredTheme === 'auto' ? hostTheme : configuredTheme;
     const isThemeOverride = configuredTheme !== 'auto';
     const latestThemeRef = React.useRef(configuredTheme);
     latestThemeRef.current = configuredTheme;
@@ -275,7 +276,7 @@ export function makeEmbeddedWorkbench(React, { StyleSheet } = {}) {
       if (wbInstanceRef.current && typeof wbInstanceRef.current.setTheme === 'function') {
         wbInstanceRef.current.setTheme(configuredTheme);
       }
-    }, [configuredTheme]);
+    }, [configuredTheme, effectiveTheme]);
 
     React.useEffect(() => {
       if (wbInstanceRef.current && typeof wbInstanceRef.current.setActivityItems === 'function') {

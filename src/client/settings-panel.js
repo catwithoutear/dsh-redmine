@@ -4,10 +4,11 @@
 import { RedmineWorkbenchApiClient } from '../../web/core/api-client.js';
 import { hasPersistedSettingsMismatch } from './config-bridge.js';
 import {
+  detectHostTheme,
   normalizeAutoRefreshMinutes,
   normalizeClientThemeMode,
   parseNonNegativeNumber,
-  resolveEffectiveTheme,
+  subscribeHostTheme,
 } from './constants.js';
 
 export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, SettingsContextCard, SettingsUpdateCard } = {}) {
@@ -402,7 +403,8 @@ export function makeSettingsPanel(React, { StyleSheet, SettingsProfileCard, Sett
       }
     };
 
-    const effectiveSettingsTheme = resolveEffectiveTheme(themeMode);
+    const hostTheme = React.useSyncExternalStore(subscribeHostTheme, detectHostTheme);
+    const effectiveSettingsTheme = themeMode === 'auto' ? hostTheme : themeMode;
     const isSettingsThemeOverride = themeMode !== 'auto';
 
     return h(
