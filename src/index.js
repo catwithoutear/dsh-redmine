@@ -688,6 +688,7 @@ export async function apply(ctx, rawConfig = {}) {
 
   const sharedForgeBridge = new RedmineForgeBridge({
     getForge: () => readOptionalService(ctx, 'forge'),
+    getForgeStatus: () => readOptionalService(ctx, 'forge:status'),
     getForgeSession: () => readOptionalService(ctx, 'forgeSession'),
     getDefaultGitlabRepoUrl: () => liveDefaultGitlabRepoUrl,
   });

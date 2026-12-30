@@ -3,9 +3,10 @@
  */
 import { RedmineWorkbenchApiClient } from '../../web/core/api-client.js';
 import {
+  detectHostTheme,
   isSafeClientHttpUrl,
   normalizeClientThemeMode,
-  resolveEffectiveTheme,
+  subscribeHostTheme,
 } from './constants.js';
 
 export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, DrawerCloseoutPanel } = {}) {
@@ -43,8 +44,9 @@ export function makeRightSidebarDrawer(React, { StyleSheet, DrawerSections, Draw
       sessionIssueStore.subscribe,
       () => sessionIssueStore.getEntry(sessionId)
     );
+    const hostTheme = React.useSyncExternalStore(subscribeHostTheme, detectHostTheme);
     const configuredTheme = normalizeClientThemeMode(configSnap?.value?.theme);
-    const effectiveTheme = resolveEffectiveTheme(configuredTheme);
+    const effectiveTheme = configuredTheme === 'auto' ? hostTheme : configuredTheme;
     const isThemeOverride = configuredTheme !== 'auto';
 
     const [detail, setDetail] = React.useState(null);

@@ -1138,4 +1138,110 @@ describe('v0.2.8 — Profile import & right-sidebar session binding fixes', () =
       assert.equal(capturedInstall.entry.baseUrl, 'https://redmine.example.com/');
     }
   });
+
+  it('V28-09 (QA a11y): apply(ctx) mounts stylesheet in document.head and StyleSheet avoids inline style leakage', async () => {
+    const headChildren = [];
+    const fakeDoc = {
+      head: {
+        appendChild(el) {
+          headChildren.push(el);
+          return el;
+        },
+        querySelector(sel) {
+          if (sel === 'style[data-dsh-redmine-styles="1"]') {
+            return headChildren.find((el) => el.attrs?.['data-dsh-redmine-styles'] === '1') || null;
+          }
+          return null;
+        },
+      },
+      createElement(tag) {
+        const el = {
+          tagName: tag.toUpperCase(),
+          attrs: {},
+          textContent: '',
+          setAttribute(k, v) {
+            this.attrs[k] = v;
+          },
+          remove() {
+            const idx = headChildren.indexOf(el);
+            if (idx >= 0) headChildren.splice(idx, 1);
+          },
+        };
+        return el;
+      },
+    };
+
+    const origDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    Object.defineProperty(globalThis, 'document', { value: fakeDoc, configurable: true });
+    try {
+      const { makeClientPlugin } = await import('../src/client-entry.js');
+      const { makeClientUiPrimitives } = await import('../src/client/ui-primitives.js');
+      const fakeReact = {
+        createElement: (type, props, ...children) => ({ type, props, children }),
+        useSyncExternalStore: (_sub, get) => get(),
+        useEffect: () => {},
+      };
+      const plugin = makeClientPlugin(fakeReact);
+      const disposers = [];
+      plugin.apply({
+        effect(fn) {
+          const d = fn();
+          if (typeof d === 'function') disposers.push(d);
+        },
+        inject() {},
+        locale: { register: () => () => {}, bind: () => (k) => k },
+        layout: { selectPanel() {} },
+        slots: { inject() {}, register() {} },
+      });
+
+      assert.equal(headChildren.length, 2, 'apply(ctx) mounts both badge and main stylesheets in document.head');
+      const { StyleSheet } = makeClientUiPrimitives(fakeReact, '.rm-root{}');
+      assert.equal(StyleSheet(), null, 'StyleSheet returns null when head stylesheet is already mounted');
+
+      for (const dispose of disposers) dispose();
+      assert.equal(headChildren.length, 0, 'dispose removes all head stylesheets cleanly');
+
+      const fallback = StyleSheet();
+      assert.equal(fallback?.type, 'style');
+      assert.equal(fallback?.props?.['aria-hidden'], 'true');
+
+      // Dynamic host theme subscription notifies listeners when document.documentElement or matchMedia toggles
+      const { subscribeHostTheme } = await import('../src/client/constants.js');
+      let observerCb = null;
+      let disconnected = false;
+      const origMO = globalThis.MutationObserver;
+      const origWin = globalThis.window;
+      let mediaListener = null;
+      let mediaRemoved = false;
+      globalThis.MutationObserver = class {
+        constructor(cb) { observerCb = cb; }
+        observe() {}
+        disconnect() { disconnected = true; }
+      };
+      fakeDoc.documentElement = { getAttribute: () => 'light', classList: { contains: () => false } };
+      globalThis.window = {
+        matchMedia: () => ({
+          matches: false,
+          addEventListener: (_ev, fn) => { mediaListener = fn; },
+          removeEventListener: (_ev, fn) => { if (fn === mediaListener) mediaRemoved = true; },
+        }),
+      };
+      try {
+        let ticks = 0;
+        const unsub = subscribeHostTheme(() => { ticks += 1; });
+        observerCb?.();
+        mediaListener?.();
+        assert.equal(ticks, 2, 'subscribeHostTheme reacts to both MutationObserver and matchMedia changes');
+        unsub();
+        assert.equal(disconnected, true);
+        assert.equal(mediaRemoved, true);
+      } finally {
+        globalThis.MutationObserver = origMO;
+        globalThis.window = origWin;
+      }
+    } finally {
+      if (origDoc) Object.defineProperty(globalThis, 'document', origDoc);
+      else delete globalThis.document;
+    }
+  });
 });

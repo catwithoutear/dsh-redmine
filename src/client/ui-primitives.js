@@ -29,7 +29,10 @@ export function makeClientUiPrimitives(React, tokensCss = '') {
   }
 
   function StyleSheet() {
-    return h('style', null, `${resolvedTokensCss}\n${CLIENT_EXTRA_CSS}`);
+    if (typeof document !== 'undefined' && document.head?.querySelector?.('style[data-dsh-redmine-styles="1"]')) {
+      return null;
+    }
+    return h('style', { 'aria-hidden': 'true' }, `${resolvedTokensCss}\n${CLIENT_EXTRA_CSS}`);
   }
 
   return { RedmineIcon, StyleSheet };

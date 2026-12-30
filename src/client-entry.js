@@ -5,6 +5,7 @@
  */
 import {
   BADGE_GLOBAL_CSS,
+  CLIENT_EXTRA_CSS,
   DICTS,
   DRAWER_ID,
   DRAWER_KIND,
@@ -58,8 +59,13 @@ export function makeClientPlugin(React) {
         styleEl.setAttribute('data-dsh-redmine-badge', '1');
         styleEl.textContent = BADGE_GLOBAL_CSS;
         document.head.appendChild(styleEl);
+        const mainStyleEl = document.createElement('style');
+        mainStyleEl.setAttribute('data-dsh-redmine-styles', '1');
+        mainStyleEl.textContent = `${tokensCss}\n${CLIENT_EXTRA_CSS}`;
+        document.head.appendChild(mainStyleEl);
         return () => {
           styleEl.remove?.();
+          mainStyleEl.remove?.();
         };
       });
       const t = ctx.locale.bind(NS);
